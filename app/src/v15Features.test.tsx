@@ -212,41 +212,48 @@ describe('v1.5 attachmentExtractEnabled config, mock persistence & SettingsTab t
     });
   });
 
-  it('AI 引擎 tab wires 附件正文抽取 through dirty tracking, reset and save', async () => {
+  it('AI 引擎 tab wires 解析文档附件 in the merged media section through dirty tracking, reset and save', async () => {
     const { client, container } = await bootMain();
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
     await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
     fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
-    expect(screen.getByText('附件正文抽取')).toBeTruthy();
-    const initialToggle = screen.getByRole('switch', { name: '启用附件正文抽取' });
+    expect(screen.getByText('媒体内容识别')).toBeTruthy();
+    expect(screen.getByText('解析文档附件')).toBeTruthy();
+    expect(screen.queryByText('附件正文抽取')).toBeNull();
+    const initialToggle = screen.getByRole('switch', { name: '解析文档附件' });
     expect(initialToggle.getAttribute('aria-checked')).toBe('true');
+    // Vision stays off by default, so its dependent inputs stay hidden.
+    expect(screen.getByRole('switch', { name: '识别聊天图片' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByLabelText('独立识图模型')).toBeNull();
+    expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
     // Toggle off makes the form dirty; 还原修改 restores the saved value.
     fireEvent.click(initialToggle);
-    expect(screen.getByRole('switch', { name: '启用附件正文抽取' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('switch', { name: '解析文档附件' }).getAttribute('aria-checked')).toBe('false');
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '还原修改' }));
     await waitFor(() =>
-      expect(screen.getByRole('switch', { name: '启用附件正文抽取' }).getAttribute('aria-checked')).toBe('true'),
+      expect(screen.getByRole('switch', { name: '解析文档附件' }).getAttribute('aria-checked')).toBe('true'),
     );
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
     // Toggle off and save → persists attachment_extract_enabled: false.
-    fireEvent.click(screen.getByRole('switch', { name: '启用附件正文抽取' }));
+    fireEvent.click(screen.getByRole('switch', { name: '解析文档附件' }));
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.attachmentExtractEnabled).toBe(false));
     expect((await client.getConfig()).attachmentExtractEnabled).toBe(false);
     await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
-    expect(screen.getByRole('switch', { name: '启用附件正文抽取' }).getAttribute('aria-checked')).toBe('false');
+    expect(screen.getByRole('switch', { name: '解析文档附件' }).getAttribute('aria-checked')).toBe('false');
 
-    // Turn back on and save → persists true.
-    fireEvent.click(screen.getByRole('switch', { name: '启用附件正文抽取' }));
+    // Turn back on and save → persists true; vision inputs remain hidden.
+    fireEvent.click(screen.getByRole('switch', { name: '解析文档附件' }));
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.attachmentExtractEnabled).toBe(true));
     expect((await client.getConfig()).attachmentExtractEnabled).toBe(true);
+    expect(screen.queryByLabelText('独立识图模型')).toBeNull();
   });
 });
 

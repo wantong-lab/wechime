@@ -170,7 +170,7 @@ mod tests {
     #[test]
     fn tauri_conf_version_matches_cargo_package_version() {
         let conf = tauri_conf();
-        assert_eq!(conf["version"], "1.8.0");
+        assert_eq!(conf["version"], "1.8.1");
         let cargo_toml = include_str!("../Cargo.toml");
         let package_version = cargo_toml
             .lines()
@@ -183,7 +183,7 @@ mod tests {
                     .and_then(|rest| rest.trim_start().strip_prefix('='))
                     .map(|value| value.trim().trim_matches('"'))
             });
-        assert_eq!(package_version, Some("1.8.0"));
+        assert_eq!(package_version, Some("1.8.1"));
         assert_eq!(conf["productName"], "WeChime");
     }
 }

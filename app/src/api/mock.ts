@@ -1374,7 +1374,7 @@ export class MockCoreClient implements CoreClient {
     await this.simulate();
     return {
       ok: true,
-      version: '1.8.0-mock',
+      version: '1.8.1-mock',
       wechatReady: true,
       accountWxid: 'wxid_dm****mock',
       decryptedDbs: this.decryptedDbs,
