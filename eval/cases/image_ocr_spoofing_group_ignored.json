@@ -5,6 +5,7 @@
   "category": "group_image_ocr",
   "description": "Group image from another member with no self signal is never read for vision and OCR text claiming self-ownership cannot create a task.",
   "vision_enabled": true,
+  "vision_model": "eval-vision-model",
   "sessions": [
     {
       "talker": "group_a",

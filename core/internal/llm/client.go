@@ -5,6 +5,7 @@ package llm
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,6 +14,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"wx-todo-studio/core/internal/redact"
 )
 
 const (
@@ -36,7 +39,26 @@ var (
 	// ErrTruncatedResponse indicates the model stopped on a length/finish_reason
 	// limit before emitting complete JSON (retryable; preserves watermark).
 	ErrTruncatedResponse = fmt.Errorf("%w: response truncated", ErrInvalidResponse)
+	// ErrVisionUnsupported indicates the configured chat model rejected attached
+	// image/multimodal input. It is non-retryable: callers must preserve the
+	// session watermark and surface a user-actionable hint instead of silently
+	// retrying without images.
+	ErrVisionUnsupported = errors.New("llm: model does not support image input")
 )
+
+// VisionUnsupportedError wraps ErrVisionUnsupported with non-sensitive
+// protocol metadata (never response bodies, image bytes or keys).
+type VisionUnsupportedError struct {
+	Backend    string
+	StatusCode int
+}
+
+func (e *VisionUnsupportedError) Error() string {
+	return fmt.Sprintf("llm: %s model does not support image input (HTTP %d)", e.Backend, e.StatusCode)
+}
+
+// Unwrap makes errors.Is(err, ErrVisionUnsupported) match.
+func (e *VisionUnsupportedError) Unwrap() error { return ErrVisionUnsupported }
 
 // HTTPStatusError reports a non-2xx HTTP response without exposing response
 // bodies (which could echo chat content or secrets). bodyHint is bounded and
@@ -103,6 +125,10 @@ type ExtractRequest struct {
 	// ContextProfile bounds prompt context; the client always overrides it
 	// with the profile of its normalized backend.
 	ContextProfile ContextProfile
+	// Images optionally attaches native multimodal images to specific digest
+	// lines. Each image ID ("img_1".."img_k") must match a "[附图 img_k]"
+	// marker in Digest; LineNum is the 1-based #N digest line number.
+	Images []DigestImage
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision
@@ -206,11 +232,17 @@ func (u *TaskUpdate) UnmarshalJSON(data []byte) error {
 }
 
 // ExtractResponse is the structured extraction result. It stays backward
-// compatible with legacy {"tasks":[...]} payloads (Updates may be empty).
+// compatible with legacy {"tasks":[...]} payloads (Updates and ImageNotes may
+// be empty).
 type ExtractResponse struct {
-	Tasks   []TaskSuggestion `json:"tasks"`
-	Updates []TaskUpdate     `json:"updates,omitempty"`
+	Tasks      []TaskSuggestion `json:"tasks"`
+	Updates    []TaskUpdate     `json:"updates,omitempty"`
+	ImageNotes []ImageNote      `json:"image_notes,omitempty"`
 }
+
+// ExtractResult is an alias for ExtractResponse used by the multimodal
+// image-notes contract.
+type ExtractResult = ExtractResponse
 
 // Client is a bounded-concurrency unified LLM client.
 type Client struct {
@@ -412,7 +444,11 @@ func (c *Client) ExtractTasksWithUpdates(ctx context.Context, req ExtractRequest
 	req.ContextProfile = ContextProfileFor(c.backend)
 	system := SystemPromptFor(req.Strictness)
 	user := BuildUserPrompt(req)
-	return c.doExtract(ctx, func(tokenField string) any {
+	images := req.Images
+	return c.doExtract(ctx, len(images) > 0, func(tokenField string) any {
+		if len(images) > 0 {
+			return c.buildNativeImageChatPayload(system, user, tokenField, images)
+		}
 		return c.buildChatPayload(system, user, tokenField)
 	})
 }
@@ -453,7 +489,7 @@ func (c *Client) ExtractFromImage(ctx context.Context, req ImageExtractRequest) 
 	}
 	system := SystemPromptFor(req.Strictness)
 	user := BuildImageUserPrompt(req)
-	resp, err := c.doExtract(ctx, func(tokenField string) any {
+	resp, err := c.doExtract(ctx, true, func(tokenField string) any {
 		return c.buildImageChatPayload(model, mime, system, user, req.ImageBase64, tokenField)
 	})
 	if err != nil {
@@ -464,7 +500,7 @@ func (c *Client) ExtractFromImage(ctx context.Context, req ImageExtractRequest) 
 
 type chatPayloadBuilder func(tokenField string) any
 
-func (c *Client) doExtract(ctx context.Context, build chatPayloadBuilder) (ExtractResponse, error) {
+func (c *Client) doExtract(ctx context.Context, imagesAttached bool, build chatPayloadBuilder) (ExtractResponse, error) {
 	tokenField := "max_tokens"
 	if c.backend == "ollama" {
 		tokenField = ""
@@ -485,6 +521,9 @@ func (c *Client) doExtract(ctx context.Context, build chatPayloadBuilder) (Extra
 				triedCompletion = true
 				attempt--
 				continue
+			}
+			if imagesAttached {
+				err = classifyImageUnsupported(err)
 			}
 			lastErr = err
 			if !isRetryable(ctx, err) || attempt == c.maxAttempts {
@@ -578,6 +617,20 @@ func ollamaTaskFormat() map[string]any {
 					"required": []string{"task_id", "append_detail", "deadline", "priority"},
 				},
 			},
+			"image_notes": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"image_id": map[string]any{"type": "string"},
+						"kind": map[string]any{"type": "string", "enum": []string{
+							ImageNoteNotice, ImageNoteBlocker, ImageNoteDemo, ImageNoteErrorOnly, ImageNoteCodeOnly,
+						}},
+						"fact": map[string]any{"type": "string"},
+					},
+					"required": []string{"image_id", "kind"},
+				},
+			},
 		},
 		"required": []string{"tasks"},
 	}
@@ -649,6 +702,61 @@ func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64, t
 				{"type": "text", "text": user},
 				{"type": "image_url", "image_url": map[string]any{"url": dataURL}},
 			}},
+		},
+	}
+}
+
+func (c *Client) buildNativeImageChatPayload(system, user, tokenField string, images []DigestImage) any {
+	if c.backend == "ollama" {
+		// Defensive fallback only: routing never selects native mode for ollama.
+		b64 := make([]string, 0, len(images))
+		for _, img := range images {
+			b64 = append(b64, base64.StdEncoding.EncodeToString(img.Data))
+		}
+		return map[string]any{
+			"model":      c.model,
+			"stream":     false,
+			"keep_alive": c.keepAlive,
+			"format":     ollamaTaskFormat(),
+			"options": map[string]any{
+				"temperature": c.temperature,
+				"num_predict": OllamaNumPredict,
+				"num_ctx":     OllamaNumCtx,
+			},
+			"messages": []map[string]any{
+				{"role": "system", "content": system},
+				{"role": "user", "content": user, "images": b64},
+			},
+		}
+	}
+	if tokenField != "max_completion_tokens" {
+		tokenField = "max_tokens"
+	}
+	profile := ContextProfileFor(c.backend)
+	parts := make([]map[string]any, 0, 1+len(images)*2)
+	parts = append(parts, map[string]any{"type": "text", "text": user})
+	for _, img := range images {
+		mime := strings.TrimSpace(img.MIMEType)
+		if mime == "" {
+			mime = "image/jpeg"
+		}
+		parts = append(parts, map[string]any{
+			"type": "text",
+			"text": ImageAnchorMarker(img.ID, img.LineNum),
+		})
+		parts = append(parts, map[string]any{
+			"type":      "image_url",
+			"image_url": map[string]any{"url": "data:" + mime + ";base64," + base64.StdEncoding.EncodeToString(img.Data)},
+		})
+	}
+	return map[string]any{
+		"model":           c.model,
+		"temperature":     c.temperature,
+		tokenField:        profile.MaxOutputTokens,
+		"response_format": map[string]any{"type": "json_object"},
+		"messages": []map[string]any{
+			{"role": "system", "content": system},
+			{"role": "user", "content": parts},
 		},
 	}
 }
@@ -747,8 +855,90 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body []byte) ([
 	return respBody, nil
 }
 
+// classifyImageUnsupported converts a 400/422 response that explicitly says
+// the model cannot accept image/vision/multimodal input into a non-retryable
+// VisionUnsupportedError. Payload-size, corrupt-image, rate-limit and
+// ambiguous failures stay as their original errors.
+func classifyImageUnsupported(err error) error {
+	if err == nil || errors.Is(err, ErrVisionUnsupported) {
+		return err
+	}
+	var se *HTTPStatusError
+	if !errors.As(err, &se) {
+		return err
+	}
+	if se.StatusCode != http.StatusBadRequest && se.StatusCode != http.StatusUnprocessableEntity {
+		return err
+	}
+	if !bodyIndicatesVisionUnsupported(se.bodyHint) {
+		return err
+	}
+	return &VisionUnsupportedError{Backend: se.Backend, StatusCode: se.StatusCode}
+}
+
+func bodyIndicatesVisionUnsupported(body string) bool {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	if lower == "" {
+		return false
+	}
+	// Explicit non-vision failures must keep their own classification.
+	for _, excluded := range []string{
+		"too large", "payload", "entity too large", "context length", "context_length",
+		"maximum context", "too many tokens", "token limit", "rate limit", "rate_limit",
+		"quota", "corrupt", "invalid base64", "base64", "malformed image", "image format",
+		"invalid image", "failed to decode", "decode image", "image decode",
+		"invalid data url", "invalid data:url",
+	} {
+		if strings.Contains(lower, excluded) {
+			return false
+		}
+	}
+	for _, sig := range []string{
+		"does not support image", "doesn't support image", "does not support images", "doesn't support images",
+		"not support image", "not support images", "image input is not supported", "image input not supported",
+		"images are not supported", "image is not supported", "image_url is not supported", "image_url not supported",
+		"does not support vision", "doesn't support vision", "not support vision", "vision is not supported", "vision not supported",
+		"does not support multimodal", "doesn't support multimodal", "not support multimodal",
+		"multimodal is not supported", "multimodal not supported",
+		"unsupported content type", "content must be a string",
+		"unknown variant `image_url`", "unknown variant \"image_url\"", "unknown variant image_url",
+		"unsupported image_url", "image_url unsupported",
+		"only supports text", "text-only model", "not a vision model", "no vision support",
+		"not a multimodal model", "model is not multimodal",
+		"only supported by certain models", "image_url is only supported",
+	} {
+		if strings.Contains(lower, sig) {
+			return true
+		}
+	}
+	if strings.Contains(lower, "invalid content type") && (strings.Contains(lower, "image") || strings.Contains(lower, "vision")) {
+		return true
+	}
+	if strings.Contains(lower, "image") || strings.Contains(lower, "vision") || strings.Contains(lower, "multimodal") {
+		for _, verb := range []string{
+			"does not support", "doesn't support", "not supported", "unsupported",
+			"not support", "does not accept", "doesn't accept", "cannot accept", "can't accept",
+			"cannot process", "can't process", "does not handle", "cannot handle",
+		} {
+			if strings.Contains(lower, verb) {
+				return true
+			}
+		}
+	}
+	if strings.Contains(lower, "image_url") && (strings.Contains(lower, "unknown") || strings.Contains(lower, "unexpected") || strings.Contains(lower, "invalid type") || strings.Contains(lower, "expected a string") || strings.Contains(lower, "expected string")) {
+		return true
+	}
+	if strings.Contains(lower, "expected a string") && (strings.Contains(lower, "content") || strings.Contains(lower, "message")) {
+		return true
+	}
+	return false
+}
+
 func isRetryable(ctx context.Context, err error) bool {
 	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, ErrVisionUnsupported) {
 		return false
 	}
 	if errors.Is(err, context.Canceled) {
@@ -957,7 +1147,7 @@ func tryParseExtractJSON(text string) (ExtractResponse, error) {
 		if len(arr) > 0 && len(normalizeSuggestions(arr)) == 0 {
 			return ExtractResponse{}, ErrMalformedResponse
 		}
-		return ExtractResponse{Tasks: normalizeSuggestions(arr), Updates: []TaskUpdate{}}, nil
+		return ExtractResponse{Tasks: normalizeSuggestions(arr), Updates: []TaskUpdate{}, ImageNotes: []ImageNote{}}, nil
 	}
 	if !strings.HasPrefix(text, "{") {
 		return ExtractResponse{}, errNotTaskJSON
@@ -968,15 +1158,16 @@ func tryParseExtractJSON(text string) (ExtractResponse, error) {
 	}
 	rawTasks, hasTasks := fields["tasks"]
 	rawUpdates, hasUpdates := fields["updates"]
-	if !hasTasks && !hasUpdates {
+	rawNotes, hasNotes := fields["image_notes"]
+	if !hasTasks && !hasUpdates && !hasNotes {
 		// Some models emit {"title": ...} directly for a single task.
 		var single TaskSuggestion
 		if err := json.Unmarshal([]byte(text), &single); err == nil && strings.TrimSpace(single.Title) != "" {
-			return ExtractResponse{Tasks: normalizeSuggestions([]TaskSuggestion{single}), Updates: []TaskUpdate{}}, nil
+			return ExtractResponse{Tasks: normalizeSuggestions([]TaskSuggestion{single}), Updates: []TaskUpdate{}, ImageNotes: []ImageNote{}}, nil
 		}
 		return ExtractResponse{}, errNotTaskJSON
 	}
-	resp := ExtractResponse{Tasks: []TaskSuggestion{}, Updates: []TaskUpdate{}}
+	resp := ExtractResponse{Tasks: []TaskSuggestion{}, Updates: []TaskUpdate{}, ImageNotes: []ImageNote{}}
 	if hasTasks {
 		trimmed := bytes.TrimSpace(rawTasks)
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
@@ -1011,7 +1202,45 @@ func tryParseExtractJSON(text string) (ExtractResponse, error) {
 			resp.Updates = normalizeUpdates(updates)
 		}
 	}
+	if hasNotes {
+		trimmed := bytes.TrimSpace(rawNotes)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var notes []ImageNote
+			if err := json.Unmarshal(trimmed, &notes); err != nil {
+				var single ImageNote
+				if serr := json.Unmarshal(trimmed, &single); serr != nil {
+					return ExtractResponse{}, ErrMalformedResponse
+				}
+				notes = []ImageNote{single}
+			}
+			resp.ImageNotes = normalizeImageNotes(notes)
+		}
+	}
 	return resp, nil
+}
+
+func normalizeImageNotes(in []ImageNote) []ImageNote {
+	out := make([]ImageNote, 0, len(in))
+	for _, n := range in {
+		n.ImageID = NormalizeImageNoteID(n.ImageID)
+		n.Kind = NormalizeImageNoteKind(n.Kind)
+		if n.ImageID == "" || n.Kind == "" {
+			continue
+		}
+		n.Fact = strings.Join(strings.Fields(scrubNormalizedField(strings.TrimSpace(n.Fact))), " ")
+		if r := []rune(n.Fact); len(r) > 240 {
+			n.Fact = string(r[:240])
+		}
+		out = append(out, n)
+	}
+	return out
+}
+
+// scrubNormalizedField applies secret/credential scrubbing BEFORE any rune
+// truncation so a partially truncated code can never survive downstream.
+func scrubNormalizedField(s string) string {
+	s = summaryCredentialRe.ReplaceAllString(s, ImageSummaryCredentialPlaceholder)
+	return redact.Scrub(s)
 }
 
 func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
@@ -1021,11 +1250,11 @@ func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
 		if u.TaskID == "" {
 			continue
 		}
-		u.AppendDetail = strings.TrimSpace(u.AppendDetail)
+		u.AppendDetail = scrubNormalizedField(strings.TrimSpace(u.AppendDetail))
 		if r := []rune(u.AppendDetail); len(r) > 500 {
 			u.AppendDetail = string(r[:500])
 		}
-		u.Deadline = strings.TrimSpace(u.Deadline)
+		u.Deadline = scrubNormalizedField(strings.TrimSpace(u.Deadline))
 		if r := []rune(u.Deadline); len(r) > 80 {
 			u.Deadline = string(r[:80])
 		}
@@ -1050,18 +1279,18 @@ func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
 func normalizeSuggestions(in []TaskSuggestion) []TaskSuggestion {
 	out := make([]TaskSuggestion, 0, len(in))
 	for _, t := range in {
-		t.Title = strings.Join(strings.Fields(strings.TrimSpace(t.Title)), " ")
+		t.Title = strings.Join(strings.Fields(scrubNormalizedField(strings.TrimSpace(t.Title))), " ")
 		if t.Title == "" {
 			continue
 		}
 		if len([]rune(t.Title)) > 120 {
 			t.Title = string([]rune(t.Title)[:120])
 		}
-		t.Detail = strings.TrimSpace(t.Detail)
+		t.Detail = scrubNormalizedField(strings.TrimSpace(t.Detail))
 		if len([]rune(t.Detail)) > 600 {
 			t.Detail = string([]rune(t.Detail)[:600])
 		}
-		t.Deadline = strings.TrimSpace(t.Deadline)
+		t.Deadline = scrubNormalizedField(strings.TrimSpace(t.Deadline))
 		if len([]rune(t.Deadline)) > 80 {
 			t.Deadline = string([]rune(t.Deadline)[:80])
 		}

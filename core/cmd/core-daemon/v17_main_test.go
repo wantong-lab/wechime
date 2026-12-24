@@ -16,8 +16,8 @@ import (
 )
 
 func TestV17DaemonVersion(t *testing.T) {
-	if version != "1.8.0" {
-		t.Fatalf("version = %q, want 1.8.0", version)
+	if version != "1.8.1" {
+		t.Fatalf("version = %q, want 1.8.1", version)
 	}
 }
 

@@ -1,13 +1,20 @@
 package main
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/json"
+	"image"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+
+	_ "image/jpeg"
+	_ "image/png"
 )
 
 type fixtureServer struct {
@@ -15,6 +22,17 @@ type fixtureServer struct {
 	mu       sync.Mutex
 	fixtures []CaseFixture
 	counter  map[int]int
+	// matchCounts records how many requests matched each fixture index.
+	matchCounts map[int]int
+}
+
+func (f *fixtureServer) fixtureMatchCount(i int) int {
+	if f == nil {
+		return 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.matchCounts[i]
 }
 
 func prepareFixtures(fixtures []CaseFixture, seedIDs []string) []CaseFixture {
@@ -54,7 +72,7 @@ func prepareFixtures(fixtures []CaseFixture, seedIDs []string) []CaseFixture {
 }
 
 func newFixtureServer(fixtures []CaseFixture) *fixtureServer {
-	fs := &fixtureServer{fixtures: fixtures, counter: map[int]int{}}
+	fs := &fixtureServer{fixtures: fixtures, counter: map[int]int{}, matchCounts: map[int]int{}}
 	fs.server = httptest.NewServer(http.HandlerFunc(fs.handle))
 	return fs
 }
@@ -73,37 +91,88 @@ func (f *fixtureServer) URL() string {
 }
 
 type fixtureRequest struct {
-	Kind      string
-	UserText  string
-	SystemTxt string
+	Kind       string
+	UserText   string
+	SystemTxt  string
+	Markers    []fixtureMarker
+	ImageURLs  []string
+	Unpaired   int
+	PayloadLen int
 }
 
-func extractTextPart(raw json.RawMessage) string {
+// fixtureMarker is one paired "[附图 img_k — 对应消息 #N]" text part followed
+// by its image_url part in the native multimodal wire format.
+type fixtureMarker struct {
+	Tag     string
+	LineNum int
+	URL     string
+}
+
+var imageAnchorMarkerRe = regexp.MustCompile(`^\[附图\s+(img_\d+)\s*—\s*对应消息\s+#(\d+)\]$`)
+
+func parseFixtureUserContent(raw json.RawMessage) (text string, markers []fixtureMarker, imageURLs []string, unpaired int) {
 	trimmed := strings.TrimSpace(string(raw))
 	if trimmed == "" {
-		return ""
+		return "", nil, nil, 0
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
+		return s, nil, nil, 0
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type     string `json:"type"`
+		Text     string `json:"text"`
+		ImageURL *struct {
+			URL string `json:"url"`
+		} `json:"image_url"`
 	}
-	if err := json.Unmarshal(raw, &parts); err == nil {
-		var b strings.Builder
-		for _, p := range parts {
+	if err := json.Unmarshal(raw, &parts); err != nil {
+		return "", nil, nil, 0
+	}
+	var textParts []string
+	var pending *fixtureMarker
+	flushUnpaired := func() {
+		if pending != nil {
+			markers = append(markers, *pending)
+			pending = nil
+			unpaired++
+		}
+	}
+	for _, p := range parts {
+		switch strings.ToLower(strings.TrimSpace(p.Type)) {
+		case "text":
 			if p.Text != "" {
-				if b.Len() > 0 {
-					b.WriteByte('\n')
-				}
-				b.WriteString(p.Text)
+				textParts = append(textParts, p.Text)
+			}
+			if m := imageAnchorMarkerRe.FindStringSubmatch(strings.TrimSpace(p.Text)); len(m) == 3 {
+				flushUnpaired()
+				num, _ := strconv.Atoi(m[2])
+				pending = &fixtureMarker{Tag: m[1], LineNum: num}
+			} else {
+				flushUnpaired()
+			}
+		case "image_url":
+			url := ""
+			if p.ImageURL != nil {
+				url = strings.TrimSpace(p.ImageURL.URL)
+			}
+			imageURLs = append(imageURLs, url)
+			if pending != nil {
+				pending.URL = url
+				markers = append(markers, *pending)
+				pending = nil
+			} else {
+				unpaired++
 			}
 		}
-		return b.String()
 	}
-	return ""
+	flushUnpaired()
+	return strings.Join(textParts, "\n"), markers, imageURLs, unpaired
+}
+
+func extractTextPart(raw json.RawMessage) string {
+	text, _, _, _ := parseFixtureUserContent(raw)
+	return text
 }
 
 func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
@@ -117,7 +186,7 @@ func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, 8<<20))
+	body, err := io.ReadAll(io.LimitReader(r.Body, 16<<20))
 	if err != nil {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
@@ -132,14 +201,17 @@ func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	parsed := fixtureRequest{}
+	parsed := fixtureRequest{PayloadLen: len(body)}
 	for _, m := range req.Messages {
-		text := extractTextPart(m.Content)
 		switch m.Role {
 		case "system":
-			parsed.SystemTxt += text
+			parsed.SystemTxt += extractTextPart(m.Content)
 		case "user":
-			parsed.UserText = text
+			userText, markers, urls, unpaired := parseFixtureUserContent(m.Content)
+			parsed.UserText = userText
+			parsed.Markers = markers
+			parsed.ImageURLs = urls
+			parsed.Unpaired = unpaired
 		}
 	}
 	if strings.Contains(parsed.SystemTxt, "客观的微信截图描述助手") ||
@@ -189,9 +261,10 @@ func (f *fixtureServer) reply(req fixtureRequest) (string, string) {
 				break
 			}
 		}
-		if !ok {
+		if !ok || !fixtureImageRequirementsMet(fx, req) {
 			continue
 		}
+		f.matchCounts[i]++
 		idx := f.counter[i]
 		f.counter[i] = idx + 1
 		if len(fx.Sequence) > 0 {
@@ -227,4 +300,90 @@ func defaultFixtureContent(kind string) string {
 		return `{"summary":""}`
 	}
 	return `{"tasks":[],"updates":[]}`
+}
+
+func hasFixtureImageConstraints(fx CaseFixture) bool {
+	return fx.RequireImageCount > 0 ||
+		len(fx.RequireImageOrder) > 0 ||
+		len(fx.RequireImageLines) > 0 ||
+		fx.RequireDistinctImages ||
+		fx.RequireDecodableImages
+}
+
+func fixtureImageRequirementsMet(fx CaseFixture, req fixtureRequest) bool {
+	if fx.RequireImageCount > 0 {
+		if len(req.ImageURLs) != fx.RequireImageCount || len(req.Markers) != fx.RequireImageCount || req.Unpaired != 0 {
+			return false
+		}
+	}
+	if len(fx.RequireImageOrder) > 0 {
+		if len(req.Markers) != len(fx.RequireImageOrder) || req.Unpaired != 0 {
+			return false
+		}
+		for i, tag := range fx.RequireImageOrder {
+			if req.Markers[i].Tag != tag || req.Markers[i].URL == "" {
+				return false
+			}
+		}
+	}
+	if len(fx.RequireImageLines) > 0 {
+		if len(req.Markers) != len(fx.RequireImageLines) || req.Unpaired != 0 {
+			return false
+		}
+		for i, line := range fx.RequireImageLines {
+			if req.Markers[i].LineNum != line || req.Markers[i].URL == "" {
+				return false
+			}
+		}
+	}
+	if fx.RequireDistinctImages {
+		if len(req.ImageURLs) == 0 {
+			return false
+		}
+		seen := make(map[string]struct{}, len(req.ImageURLs))
+		for _, u := range req.ImageURLs {
+			if u == "" {
+				return false
+			}
+			if _, dup := seen[u]; dup {
+				return false
+			}
+			seen[u] = struct{}{}
+		}
+	}
+	if fx.RequireDecodableImages {
+		if len(req.ImageURLs) == 0 {
+			return false
+		}
+		for _, u := range req.ImageURLs {
+			if !decodableDataURL(u) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+func decodableDataURL(raw string) bool {
+	u := strings.TrimSpace(raw)
+	if !strings.HasPrefix(u, "data:image/") {
+		return false
+	}
+	idx := strings.Index(u, ",")
+	if idx < 0 || idx+1 >= len(u) {
+		return false
+	}
+	header := strings.ToLower(u[:idx])
+	if !strings.Contains(header, ";base64") {
+		return false
+	}
+	data, err := base64.StdEncoding.DecodeString(u[idx+1:])
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	cfg, format, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return false
+	}
+	return format == "png" || format == "jpeg"
 }

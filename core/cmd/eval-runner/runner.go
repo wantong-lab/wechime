@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -124,6 +125,7 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 	cfg.LLMRetries = 0
 	cfg.LLMTimeoutSec = 5
 	cfg.VisionEnabled = c.VisionEnabled
+	cfg.VisionModel = strings.TrimSpace(c.VisionModel)
 	cfg.AttachmentExtractEnabled = c.AttachmentExtractEnabled
 	cfg.LookbackHours = 3
 	if c.LookbackHours > 0 {
@@ -190,6 +192,15 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 		return out
 	}
 	out.SessionsFailed = res.SessionsFailed
+	// Native multimodal fixtures that never matched (e.g. wrong img_k ordering)
+	// must fail the case even when the default empty response happens to pass.
+	if fixtureSrv != nil {
+		for i, fx := range c.Fixtures {
+			if hasFixtureImageConstraints(fx) && fixtureSrv.fixtureMatchCount(i) == 0 {
+				addTag(&out.Tags, fmt.Sprintf("native_image_fixture_unmatched_%d", i))
+			}
+		}
+	}
 
 	tasks, _, listErr := st.ListTasks(context.Background(), store.TaskFilter{})
 	if listErr != nil {

@@ -19,15 +19,16 @@ const (
 // Bounded session_sync_state.last_error_code values. Raw error strings (which
 // may contain paths, wxids or upstream payloads) are NEVER persisted.
 const (
-	SessionErrNone         = ""
-	SessionErrRead         = "read_error"
-	SessionErrLLM          = "llm_error"
-	SessionErrLLMTruncated = "llm_truncated"
-	SessionErrDecrypt      = "decrypt_error"
-	SessionErrTimeout      = "timeout"
-	SessionErrCancelled    = "cancelled"
-	SessionErrStore        = "store_error"
-	SessionErrInternal     = "internal_error"
+	SessionErrNone              = ""
+	SessionErrRead              = "read_error"
+	SessionErrLLM               = "llm_error"
+	SessionErrLLMTruncated      = "llm_truncated"
+	SessionErrVisionUnsupported = "vision_unsupported"
+	SessionErrDecrypt           = "decrypt_error"
+	SessionErrTimeout           = "timeout"
+	SessionErrCancelled         = "cancelled"
+	SessionErrStore             = "store_error"
+	SessionErrInternal          = "internal_error"
 )
 
 // SessionSyncState mirrors one session_sync_state row.
@@ -62,6 +63,8 @@ func NormalizeSessionErrorCode(code string) string {
 		return SessionErrLLM
 	case SessionErrLLMTruncated, "truncated", "llm_length":
 		return SessionErrLLMTruncated
+	case SessionErrVisionUnsupported, "vision", "image_unsupported":
+		return SessionErrVisionUnsupported
 	case SessionErrDecrypt:
 		return SessionErrDecrypt
 	case SessionErrTimeout:

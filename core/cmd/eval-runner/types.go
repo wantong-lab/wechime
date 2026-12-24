@@ -24,8 +24,9 @@ type EvalCase struct {
 	LLMBackend    string `json:"llm_backend,omitempty"` // optional offline override
 	LLMRetries    *int   `json:"llm_retries,omitempty"`
 
-	VisionEnabled            bool `json:"vision_enabled,omitempty"`
-	AttachmentExtractEnabled bool `json:"attachment_extract_enabled,omitempty"`
+	VisionEnabled            bool   `json:"vision_enabled,omitempty"`
+	VisionModel              string `json:"vision_model,omitempty"`
+	AttachmentExtractEnabled bool   `json:"attachment_extract_enabled,omitempty"`
 
 	Sessions       []CaseSession   `json:"sessions"`
 	Messages       []CaseMessage   `json:"messages"`
@@ -111,6 +112,16 @@ type CaseFixture struct {
 	Require  []string        `json:"require,omitempty"`
 	Response json.RawMessage `json:"response,omitempty"`
 	Sequence []FixtureReply  `json:"sequence,omitempty"`
+
+	// Native multimodal wire-format assertions. When any is set, the fixture
+	// only matches when attached images are paired with "[附图 img_k — 对应消息 #N]"
+	// markers in exact order; runCase also fails the case if the fixture never
+	// matched, so negative golden cases still verify image ordering.
+	RequireImageCount      int      `json:"require_image_count,omitempty"`
+	RequireImageOrder      []string `json:"require_image_order,omitempty"`
+	RequireImageLines      []int    `json:"require_image_lines,omitempty"`
+	RequireDistinctImages  bool     `json:"require_distinct_images,omitempty"`
+	RequireDecodableImages bool     `json:"require_decodable_images,omitempty"`
 }
 
 type FixtureReply struct {

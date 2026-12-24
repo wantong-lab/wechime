@@ -5,6 +5,7 @@
   "category": "image_notice",
   "description": "A one-on-one pure-image notice is actionable via the objective image summary and anchors on the image message.",
   "vision_enabled": true,
+  "vision_model": "eval-vision-model",
   "sessions": [
     {
       "talker": "contact_a",

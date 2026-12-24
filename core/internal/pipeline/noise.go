@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"wx-todo-studio/core/internal/llm"
 	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/wechat"
 )
@@ -397,29 +398,43 @@ const (
 	digestDefaultMaxLineRunes = 240
 	maxQuoteSnippetRunes      = 80
 	digestLinePrefixBudget    = 8 // "#NN [前文] " + newline estimate for batching cost
+
+	// Hard native multimodal per-batch caps. A batch never exceeds 4 MiB of
+	// decoded image bytes or an estimated 8 MiB of full JSON request payload.
+	maxBatchRawImageBytes        = 4 * 1024 * 1024
+	maxBatchJSONPayloadBytes     = 8 * 1024 * 1024
+	nativeImageJSONOverheadBytes = 64 * 1024
 )
 
 // DigestEntry is one message admitted to a digest batch. Overlap marks a
 // read-only copy of a trailing line from the previous batch ([前文]).
 // ImageSummary carries an objective image caption in a side channel; it is
-// NEVER written back into Msg.Content.
+// NEVER written back into Msg.Content. HasNativeImage/ImageTag attach a
+// native multimodal image to this line (rendered as "[附图 img_k]") without
+// mutating Msg.Content; NativeImageBytes feeds the per-batch payload caps.
 type DigestEntry struct {
-	Msg           wechat.Message
-	Overlap       bool
-	ImageSummary  string
-	OriginalIndex int
+	Msg              wechat.Message
+	Overlap          bool
+	ImageSummary     string
+	OriginalIndex    int
+	HasNativeImage   bool
+	ImageTag         string
+	NativeImageBytes int
 }
 
 // DigestLineMeta is the structured batch index entry for one emitted digest
-// line (1-based lineNum -> message, overlap flag, kind, side image summary).
+// line (1-based lineNum -> message, overlap flag, kind, side image summary or
+// native image tag).
 type DigestLineMeta struct {
-	LineNum       int
-	Msg           wechat.Message
-	IsOverlap     bool
-	ContextOnly   bool
-	Kind          MessageClass
-	ImageSummary  string
-	OriginalIndex int
+	LineNum        int
+	Msg            wechat.Message
+	IsOverlap      bool
+	ContextOnly    bool
+	Kind           MessageClass
+	ImageSummary   string
+	OriginalIndex  int
+	HasNativeImage bool
+	ImageTag       string
 }
 
 // DigestBatch is one bounded digest batch with its overlap prefix and native
@@ -502,17 +517,19 @@ func formatDigestMessageText(m wechat.Message, maxLineRunes int) (string, bool) 
 const digestImageSummaryLineLimit = 800
 
 // classifyDigestEntry classifies one digest entry. A type=3 image carrying a
-// non-empty side-table caption is actionable even when Msg.Content is the
-// "[图片]" placeholder, so pure-image 1-on-1 notifications are never dropped.
+// non-empty side-table caption or an attached native multimodal image is
+// actionable even when Msg.Content is the "[图片]" placeholder, so pure-image
+// 1-on-1 notifications are never dropped.
 func classifyDigestEntry(ent DigestEntry) MessageClass {
-	if ent.Msg.Type == 3 && strings.TrimSpace(ent.ImageSummary) != "" {
+	if ent.Msg.Type == 3 && (strings.TrimSpace(ent.ImageSummary) != "" || ent.HasNativeImage) {
 		return ClassActionable
 	}
 	return ClassifyMessage(ent.Msg)
 }
 
 // formatDigestEntryText renders the body text for one digest entry using the
-// side-table ImageSummary when present (never mutating Msg.Content).
+// side-table ImageSummary or native image marker when present (never mutating
+// Msg.Content).
 func formatDigestEntryText(ent DigestEntry, maxLineRunes int) (string, bool) {
 	if ent.Msg.Type == 3 && strings.TrimSpace(ent.ImageSummary) != "" {
 		summary := collapseDigestText(redact.Scrub(ent.ImageSummary))
@@ -533,6 +550,20 @@ func formatDigestEntryText(ent DigestEntry, maxLineRunes int) (string, bool) {
 			}
 			return text, true
 		}
+	}
+	if ent.Msg.Type == 3 && ent.HasNativeImage && !ent.Overlap {
+		marker := llm.ImageTagMarker(ent.ImageTag)
+		text := marker
+		if base := collapseDigestText(redact.Scrub(ent.Msg.Content)); base != "" &&
+			!placeholderOnlyRe.MatchString(base) && !strings.EqualFold(base, "[图片]") {
+			text = base + " " + marker
+		}
+		if maxLineRunes > 0 {
+			if r := []rune(text); len(r) > maxLineRunes {
+				text = string(r[:maxLineRunes]) + "…"
+			}
+		}
+		return text, true
 	}
 	return formatDigestMessageText(ent.Msg, maxLineRunes)
 }
@@ -611,6 +642,19 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 		opts[0].applyDefaults(&o)
 	}
 	name := digestSessionName(sessionName)
+	// [前文] overlap entries NEVER carry image side channels: neither native
+	// attachments nor side-table captions may be attached or rendered for them.
+	normalized := make([]DigestEntry, len(entries))
+	for i, ent := range entries {
+		if ent.Overlap {
+			ent.HasNativeImage = false
+			ent.ImageTag = ""
+			ent.NativeImageBytes = 0
+			ent.ImageSummary = ""
+		}
+		normalized[i] = ent
+	}
+	entries = normalized
 	type candidate struct {
 		ent     DigestEntry
 		overlap bool
@@ -645,6 +689,18 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 		}
 		cands = kept
 	}
+	// Assign provisional sequential per-batch img_1..img_k tags so provisional
+	// line lengths cover the real markers before rune-budget trimming.
+	nativeTagCounter := 0
+	for i := range cands {
+		ent := &cands[i].ent
+		if !ent.Overlap && ent.Msg.Type == 3 && ent.HasNativeImage {
+			nativeTagCounter++
+			ent.ImageTag = fmt.Sprintf("img_%d", nativeTagCounter)
+		} else {
+			ent.ImageTag = ""
+		}
+	}
 	// Render provisional lines to measure the rune budget. If the body exceeds
 	// MaxRunes, drop leading WHOLE lines (oldest / [前文] context first) and
 	// never slice inside a line or a UTF-8 sequence.
@@ -676,6 +732,18 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 		}
 		cands = cands[trimCount:]
 	}
+	// Re-index visible native images sequentially from img_1 AFTER trimming so
+	// tags never drift across batches or dropped leading lines.
+	nativeTagCounter = 0
+	for i := range cands {
+		ent := &cands[i].ent
+		if !ent.Overlap && ent.Msg.Type == 3 && ent.HasNativeImage {
+			nativeTagCounter++
+			ent.ImageTag = fmt.Sprintf("img_%d", nativeTagCounter)
+		} else {
+			ent.ImageTag = ""
+		}
+	}
 	// Re-render kept candidates with final consecutive line numbers and build
 	// metas only for lines actually displayed.
 	bodyLines := make([]string, 0, len(cands))
@@ -689,14 +757,21 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 		}
 		lineNum = nextNum
 		bodyLines = append(bodyLines, line)
+		hasNative := !c.overlap && c.ent.Msg.Type == 3 && c.ent.HasNativeImage && c.ent.ImageTag != ""
+		tag := ""
+		if hasNative {
+			tag = c.ent.ImageTag
+		}
 		metas = append(metas, DigestLineMeta{
-			LineNum:       lineNum,
-			Msg:           c.ent.Msg,
-			IsOverlap:     c.overlap,
-			ContextOnly:   cls == ClassContextOnly,
-			Kind:          cls,
-			ImageSummary:  c.ent.ImageSummary,
-			OriginalIndex: c.ent.OriginalIndex,
+			LineNum:        lineNum,
+			Msg:            c.ent.Msg,
+			IsOverlap:      c.overlap,
+			ContextOnly:    cls == ClassContextOnly,
+			Kind:           cls,
+			ImageSummary:   c.ent.ImageSummary,
+			OriginalIndex:  c.ent.OriginalIndex,
+			HasNativeImage: hasNative,
+			ImageTag:       tag,
 		})
 	}
 	if len(bodyLines) == 0 {
@@ -762,6 +837,8 @@ func chunkDigestEntryBatchesWithOptions(sessionName string, isGroup bool, entrie
 	batches := make([]DigestBatch, 0, (len(entries)+o.MaxLines-1)/o.MaxLines)
 	var cur []DigestEntry
 	cost := 0
+	rawImageBytes := 0
+	imageCount := 0
 	flush := func() {
 		if len(cur) == 0 {
 			return
@@ -774,17 +851,54 @@ func chunkDigestEntryBatchesWithOptions(sessionName string, isGroup bool, entrie
 		batches = append(batches, b)
 		cur = nil
 		cost = 0
+		rawImageBytes = 0
+		imageCount = 0
 	}
 	for _, ent := range entries {
-		text, ok := formatDigestEntryText(ent, o.MaxLineRunes)
-		lc := 0
-		if ok {
-			cls := classifyDigestEntry(ent)
-			rendered := renderDigestLine(0, ent.Msg, name, isGroup, o.Location, text, cls, false)
-			lc = utf8.RuneCountInString(rendered) + digestLinePrefixBudget
+		if ent.Overlap {
+			ent.HasNativeImage = false
+			ent.ImageTag = ""
+			ent.NativeImageBytes = 0
+			ent.ImageSummary = ""
 		}
+		computeCost := func(entry DigestEntry) int {
+			text, ok := formatDigestEntryText(entry, o.MaxLineRunes)
+			if !ok {
+				return 0
+			}
+			cls := classifyDigestEntry(entry)
+			rendered := renderDigestLine(0, entry.Msg, name, isGroup, o.Location, text, cls, false)
+			return utf8.RuneCountInString(rendered) + digestLinePrefixBudget
+		}
+		lc := computeCost(ent)
+		// Existing line/rune bounds flush first.
 		if len(cur) > 0 && (len(cur) >= o.MaxLines || (lc > 0 && cost+lc > o.MaxRunes)) {
 			flush()
+		}
+		// Native image per-batch caps: prefer keeping adjacent text + image
+		// together, but flush cleanly before an image that would exceed 4 MiB
+		// raw image bytes or an estimated 8 MiB full JSON request payload.
+		if isNativeImageEntry(ent) {
+			newRaw := rawImageBytes + ent.NativeImageBytes
+			newCount := imageCount + 1
+			if len(cur) > 0 && (newRaw > maxBatchRawImageBytes ||
+				estimateNativeImageJSONPayloadBytes(newRaw, cost+lc, newCount) > maxBatchJSONPayloadBytes) {
+				flush()
+				newRaw = ent.NativeImageBytes
+				newCount = 1
+			}
+			if newRaw > maxBatchRawImageBytes ||
+				estimateNativeImageJSONPayloadBytes(newRaw, lc, 1) > maxBatchJSONPayloadBytes {
+				// A single entry over the hard cap can never be sent with its
+				// image; drop only the native attachment (never exceed 8 MiB).
+				ent.HasNativeImage = false
+				ent.ImageTag = ""
+				ent.NativeImageBytes = 0
+				lc = computeCost(ent)
+			} else {
+				rawImageBytes = newRaw
+				imageCount = newCount
+			}
 		}
 		cur = append(cur, ent)
 		cost += lc
@@ -802,6 +916,11 @@ func chunkDigestEntryBatchesWithOptions(sessionName string, isGroup bool, entrie
 			for _, pm := range prevOwn[start:] {
 				oe := pm
 				oe.Overlap = true
+				// [前文] overlap lines never attach or render image side channels.
+				oe.HasNativeImage = false
+				oe.ImageTag = ""
+				oe.NativeImageBytes = 0
+				oe.ImageSummary = ""
 				b.Entries = append(b.Entries, oe)
 				b.OverlapEntries = append(b.OverlapEntries, oe)
 				b.Overlap = append(b.Overlap, oe.Msg)
@@ -810,6 +929,37 @@ func chunkDigestEntryBatchesWithOptions(sessionName string, isGroup bool, entrie
 		b.Entries = append(b.Entries, b.OwnEntries...)
 	}
 	return batches
+}
+
+func isNativeImageEntry(ent DigestEntry) bool {
+	return !ent.Overlap && ent.Msg.Type == 3 && ent.HasNativeImage
+}
+
+// base64EncodedLen returns the exact standard base64 length with padding.
+func base64EncodedLen(n int) int {
+	if n <= 0 {
+		return 0
+	}
+	return ((n + 2) / 3) * 4
+}
+
+// estimateNativeImageJSONPayloadBytes conservatively bounds the full JSON
+// request size for one batch carrying native images (base64 image data URLs,
+// binder markers, digest text and prompt/context overhead).
+func estimateNativeImageJSONPayloadBytes(rawImageBytes, digestRunes, imageCount int) int {
+	if rawImageBytes < 0 {
+		rawImageBytes = 0
+	}
+	if digestRunes < 0 {
+		digestRunes = 0
+	}
+	if imageCount < 0 {
+		imageCount = 0
+	}
+	return base64EncodedLen(rawImageBytes) +
+		digestRunes*4 +
+		imageCount*160 +
+		nativeImageJSONOverheadBytes
 }
 
 func (o *DigestOptions) applyDefaults(dst *DigestOptions) {

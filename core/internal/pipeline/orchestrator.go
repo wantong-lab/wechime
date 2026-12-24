@@ -81,15 +81,20 @@ type ImageExtractor interface {
 
 const maxVisionImageBytes = 2 * 1024 * 1024
 
+// visionUnsupportedHint is the deterministic user-actionable hint surfaced in
+// sync_runs.error and SSE sync.completed when a model rejects image input.
+const visionUnsupportedHint = "当前模型不支持图片输入，请在「AI 引擎」关闭「识别聊天图片」或指定独立识图模型"
+
 // Bounded session error codes persisted to session_sync_state.last_error_code.
 const (
-	errCodeRead         = store.SessionErrRead
-	errCodeLLM          = store.SessionErrLLM
-	errCodeLLMTruncated = store.SessionErrLLMTruncated
-	errCodeTimeout      = store.SessionErrTimeout
-	errCodeCancelled    = store.SessionErrCancelled
-	errCodeStore        = store.SessionErrStore
-	errCodeInternal     = store.SessionErrInternal
+	errCodeRead              = store.SessionErrRead
+	errCodeLLM               = store.SessionErrLLM
+	errCodeLLMTruncated      = store.SessionErrLLMTruncated
+	errCodeVisionUnsupported = store.SessionErrVisionUnsupported
+	errCodeTimeout           = store.SessionErrTimeout
+	errCodeCancelled         = store.SessionErrCancelled
+	errCodeStore             = store.SessionErrStore
+	errCodeInternal          = store.SessionErrInternal
 )
 
 func classifyLLMErrorCode(err error) string {
@@ -97,6 +102,8 @@ func classifyLLMErrorCode(err error) string {
 		return errCodeLLM
 	}
 	switch {
+	case errors.Is(err, llm.ErrVisionUnsupported):
+		return errCodeVisionUnsupported
 	case errors.Is(err, llm.ErrTruncatedResponse):
 		return errCodeLLMTruncated
 	case errors.Is(err, context.DeadlineExceeded):
@@ -174,6 +181,8 @@ type SyncResult struct {
 	SessionsDeferred     int      `json:"sessions_deferred"`
 	SkippedVoiceMessages int      `json:"skipped_voice_messages"`
 	ImagesSkipped        int      `json:"images_skipped,omitempty"`
+	VisionUnsupported    bool     `json:"vision_unsupported,omitempty"`
+	ErrorCode            string   `json:"error_code,omitempty"`
 	DurationMS           int64    `json:"duration_ms"`
 	Errors               []string `json:"errors,omitempty"`
 	Summary              string   `json:"summary,omitempty"`
@@ -528,7 +537,17 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			res.Errors = append(res.Errors, msg)
 			run.Error = msg
 		} else if res.SessionsFailed > 0 {
-			run.Error = fmt.Sprintf("%d session(s) failed; their watermarks were preserved for retry", res.SessionsFailed)
+			if res.VisionUnsupported {
+				res.ErrorCode = store.SessionErrVisionUnsupported
+				run.ErrorCode = store.SessionErrVisionUnsupported
+				run.Error = fmt.Sprintf("%d session(s) failed; error_code=%s; %s; their watermarks were preserved for retry",
+					res.SessionsFailed, store.SessionErrVisionUnsupported, visionUnsupportedHint)
+			} else {
+				run.Error = fmt.Sprintf("%d session(s) failed; their watermarks were preserved for retry", res.SessionsFailed)
+			}
+		}
+		if res.VisionUnsupported {
+			run.VisionUnsupported = true
 		}
 		res.Summary = fmt.Sprintf(
 			"sessions=%d with_new=%d failed=%d deferred=%d messages=%d tasks_created=%d duplicates=%d watermarks_advanced=%d skipped_voice=%d",
@@ -556,7 +575,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		if err := o.store.FinishSyncRun(context.Background(), run); err != nil {
 			o.logger.Error("finish sync run failed", "run_id", run.ID, "error", sanitizeSyncError(err))
 		}
-		o.publish("sync.completed", map[string]any{
+		completedEvent := map[string]any{
 			"run_id":                 res.RunID,
 			"status":                 res.Status,
 			"mode":                   res.Mode,
@@ -574,7 +593,12 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			"duration_ms":            res.DurationMS,
 			"error":                  run.Error,
 			"alert_tasks":            alertTasks,
-		})
+			"vision_unsupported":     res.VisionUnsupported,
+		}
+		if res.VisionUnsupported {
+			completedEvent["error_code"] = store.SessionErrVisionUnsupported
+		}
+		o.publish("sync.completed", completedEvent)
 	}
 	defer func() {
 		if r := recover(); r != nil {
@@ -885,6 +909,9 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 				}
 				if out.failed {
 					res.SessionsFailed++
+					if out.errCode == errCodeVisionUnsupported {
+						res.VisionUnsupported = true
+					}
 					if out.errMsg != "" && len(res.Errors) < 10 {
 						res.Errors = append(res.Errors, out.errMsg)
 					}
@@ -1332,7 +1359,9 @@ func (o *Orchestrator) processSession(
 				continue
 			}
 			sourceSeq, sourceTime := evidence.Msg.Seq, evidence.Msg.Time
-			rawTitle := strings.Join(strings.Fields(redact.Scrub(strings.TrimSpace(sug.Title))), " ")
+			// Scrub secrets and labelled credential/temp-code values BEFORE any
+			// rune truncation on every persisted output field.
+			rawTitle := strings.Join(strings.Fields(scrubTaskOutputText(sug.Title)), " ")
 			if rawTitle == "" {
 				continue
 			}
@@ -1343,11 +1372,11 @@ func (o *Orchestrator) processSession(
 			if r := []rune(title); len(r) > 120 {
 				title = string(r[:120])
 			}
-			detail := strings.Join(strings.Fields(redact.Scrub(strings.TrimSpace(sug.Detail))), " ")
+			detail := strings.Join(strings.Fields(scrubTaskOutputText(sug.Detail)), " ")
 			if r := []rune(detail); len(r) > 600 {
 				detail = string(r[:600])
 			}
-			deadlineRaw := strings.TrimSpace(redact.Scrub(sug.Deadline))
+			deadlineRaw := scrubTaskOutputText(sug.Deadline)
 			if r := []rune(deadlineRaw); len(r) > 80 {
 				deadlineRaw = string(r[:80])
 			}
@@ -1408,12 +1437,26 @@ func (o *Orchestrator) processSession(
 	}
 
 	// Opt-in objective screenshot summarization (vision_enabled defaults false).
+	// Side-table mode is preserved for Ollama and distinct vision_model configs.
 	// Captions live in a side table keyed by the original fresh slice index and
 	// are NEVER written into Message.Content, so OCR text cannot spoof sender
 	// authorship or group ownership evidence. Pre-watermark messages NEVER enter
 	// vision summarization.
+	vmode := visionModeForConfig(cfg)
 	imageSummaries := map[int]string{}
-	if cfg.VisionEnabled && !updatesOnly {
+	nativeImages := map[int]nativeImageAttachment{}
+	if vmode == visionModeNative && !updatesOnly {
+		// Native interleaved multimodal mode: decrypt/budget fresh images before
+		// noise filtering so pure-image notices survive placeholder filtering.
+		// The mention-only gate above and group relevance/isolated mention gates
+		// inside collectNativeImages run BEFORE any image read.
+		var ok bool
+		nativeImages, ok = o.collectNativeImages(ctx, account, talker, fresh, isGroup, selfNames, imageBudget, &out)
+		if !ok {
+			return out
+		}
+	}
+	if vmode == visionModeSideTable && !updatesOnly {
 		reader, _ := o.wechat.(ImageReader)
 		if reader != nil {
 			for idx, m := range fresh {
@@ -1509,7 +1552,11 @@ func (o *Orchestrator) processSession(
 					// preserve the watermark for retry.
 					out.failed = true
 					out.errCode = classifyLLMErrorCode(serr)
-					out.errMsg = "image summary failed: " + sanitizeSyncError(serr)
+					if errors.Is(serr, llm.ErrVisionUnsupported) {
+						out.errMsg = visionUnsupportedHint
+					} else {
+						out.errMsg = "image summary failed: " + sanitizeSyncError(serr)
+					}
 					return out
 				}
 				if summary := sanitizeImageSummary(summaryRaw); summary != "" {
@@ -1520,14 +1567,16 @@ func (o *Orchestrator) processSession(
 	}
 
 	// Deterministic 3-way noise filtering (actionable / context_only / noise),
-	// configured keyword noise filtering, and side-table image summaries.
-	// A type=3 image with a non-empty summary is actionable (bypassing
-	// placeholderOnlyRe) so pure-image 1-on-1 notifications are never dropped.
+	// configured keyword noise filtering, and image side channels.
+	// A type=3 image with a non-empty summary or a native multimodal attachment
+	// is actionable (bypassing placeholderOnlyRe) so pure-image 1-on-1
+	// notifications are never dropped.
 	type keptEntry struct {
-		origIdx int
-		msg     wechat.Message
-		cls     MessageClass
-		summary string
+		origIdx   int
+		msg       wechat.Message
+		cls       MessageClass
+		summary   string
+		hasNative bool
 	}
 	kept := make([]keptEntry, 0, len(fresh))
 	actionableCount := 0
@@ -1540,8 +1589,17 @@ func (o *Orchestrator) processSession(
 		if m.Type == 3 {
 			summary = imageSummaries[i]
 		}
+		hasNative := false
+		if m.Type == 3 {
+			if att, ok := nativeImages[i]; ok && len(att.Data) > 0 && !m.AppMsgNoise {
+				hasNative = true
+			}
+		}
 		cls := ClassifyMessage(m)
 		if m.Type == 3 && summary != "" {
+			cls = ClassActionable
+		}
+		if hasNative {
 			cls = ClassActionable
 		}
 		if cls == ClassNoise {
@@ -1556,10 +1614,10 @@ func (o *Orchestrator) processSession(
 				continue
 			}
 		}
-		kept = append(kept, keptEntry{origIdx: i, msg: m, cls: cls, summary: summary})
+		kept = append(kept, keptEntry{origIdx: i, msg: m, cls: cls, summary: summary, hasNative: hasNative})
 		if cls == ClassActionable {
 			actionableCount++
-			if !(m.Type == 3 && summary != "" && isPureImageNoiseSummary(summary)) {
+			if hasNative || !(m.Type == 3 && summary != "" && isPureImageNoiseSummary(summary)) {
 				substantiveActionable++
 			}
 		}
@@ -1612,11 +1670,18 @@ func (o *Orchestrator) processSession(
 
 	entries := make([]DigestEntry, len(kept))
 	for i := range kept {
-		entries[i] = DigestEntry{
+		ent := DigestEntry{
 			Msg:           kept[i].msg,
 			ImageSummary:  kept[i].summary,
 			OriginalIndex: kept[i].origIdx,
 		}
+		if kept[i].hasNative {
+			if att, ok := nativeImages[kept[i].origIdx]; ok && len(att.Data) > 0 {
+				ent.HasNativeImage = true
+				ent.NativeImageBytes = len(att.Data)
+			}
+		}
+		entries[i] = ent
 	}
 	digestOpts := DigestOptions{
 		MaxLines:     profile.MaxLines,
@@ -1680,6 +1745,10 @@ func (o *Orchestrator) processSession(
 			lineIndex[meta.LineNum] = meta
 		}
 		visibleActionable := visibleNativeActionableLines(metas)
+		var batchImages []llm.DigestImage
+		if vmode == visionModeNative && !updatesOnly {
+			batchImages = buildBatchImages(metas, nativeImages)
+		}
 		selfMsgCount, atSelfCount, atAllCount := 0, 0, 0
 		for _, ent := range batch.OwnEntries {
 			m := ent.Msg
@@ -1725,14 +1794,23 @@ func (o *Orchestrator) processSession(
 			UpdatesOnly:        updatesOnly,
 			SelfRoleProfile:    cfg.SelfRoleProfile,
 			ContextProfile:     profile,
+			Images:             batchImages,
 		})
 		if err != nil {
 			// Critical: LLM failure means DO NOT advance this session's watermark.
+			// ErrVisionUnsupported fails ONLY this session (never retries
+			// text-only) with a user-actionable hint so sibling text sessions
+			// still commit cleanly.
 			out.failed = true
 			out.errCode = classifyLLMErrorCode(err)
-			out.errMsg = "LLM extraction failed: " + sanitizeSyncError(err)
+			if errors.Is(err, llm.ErrVisionUnsupported) {
+				out.errMsg = visionUnsupportedHint
+			} else {
+				out.errMsg = "LLM extraction failed: " + sanitizeSyncError(err)
+			}
 			return out
 		}
+		imageGate := newNativeImageGate(vmode == visionModeNative && !updatesOnly, resp.ImageNotes)
 		if !updatesOnly && isGroup && len(resp.Tasks) > 0 {
 			validStructure := false
 			for _, sug := range resp.Tasks {
@@ -1754,11 +1832,11 @@ func (o *Orchestrator) processSession(
 			var resolve func(llm.TaskSuggestion) (DigestLineMeta, bool)
 			if isGroup {
 				resolve = func(sug llm.TaskSuggestion) (DigestLineMeta, bool) {
-					return verifyGroupTaskEvidence(sug, lineIndex, selfNames)
+					return verifyGroupTaskEvidence(sug, lineIndex, selfNames, imageGate)
 				}
 			} else {
 				resolve = func(sug llm.TaskSuggestion) (DigestLineMeta, bool) {
-					return verifyPrivateTaskEvidence(sug, lineIndex, visibleActionable)
+					return verifyPrivateTaskEvidence(sug, lineIndex, visibleActionable, imageGate)
 				}
 			}
 			if !processSuggestions(resp.Tasks, resolve, batch.Entries) {
@@ -1766,7 +1844,7 @@ func (o *Orchestrator) processSession(
 			}
 		}
 		if len(resp.Updates) > 0 {
-			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile) {
+			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, imageGate) {
 				return out
 			}
 		}
@@ -2279,8 +2357,12 @@ func groupTaskAnchorStructurallyValid(sug llm.TaskSuggestion, index map[int]Dige
 // verifyGroupTaskEvidence is the deterministic Go gate for group-chat task
 // suggestions. It returns the exact native evidence line to anchor SourceSeq /
 // SourceTime on, or ok=false to veto the suggestion.
-func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, selfNames []string) (DigestLineMeta, bool) {
+func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, selfNames []string, opts ...nativeImageGate) (DigestLineMeta, bool) {
 	var zero DigestLineMeta
+	var gate nativeImageGate
+	if len(opts) > 0 {
+		gate = opts[0]
+	}
 	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
 		return zero, false
 	}
@@ -2292,6 +2374,10 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 		return zero, false
 	}
 	if metaIsPureErrorImage(anchor) {
+		return zero, false
+	}
+	// Native pure-image anchor: only kind=notice evidence may create a task.
+	if !gate.allowNewTaskAnchor(anchor) {
 		return zero, false
 	}
 	// Collect valid support lines (non-overlap only).
@@ -2318,7 +2404,7 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 	// image anchor must still carry a real @我 / metadata @所有人 signal or an
 	// explicit self-claim (never OCR text, because captions live in a side
 	// table and never enter Message.Content/AuthoredText).
-	if anchor.Msg.Type == 3 && strings.TrimSpace(anchor.ImageSummary) != "" {
+	if anchor.Msg.Type == 3 && (strings.TrimSpace(anchor.ImageSummary) != "" || anchor.HasNativeImage) {
 		if !(anchor.Msg.AtSelf || atAllMetaSignal(anchor.Msg) || isSelfClaimMessage(anchor.Msg) || selfClaim != nil) {
 			return zero, false
 		}
@@ -2340,6 +2426,9 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 				continue
 			}
 			if lineHasSelfRelevance(sup.Msg, selfNames) {
+				if !gate.allowNewTaskAnchor(sup) {
+					continue
+				}
 				return sup, true
 			}
 			if selfClaim != nil {
@@ -2372,8 +2461,12 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 // pure-error image. A truly omitted JSON anchor is accepted ONLY when the
 // batch has exactly one visible native non-overlap actionable line (never the
 // last batch line blindly).
-func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, visibleActionable []DigestLineMeta) (DigestLineMeta, bool) {
+func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, visibleActionable []DigestLineMeta, opts ...nativeImageGate) (DigestLineMeta, bool) {
 	var zero DigestLineMeta
+	var gate nativeImageGate
+	if len(opts) > 0 {
+		gate = opts[0]
+	}
 	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
 		return zero, false
 	}
@@ -2388,6 +2481,9 @@ func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineM
 		if !ok || meta.IsOverlap || meta.Kind == ClassNoise || metaIsPureErrorImage(meta) {
 			return zero, false
 		}
+		if !gate.allowNewTaskAnchor(meta) {
+			return zero, false
+		}
 		return meta, true
 	}
 	if sug.Anchor < 0 || sug.AnchorSet {
@@ -2396,7 +2492,11 @@ func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineM
 	if len(visibleActionable) != 1 {
 		return zero, false
 	}
-	return visibleActionable[0], true
+	meta := visibleActionable[0]
+	if !gate.allowNewTaskAnchor(meta) {
+		return zero, false
+	}
+	return meta, true
 }
 
 func normalizeUpdatePriority(raw string) string {
@@ -2450,7 +2550,12 @@ func (o *Orchestrator) applyTaskUpdates(
 	now time.Time,
 	out *sessionOutcome,
 	profile llm.ContextProfile,
+	opts ...nativeImageGate,
 ) bool {
+	var gate nativeImageGate
+	if len(opts) > 0 {
+		gate = opts[0]
+	}
 	for _, upd := range updates {
 		id := strings.TrimSpace(upd.TaskID)
 		if id == "" {
@@ -2477,6 +2582,9 @@ func (o *Orchestrator) applyTaskUpdates(
 			if isIsolatedOthersMention(meta.Msg) || metaIsPureErrorImage(meta) {
 				continue
 			}
+			if !gate.allowUpdateAnchor(meta) {
+				continue
+			}
 			anchorMeta = meta
 		} else {
 			if upd.AnchorSet && upd.Anchor <= 0 {
@@ -2485,6 +2593,9 @@ func (o *Orchestrator) applyTaskUpdates(
 			if upd.Anchor > 0 {
 				meta, ok := index[upd.Anchor]
 				if !ok || meta.IsOverlap || meta.Kind == ClassNoise || metaIsPureErrorImage(meta) {
+					continue
+				}
+				if !gate.allowUpdateAnchor(meta) {
 					continue
 				}
 				anchorMeta = meta
@@ -2497,6 +2608,9 @@ func (o *Orchestrator) applyTaskUpdates(
 					continue
 				}
 				anchorMeta = visibleActionable[0]
+				if !gate.allowUpdateAnchor(anchorMeta) {
+					continue
+				}
 			}
 		}
 		anchorTalker := strings.TrimSpace(anchorMeta.Msg.Talker)
@@ -2507,8 +2621,9 @@ func (o *Orchestrator) applyTaskUpdates(
 		deadlineAllowed := hasTimeEvidence(nativeText)
 		priorityAllowed := hasPriorityEvidence(nativeText)
 
-		appendDetail := previewRunes(redact.Scrub(strings.TrimSpace(upd.AppendDetail)), 500)
-		deadline := previewRunes(redact.Scrub(strings.TrimSpace(upd.Deadline)), 80)
+		// Scrub secrets and labelled credential/temp-code values BEFORE truncation.
+		appendDetail := previewRunes(scrubTaskOutputText(upd.AppendDetail), 500)
+		deadline := previewRunes(scrubTaskOutputText(upd.Deadline), 80)
 		priority := normalizeUpdatePriority(upd.Priority)
 		if deadline != "" && !deadlineAllowed {
 			deadline = ""
