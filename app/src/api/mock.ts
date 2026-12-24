@@ -1051,7 +1051,7 @@ function seedTasks(now: Date): Task[] {
     {
       id: 'tsk_mock_008',
       title: '更新简历与作品集（年度复盘）',
-      detail: '补充 wx-todo-studio 项目经历与架构图。',
+      detail: '补充 WeChime 项目经历与架构图。',
       platform: 'manual',
       priority: 'normal',
       deadlineRaw: '2027-01-05 20:00',

@@ -22,7 +22,7 @@ use sidecar::SidecarState;
 
 fn create_windows(app: &AppHandle) -> tauri::Result<()> {
     WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html#/main".into()))
-        .title("待办小蓝 · wx-todo-studio")
+        .title("待办小蓝 · WeChime")
         .inner_size(1160.0, 740.0)
         .min_inner_size(980.0, 640.0)
         .decorations(false)
@@ -119,7 +119,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("failed to build wx-todo-studio application")
+        .expect("failed to build WeChime application")
         .run(|app_handle, event| match event {
             #[cfg(target_os = "macos")]
             RunEvent::Reopen { .. } => {
@@ -135,4 +135,35 @@ pub fn run() {
             }
             _ => {}
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::Value;
+
+    fn tauri_conf() -> Value {
+        serde_json::from_str(include_str!("../tauri.conf.json"))
+            .expect("tauri.conf.json must be valid JSON")
+    }
+
+    #[test]
+    fn tauri_conf_uses_wechime_product_name_without_renaming_binary_or_bundle_id() {
+        let conf = tauri_conf();
+        assert_eq!(conf["productName"], "WeChime");
+        assert_eq!(conf["identifier"], "com.wxtodostudio.desktop");
+        // Leaving mainBinaryName unset keeps CFBundleExecutable as the Cargo
+        // package name (`wx-todo-studio-app`) and keeps the bundled
+        // `core-daemon` sidecar co-located inside the app bundle.
+        assert!(conf.get("mainBinaryName").map_or(true, Value::is_null));
+        assert_eq!(
+            conf["bundle"]["externalBin"],
+            serde_json::json!(["binaries/core-daemon"])
+        );
+        assert!(
+            conf["bundle"]["longDescription"]
+                .as_str()
+                .is_some_and(|desc| desc.starts_with("WeChime — ")),
+            "longDescription must carry the WeChime product name"
+        );
+    }
 }
