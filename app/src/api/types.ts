@@ -189,6 +189,10 @@ export interface SyncRun {
   totalNewMessages?: number;
   tasksCreated: number;
   tasksUpdated: number;
+  /** True when the run failed because the configured model rejects image input. */
+  visionUnsupported?: boolean;
+  /** Bounded error classification from core (e.g. `vision_unsupported`). */
+  errorCode?: string;
   error: string | null;
 }
 
@@ -421,6 +425,10 @@ export interface SyncCompletedPayload {
   totalNewMessages: number;
   tasksCreated: number;
   tasksUpdated: number;
+  /** True when the run failed because the configured model rejects image input. */
+  visionUnsupported?: boolean;
+  /** Bounded error classification from core (e.g. `vision_unsupported`). */
+  errorCode?: string;
   error: string | null;
   alertTasks: SyncAlertTask[];
 }

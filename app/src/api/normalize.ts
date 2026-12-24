@@ -713,6 +713,18 @@ export function normalizeAlertTasks(value: unknown): SyncAlertTask[] {
     .filter((alert) => alert.id !== '' && alert.title !== '');
 }
 
+function normalizeVisionErrorFlags(raw: Raw): { visionUnsupported?: boolean; errorCode?: string } {
+  const flags: { visionUnsupported?: boolean; errorCode?: string } = {};
+  const visionRaw = pick(raw, 'vision_unsupported', 'visionUnsupported');
+  if (visionRaw !== undefined) flags.visionUnsupported = bool(visionRaw, false);
+  const errorCodeRaw = pick(raw, 'error_code', 'errorCode');
+  if (errorCodeRaw !== undefined) {
+    const errorCode = str(errorCodeRaw, '').trim();
+    if (errorCode !== '') flags.errorCode = errorCode;
+  }
+  return flags;
+}
+
 export function normalizeSyncRun(rawInput: unknown): SyncRun {
   const raw = asRecord(rawInput);
   return {
@@ -733,6 +745,7 @@ export function normalizeSyncRun(rawInput: unknown): SyncRun {
     totalNewMessages: num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0),
     tasksCreated: num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0),
     tasksUpdated: num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0),
+    ...normalizeVisionErrorFlags(raw),
     error: nullableStr(pick(raw, 'error', 'error_message', 'last_error')),
   };
 }
@@ -812,6 +825,7 @@ export function normalizeSyncCompleted(rawInput: unknown): NormalizedSyncComplet
     ),
     tasksCreated: Math.max(0, Math.round(num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0))),
     tasksUpdated: Math.max(0, Math.round(num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0))),
+    ...normalizeVisionErrorFlags(raw),
     error: nullableStr(pick(raw, 'error', 'error_message', 'last_error')),
     alertTasks: normalizeAlertTasks(raw.alert_tasks ?? raw.alertTasks),
   };
@@ -1034,7 +1048,7 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     socketPath: str(pick(raw, 'socketPath', 'socket_path'), ''),
     socketReachable: bool(pick(raw, 'socketReachable', 'socket_reachable'), false),
     sidecarState: str(pick(raw, 'sidecarState', 'sidecar_state'), 'unknown'),
-    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.8.0'),
+    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.8.1'),
     coreVersion: nullableStr(pick(raw, 'coreVersion', 'core_version')),
     home: nullableStr(pick(raw, 'home')),
   };

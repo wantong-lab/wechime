@@ -1,6 +1,6 @@
 [package]
 name = "wx-todo-studio-app"
-version = "1.8.0"
+version = "1.8.1"
 description = "wx-todo-studio — thin Tauri 2 desktop host for the local read-only WeChat todo daemon"
 authors = ["wx-todo-studio"]
 edition = "2021"
