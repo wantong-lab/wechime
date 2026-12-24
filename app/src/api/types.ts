@@ -55,6 +55,21 @@ export interface HealthResponse {
   lastSync: string | null;
   /** True while the core reports an active sync run (`GET /v1/health`). */
   syncRunning?: boolean;
+  /** Current count of active sessions deferred to a later scan. */
+  deferredSessions?: number;
+  /** Active sessions deferred by the most recent sync run. */
+  lastRunSessionsDeferred?: number;
+}
+
+/** Read-only `GET /v1/sync/coverage` snapshot. */
+export interface SyncCoverage {
+  account: string;
+  deferredSessions: number;
+  failedSessions: number;
+  oldestDeferredAt: string | null;
+  skippedVoiceTotal: number;
+  lastRunSessionsDeferred: number;
+  lastRunSkippedVoice: number;
 }
 
 export interface TaskStats {
@@ -167,6 +182,10 @@ export interface SyncRun {
   sessionsScanned: number;
   messagesScanned: number;
   sessionsFailed?: number;
+  /** Active sessions deferred to a follow-up scan. */
+  sessionsDeferred?: number;
+  /** Voice messages skipped during this run. */
+  skippedVoiceMessages?: number;
   totalNewMessages?: number;
   tasksCreated: number;
   tasksUpdated: number;
@@ -388,6 +407,22 @@ export interface SyncAlertTask {
   advanceBucket: string;
   advanceBadge: string;
   sourceTalkerName: string;
+}
+
+/** SSE `sync.completed` payload normalized to the camelCase client model. */
+export interface SyncCompletedPayload {
+  runId: string;
+  mode: string;
+  status: string;
+  sessionsScanned: number;
+  sessionsFailed: number;
+  sessionsDeferred?: number;
+  skippedVoiceMessages?: number;
+  totalNewMessages: number;
+  tasksCreated: number;
+  tasksUpdated: number;
+  error: string | null;
+  alertTasks: SyncAlertTask[];
 }
 
 export interface LlmTestResult {

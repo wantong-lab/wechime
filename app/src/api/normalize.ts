@@ -31,6 +31,8 @@ import type {
   WechatSession,
   WechatSessionsResponse,
   SyncRun,
+  SyncCompletedPayload,
+  SyncCoverage,
   SyncStartResponse,
   SyncAlertTask,
   TaskContextMessage,
@@ -278,6 +280,8 @@ export function normalizeTaskList(rawInput: unknown): TaskListResponse {
 
 export function normalizeHealth(rawInput: unknown): HealthResponse {
   const raw = asRecord(rawInput);
+  const deferredRaw = pick(raw, 'deferred_sessions', 'deferredSessions');
+  const lastRunDeferredRaw = pick(raw, 'last_run_sessions_deferred', 'lastRunSessionsDeferred');
   return {
     ok: bool(raw.ok, true),
     version: str(pick(raw, 'version', 'core_version'), ''),
@@ -287,6 +291,12 @@ export function normalizeHealth(rawInput: unknown): HealthResponse {
     keysCount: num(pick(raw, 'keys_count', 'keysCount', 'keys'), 0),
     lastSync: normalizeIso(pick(raw, 'last_sync', 'lastSync')),
     syncRunning: bool(pick(raw, 'sync_running', 'syncRunning'), false),
+    ...(deferredRaw !== undefined
+      ? { deferredSessions: Math.max(0, Math.round(num(deferredRaw, 0))) }
+      : {}),
+    ...(lastRunDeferredRaw !== undefined
+      ? { lastRunSessionsDeferred: Math.max(0, Math.round(num(lastRunDeferredRaw, 0))) }
+      : {}),
   };
 }
 
@@ -715,6 +725,11 @@ export function normalizeSyncRun(rawInput: unknown): SyncRun {
     sessionsScanned: num(pick(raw, 'sessions_scanned', 'sessionsScanned', 'sessions'), 0),
     messagesScanned: num(pick(raw, 'messages_scanned', 'messagesScanned', 'messages', 'total_new_messages', 'totalNewMessages'), 0),
     sessionsFailed: num(pick(raw, 'sessions_failed', 'sessionsFailed'), 0),
+    sessionsDeferred: Math.max(0, Math.round(num(pick(raw, 'sessions_deferred', 'sessionsDeferred'), 0))),
+    skippedVoiceMessages: Math.max(
+      0,
+      Math.round(num(pick(raw, 'skipped_voice_messages', 'skippedVoiceMessages', 'skipped_voice'), 0)),
+    ),
     totalNewMessages: num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0),
     tasksCreated: num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0),
     tasksUpdated: num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0),
@@ -771,18 +786,7 @@ export function normalizeSyncProgress(rawInput: unknown): NormalizedSyncProgress
   };
 }
 
-export interface NormalizedSyncCompleted {
-  runId: string;
-  mode: string;
-  status: string;
-  sessionsScanned: number;
-  sessionsFailed: number;
-  totalNewMessages: number;
-  tasksCreated: number;
-  tasksUpdated: number;
-  error: string | null;
-  alertTasks: SyncAlertTask[];
-}
+export type NormalizedSyncCompleted = SyncCompletedPayload;
 
 /** Canonicalize SSE `sync.completed` payloads with legacy aliases. */
 export function normalizeSyncCompleted(rawInput: unknown): NormalizedSyncCompleted {
@@ -797,6 +801,11 @@ export function normalizeSyncCompleted(rawInput: unknown): NormalizedSyncComplet
     status: str(raw.status, 'completed').trim().toLowerCase(),
     sessionsScanned,
     sessionsFailed: Math.max(0, Math.round(num(pick(raw, 'sessions_failed', 'sessionsFailed'), 0))),
+    sessionsDeferred: Math.max(0, Math.round(num(pick(raw, 'sessions_deferred', 'sessionsDeferred'), 0))),
+    skippedVoiceMessages: Math.max(
+      0,
+      Math.round(num(pick(raw, 'skipped_voice_messages', 'skippedVoiceMessages', 'skipped_voice'), 0)),
+    ),
     totalNewMessages: Math.max(
       0,
       Math.round(num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0)),
@@ -805,6 +814,35 @@ export function normalizeSyncCompleted(rawInput: unknown): NormalizedSyncComplet
     tasksUpdated: Math.max(0, Math.round(num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0))),
     error: nullableStr(pick(raw, 'error', 'error_message', 'last_error')),
     alertTasks: normalizeAlertTasks(raw.alert_tasks ?? raw.alertTasks),
+  };
+}
+
+/** Canonicalize the read-only `GET /v1/sync/coverage` snapshot. */
+export function normalizeSyncCoverage(rawInput: unknown): SyncCoverage {
+  const outer = asRecord(rawInput);
+  const raw = isRecord(outer.coverage) ? outer.coverage : outer;
+  const count = (value: unknown): number => Math.max(0, Math.round(num(value, 0)));
+  const deferredRaw = pick(raw, 'deferred_sessions', 'deferredSessions');
+  return {
+    account: str(pick(raw, 'account', 'account_wxid', 'accountWxid', 'wxid'), '').trim(),
+    deferredSessions: count(deferredRaw),
+    failedSessions: count(pick(raw, 'failed_sessions', 'failedSessions', 'sessions_failed', 'sessionsFailed')),
+    oldestDeferredAt: normalizeIso(pick(raw, 'oldest_deferred_at', 'oldestDeferredAt', 'oldest_deferred_time')),
+    skippedVoiceTotal: count(
+      pick(raw, 'skipped_voice_total', 'skippedVoiceTotal', 'skipped_voice_messages', 'skippedVoiceMessages'),
+    ),
+    lastRunSessionsDeferred: count(pick(raw, 'last_run_sessions_deferred', 'lastRunSessionsDeferred')),
+    lastRunSkippedVoice: count(
+      pick(
+        raw,
+        'last_run_skipped_voice',
+        'lastRunSkippedVoice',
+        'last_run_skipped_voice_total',
+        'lastRunSkippedVoiceTotal',
+        'last_run_skipped_voice_messages',
+        'lastRunSkippedVoiceMessages',
+      ),
+    ),
   };
 }
 
@@ -998,7 +1036,7 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     socketPath: str(pick(raw, 'socketPath', 'socket_path'), ''),
     socketReachable: bool(pick(raw, 'socketReachable', 'socket_reachable'), false),
     sidecarState: str(pick(raw, 'sidecarState', 'sidecar_state'), 'unknown'),
-    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.7.0'),
+    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.8.0'),
     coreVersion: nullableStr(pick(raw, 'coreVersion', 'core_version')),
     home: nullableStr(pick(raw, 'home')),
   };

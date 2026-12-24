@@ -22,6 +22,7 @@ import type {
   RemindersSyncOptions,
   RemindersSyncResult,
   SortMode,
+  SyncCoverage,
   SyncRequest,
   SyncRun,
   SyncStartResponse,
@@ -50,6 +51,7 @@ import {
   normalizeImportLegacyResult,
   normalizeLlmTest,
   normalizeRemindersSync,
+  normalizeSyncCoverage,
   normalizeSyncRuns,
   normalizeSyncStart,
   normalizeTask,
@@ -134,6 +136,8 @@ export interface CoreClient {
   clearDone(): Promise<{ cleared: number }>;
   startSync(request: SyncRequest): Promise<SyncStartResponse>;
   listSyncRuns(): Promise<SyncRun[]>;
+  /** Read-only coverage snapshot (`GET /v1/sync/coverage`). */
+  getSyncCoverage(): Promise<SyncCoverage>;
   wechatStatus(): Promise<WechatStatus>;
   decryptWechat(force?: boolean): Promise<DecryptResult>;
   importLegacyKeys(): Promise<ImportLegacyResult>;
@@ -251,6 +255,10 @@ export class TauriCoreClient implements CoreClient {
 
   async listSyncRuns(): Promise<SyncRun[]> {
     return normalizeSyncRuns(await this.request('GET', '/v1/sync/runs'));
+  }
+
+  async getSyncCoverage(): Promise<SyncCoverage> {
+    return normalizeSyncCoverage(await this.request('GET', '/v1/sync/coverage'));
   }
 
   async wechatStatus(): Promise<WechatStatus> {

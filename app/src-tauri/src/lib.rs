@@ -166,4 +166,24 @@ mod tests {
             "longDescription must carry the WeChime product name"
         );
     }
+
+    #[test]
+    fn tauri_conf_version_matches_cargo_package_version() {
+        let conf = tauri_conf();
+        assert_eq!(conf["version"], "1.8.0");
+        let cargo_toml = include_str!("../Cargo.toml");
+        let package_version = cargo_toml
+            .lines()
+            .skip_while(|line| line.trim() != "[package]")
+            .skip(1)
+            .take_while(|line| !line.trim_start().starts_with('['))
+            .find_map(|line| {
+                line.trim()
+                    .strip_prefix("version")
+                    .and_then(|rest| rest.trim_start().strip_prefix('='))
+                    .map(|value| value.trim().trim_matches('"'))
+            });
+        assert_eq!(package_version, Some("1.8.0"));
+        assert_eq!(conf["productName"], "WeChime");
+    }
 }
