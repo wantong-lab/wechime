@@ -4,7 +4,15 @@ import type {
   AddKeyResult,
   BulkTaskAction,
   BulkTaskResult,
+  ChatHistoryParams,
+  ChatHistoryResponse,
+  ChatSearchParams,
+  ChatSearchResponse,
+  ChatSearchResultItem,
   ConfigUpdate,
+  ContextAttachment,
+  ContextCard,
+  ContextQuote,
   CoreConfig,
   CoreEvent,
   CoreEventType,
@@ -247,6 +255,7 @@ function defaultConfig(): CoreConfig {
     visionMaxImagesPerSync: 6,
     remindersEnabled: false,
     remindersListName: DEFAULT_REMINDERS_LIST_NAME,
+    attachmentExtractEnabled: true,
   };
 }
 
@@ -294,6 +303,638 @@ const AFTER_CONTEXT_LINES = [
 ];
 
 const CONTEXT_MEMBER_NAMES = ['李同学', '王同学', '陈同学'];
+
+interface MockTranscriptMessage {
+  seq: number;
+  time: Date;
+  sender: string;
+  senderName: string;
+  isSelf: boolean;
+  content: string;
+  msgType?: number;
+  appMsgType?: number;
+  imageId?: string;
+  imageAvailable?: boolean;
+  quote?: ContextQuote;
+  attachment?: ContextAttachment;
+  card?: ContextCard;
+}
+
+interface MockTranscript {
+  talker: string;
+  talkerName: string;
+  isGroup: boolean;
+  messages: MockTranscriptMessage[];
+}
+
+interface MockTranscriptSeedMessage {
+  dayOffset: number;
+  hour: number;
+  minute: number;
+  sender: string;
+  senderName: string;
+  isSelf?: boolean;
+  content: string;
+  msgType?: number;
+  appMsgType?: number;
+  imageId?: string;
+  imageAvailable?: boolean;
+  quote?: ContextQuote;
+  attachment?: ContextAttachment;
+  card?: ContextCard;
+}
+
+interface MockTranscriptSeed {
+  talker: string;
+  talkerName: string;
+  isGroup: boolean;
+  messages: MockTranscriptSeedMessage[];
+}
+
+function atLocal(now: Date, dayOffset: number, hour: number, minute: number): Date {
+  return new Date(now.getFullYear(), now.getMonth(), now.getDate() + dayOffset, hour, minute, 0, 0);
+}
+
+/**
+ * Deterministic mock WeChat chat transcripts for offline chat search/history.
+ * Times are anchored to local calendar days relative to `now` so the UI's
+ * 今天 / 近 7 天 / 近 30 天 quick ranges behave predictably.
+ */
+const MOCK_TRANSCRIPT_SEEDS: MockTranscriptSeed[] = [
+  {
+    talker: '123456@chatroom',
+    talkerName: '研究生通知群',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -40,
+        hour: 9,
+        minute: 0,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '上学期开题动员会纪要已归档，可到教务系统查看。',
+      },
+      {
+        dayOffset: -10,
+        hour: 14,
+        minute: 30,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '本学期课程安排已更新，请留意选课时间。',
+      },
+      {
+        dayOffset: -5,
+        hour: 10,
+        minute: 0,
+        sender: 'wxid_wang',
+        senderName: '王同学',
+        content: '研究生教务系统入口',
+        msgType: 49,
+        appMsgType: 5,
+        card: {
+          kind: 'link',
+          title: '研究生教务系统入口',
+          description: '开题报告提交与答辩安排查询入口',
+          appName: '教务通知助手',
+        },
+      },
+      {
+        dayOffset: -3,
+        hour: 15,
+        minute: 0,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '[图片]',
+        msgType: 3,
+        imageId: MOCK_IMAGE_ID,
+        imageAvailable: true,
+      },
+      {
+        dayOffset: -2,
+        hour: 11,
+        minute: 5,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '[文件] 开题报告模板.docx',
+        msgType: 49,
+        appMsgType: 6,
+        attachment: { fileName: '开题报告模板.docx', fileExt: 'docx', fileSize: 482304 },
+      },
+      {
+        dayOffset: -1,
+        hour: 16,
+        minute: 20,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '回复 教务老师：收到，我周五前把开题报告模板发群里。',
+        msgType: 49,
+        appMsgType: 57,
+        quote: {
+          referSender: '教务老师',
+          referContent: '【教务通知】12 月 26 日前提交开题报告终稿',
+        },
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 10,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '【教务通知】12 月 26 日前提交开题报告终稿，请将 PDF 终稿上传至教务系统。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 25,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '收到，我今晚补齐开题报告材料。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 40,
+        sender: 'self',
+        senderName: '我',
+        isSelf: true,
+        content: '好的，我记到待办里了。',
+      },
+    ],
+  },
+  {
+    talker: '234567@chatroom',
+    talkerName: '项目交付群',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -45,
+        hour: 10,
+        minute: 0,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '项目启动会：确认交付范围与里程碑。',
+      },
+      {
+        dayOffset: -20,
+        hour: 16,
+        minute: 0,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '上阶段交付物已归档。',
+      },
+      {
+        dayOffset: -8,
+        hour: 10,
+        minute: 0,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '项目周会改到周三下午三点。',
+      },
+      {
+        dayOffset: -6,
+        hour: 14,
+        minute: 10,
+        sender: 'wxid_wang',
+        senderName: '王同学',
+        content: '内网穿透已恢复，演示账号已重置。',
+      },
+      {
+        dayOffset: -4,
+        hour: 9,
+        minute: 40,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '验收 Checklist 需要提前确认演示账号和降级方案。',
+      },
+      {
+        dayOffset: -3,
+        hour: 15,
+        minute: 20,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '验收演示环境已经部署完成，访问地址稍后发群里。',
+      },
+      {
+        dayOffset: -2,
+        hour: 11,
+        minute: 15,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '客户验收流程与演示环境说明',
+        msgType: 49,
+        appMsgType: 5,
+        card: {
+          kind: 'link',
+          title: '客户验收流程与演示环境说明',
+          description: '包含内网穿透、演示账号分配和验收 Checklist 的完整流程，请提前核对。',
+          appName: '项目交付助手',
+        },
+      },
+      {
+        dayOffset: -1,
+        hour: 17,
+        minute: 30,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '[图片]',
+        msgType: 3,
+        imageId: MOCK_IMAGE_ID,
+        imageAvailable: true,
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 50,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '客户验收评审：准备演示环境与验收 Checklist，周五 10:00 开始。',
+      },
+      {
+        dayOffset: 0,
+        hour: 10,
+        minute: 5,
+        sender: 'wxid_wang',
+        senderName: '王同学',
+        content: '回复 陈经理：好的，我今晚先检查演示账号与内网穿透，明早一起过验收清单。',
+        msgType: 49,
+        appMsgType: 57,
+        quote: {
+          referSender: '陈经理',
+          referContent: '客户验收评审：准备演示环境与验收 Checklist',
+        },
+      },
+      {
+        dayOffset: 0,
+        hour: 10,
+        minute: 20,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '[文件] 验收演示环境Checklist.pdf',
+        msgType: 49,
+        appMsgType: 6,
+        attachment: { fileName: '验收演示环境Checklist.pdf', fileExt: 'pdf', fileSize: 1258291 },
+      },
+    ],
+  },
+  {
+    talker: '345678@chatroom',
+    talkerName: '实验室周会群',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -12,
+        hour: 10,
+        minute: 0,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '实验室服务器维护通知：周六停机两小时。',
+      },
+      {
+        dayOffset: -5,
+        hour: 16,
+        minute: 40,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '组会汇报模板与实验数据看板',
+        msgType: 49,
+        appMsgType: 5,
+        card: {
+          kind: 'link',
+          title: '组会汇报模板与实验数据看板',
+          description: '包含本周消融实验指标汇总与汇报结构参考，请提前查阅。',
+          appName: '实验室文档助手',
+        },
+      },
+      {
+        dayOffset: -2,
+        hour: 13,
+        minute: 20,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '组会改到周四晚上七点，请大家预留时间。',
+      },
+      {
+        dayOffset: -1,
+        hour: 19,
+        minute: 0,
+        sender: 'wxid_wang',
+        senderName: '王同学',
+        content: '[文件] 本周实验进展汇报.pptx',
+        msgType: 49,
+        appMsgType: 6,
+        attachment: { fileName: '本周实验进展汇报.pptx', fileExt: 'pptx', fileSize: 2411724 },
+      },
+      {
+        dayOffset: 0,
+        hour: 8,
+        minute: 40,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '组会汇报：整理本周实验进展 PPT，明天 15:00 前发群里。',
+      },
+      {
+        dayOffset: 0,
+        hour: 8,
+        minute: 55,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '收到，我把消融实验的指标变化补进去。',
+      },
+    ],
+  },
+  {
+    talker: '456789@chatroom',
+    talkerName: '行政通知群',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -9,
+        hour: 10,
+        minute: 20,
+        sender: 'wxid_admin',
+        senderName: '行政小助手',
+        content: '年度体检预约已开放，请在本月内确认。',
+      },
+      {
+        dayOffset: -2,
+        hour: 11,
+        minute: 30,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '团建大巴集合地点定在南门。',
+      },
+      {
+        dayOffset: -1,
+        hour: 14,
+        minute: 0,
+        sender: 'wxid_admin',
+        senderName: '行政小助手',
+        content: '行政通知：下周一上午停水检修。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 5,
+        sender: 'wxid_admin',
+        senderName: '行政小助手',
+        content: '确认周五团建报名并填写饮食偏好，周四中午截止。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 30,
+        sender: 'self',
+        senderName: '我',
+        isSelf: true,
+        content: '收到，我记到待办里了。',
+      },
+    ],
+  },
+  {
+    talker: '567890@chatroom',
+    talkerName: '家庭群',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -3,
+        hour: 12,
+        minute: 0,
+        sender: 'wxid_sister',
+        senderName: '姐姐',
+        content: '生日蛋糕订「甜心坊」的芒果慕斯。',
+      },
+      {
+        dayOffset: -1,
+        hour: 20,
+        minute: 30,
+        sender: 'wxid_mom',
+        senderName: '妈妈',
+        content: '不用买太大的蛋糕，一家人吃饭就好。',
+      },
+      {
+        dayOffset: 0,
+        hour: 8,
+        minute: 15,
+        sender: 'wxid_sister',
+        senderName: '姐姐',
+        content: '周六记得给妈妈订生日蛋糕（少糖），提前一天确认取货时间。',
+      },
+    ],
+  },
+  {
+    talker: 'wxid_zhang',
+    talkerName: '张师兄',
+    isGroup: false,
+    messages: [
+      {
+        dayOffset: -4,
+        hour: 18,
+        minute: 0,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '论文实验数据我这边已经整理好了。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 0,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '下周组会改到周三下午，记得带实验记录本。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 10,
+        sender: 'self',
+        senderName: '我',
+        isSelf: true,
+        content: '收到，我今晚整理实验记录。',
+      },
+    ],
+  },
+  {
+    talker: 'wxid_chen',
+    talkerName: '陈经理',
+    isGroup: false,
+    messages: [
+      {
+        dayOffset: -6,
+        hour: 11,
+        minute: 0,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '客户那边确认周五上午进行验收评审。',
+      },
+      {
+        dayOffset: -2,
+        hour: 15,
+        minute: 30,
+        sender: 'self',
+        senderName: '我',
+        isSelf: true,
+        content: '好的，我明早核对验收 Checklist。',
+      },
+      {
+        dayOffset: 0,
+        hour: 9,
+        minute: 15,
+        sender: 'wxid_chen',
+        senderName: '陈经理',
+        content: '验收演示账号已经发你邮箱了，注意查收。',
+      },
+    ],
+  },
+  {
+    talker: '678901@chatroom',
+    talkerName: '开题答辩筹备组',
+    isGroup: true,
+    messages: [
+      {
+        dayOffset: -15,
+        hour: 16,
+        minute: 0,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '开题答辩场地安排：信息楼 302。',
+      },
+      {
+        dayOffset: -8,
+        hour: 9,
+        minute: 30,
+        sender: 'wxid_li',
+        senderName: '李同学',
+        content: '答辩分组名单已经发到群里。',
+      },
+      {
+        dayOffset: -3,
+        hour: 14,
+        minute: 0,
+        sender: 'wxid_zhang',
+        senderName: '张师兄',
+        content: '开题报告终稿提交前请先给导师过一遍。',
+      },
+      {
+        dayOffset: -1,
+        hour: 10,
+        minute: 0,
+        sender: 'wxid_jwc',
+        senderName: '教务老师',
+        content: '开题答辩 PPT 请控制在 8 分钟以内。',
+      },
+    ],
+  },
+];
+
+function buildMockTranscripts(now: Date): MockTranscript[] {
+  return MOCK_TRANSCRIPT_SEEDS.map((seed, transcriptIndex) => {
+    const ordered = seed.messages
+      .map((message, order) => ({
+        message,
+        order,
+        time: atLocal(now, message.dayOffset, message.hour, message.minute),
+      }))
+      .sort((a, b) => a.time.getTime() - b.time.getTime() || a.order - b.order);
+    const baseSeq = 1000 + transcriptIndex * 100;
+    const messages: MockTranscriptMessage[] = ordered.map(({ message, time }, index) => {
+      const out: MockTranscriptMessage = {
+        seq: baseSeq + index,
+        time,
+        sender: message.sender,
+        senderName: message.senderName,
+        isSelf: message.isSelf === true,
+        content: message.content,
+      };
+      if (message.msgType !== undefined) out.msgType = message.msgType;
+      if (message.appMsgType !== undefined) out.appMsgType = message.appMsgType;
+      if (message.imageId !== undefined) out.imageId = message.imageId;
+      if (message.imageAvailable !== undefined) out.imageAvailable = message.imageAvailable;
+      if (message.quote) out.quote = { ...message.quote };
+      if (message.attachment) out.attachment = { ...message.attachment };
+      if (message.card) out.card = { ...message.card };
+      return out;
+    });
+    return { talker: seed.talker, talkerName: seed.talkerName, isGroup: seed.isGroup, messages };
+  });
+}
+
+function transcriptMessageSearchText(transcript: MockTranscript, message: MockTranscriptMessage): string {
+  const parts = [transcript.talkerName, transcript.talker, message.content, message.sender, message.senderName];
+  if (message.quote) parts.push(message.quote.referSender, message.quote.referContent);
+  if (message.attachment) parts.push(message.attachment.fileName, message.attachment.fileExt ?? '');
+  if (message.card) parts.push(message.card.title, message.card.description ?? '', message.card.appName ?? '');
+  return parts.join('\n').toLowerCase();
+}
+
+function transcriptMessageToSearchResult(transcript: MockTranscript, message: MockTranscriptMessage): ChatSearchResultItem {
+  const result: ChatSearchResultItem = {
+    talker: transcript.talker,
+    talkerName: transcript.talkerName,
+    isGroup: transcript.isGroup,
+    seq: message.seq,
+    time: Math.floor(message.time.getTime() / 1000),
+    timeIso: message.time.toISOString(),
+    sender: message.sender,
+    senderName: message.senderName,
+    isSelf: message.isSelf,
+    content: message.content,
+  };
+  if (message.msgType !== undefined) result.msgType = message.msgType;
+  if (message.appMsgType !== undefined) result.appMsgType = message.appMsgType;
+  if (message.imageId !== undefined) result.imageId = message.imageId;
+  if (message.imageAvailable !== undefined) result.imageAvailable = message.imageAvailable;
+  if (message.quote) result.quote = { ...message.quote };
+  if (message.attachment) result.attachment = { ...message.attachment };
+  if (message.card) result.card = { ...message.card };
+  return result;
+}
+
+function transcriptMessageToContext(message: MockTranscriptMessage, isAnchor: boolean): TaskContextMessage {
+  const out: TaskContextMessage = {
+    seq: message.seq,
+    time: Math.floor(message.time.getTime() / 1000),
+    timeIso: message.time.toISOString(),
+    sender: message.sender,
+    senderName: message.senderName,
+    isSelf: message.isSelf,
+    content: message.content,
+    isAnchor,
+  };
+  if (message.msgType !== undefined) out.msgType = message.msgType;
+  if (message.appMsgType !== undefined) out.appMsgType = message.appMsgType;
+  if (message.imageId !== undefined) out.imageId = message.imageId;
+  if (message.imageAvailable !== undefined) out.imageAvailable = message.imageAvailable;
+  if (message.quote) out.quote = { ...message.quote };
+  if (message.attachment) out.attachment = { ...message.attachment };
+  if (message.card) out.card = { ...message.card };
+  return out;
+}
+
+const CHAT_DATE_ONLY_RE = /^(\d{4})-(\d{1,2})-(\d{1,2})$/;
+
+function parseChatDateBound(value: string | undefined, edge: 'start' | 'end'): number | null {
+  const text = value?.trim() ?? '';
+  if (!text) return null;
+  const match = CHAT_DATE_ONLY_RE.exec(text);
+  if (match) {
+    const year = Number(match[1]);
+    const month = Number(match[2]);
+    const day = Number(match[3]);
+    if (month < 1 || month > 12 || day < 1 || day > 31) return null;
+    const date =
+      edge === 'start'
+        ? new Date(year, month - 1, day, 0, 0, 0, 0)
+        : new Date(year, month - 1, day, 23, 59, 59, 999);
+    return Number.isNaN(date.getTime()) ? null : date.getTime();
+  }
+  const parsed = new Date(text);
+  return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
+}
+
+function clampChatLimit(value: number | undefined, fallback: number): number {
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.min(200, Math.max(1, Math.round(value)));
+}
 
 function seedTasks(now: Date): Task[] {
   const base: Array<{
@@ -1201,6 +1842,9 @@ export class MockCoreClient implements CoreClient {
       const listName = update.reminders_list_name.trim().slice(0, 64);
       next.remindersListName = listName || DEFAULT_REMINDERS_LIST_NAME;
     }
+    if (update.attachment_extract_enabled !== undefined) {
+      next.attachmentExtractEnabled = update.attachment_extract_enabled;
+    }
     if (typeof update.api_key === 'string' && update.api_key.trim() !== '') {
       // Never persist or echo the raw key — only the masked preview is retained.
       next.apiKeySet = true;
@@ -1468,6 +2112,110 @@ export class MockCoreClient implements CoreClient {
       taskId: task.id,
       talker: task.chatId,
       talkerName: task.chatName ?? '微信群聊',
+      messages,
+    };
+  }
+
+  async searchChat(params: ChatSearchParams = {}): Promise<ChatSearchResponse> {
+    await this.simulate();
+    if (this.decryptedDbs <= 0) {
+      return {
+        available: false,
+        reason: '微信数据库尚未解密，请先在同步与 AI 设置中完成只读解密',
+        totalMatched: 0,
+        truncated: false,
+        results: [],
+      };
+    }
+    const q = (params.q ?? '').trim().toLowerCase();
+    const talkerFilter = (params.talker ?? '').trim().toLowerCase();
+    const senderFilter = (params.sender ?? '').trim().toLowerCase();
+    const startMs = parseChatDateBound(params.start, 'start');
+    const endMs = parseChatDateBound(params.end, 'end');
+    const limit = clampChatLimit(params.limit, 50);
+    const transcripts = buildMockTranscripts(this.now());
+    const matched: ChatSearchResultItem[] = [];
+    for (const transcript of transcripts) {
+      if (talkerFilter && !`${transcript.talker}\n${transcript.talkerName}`.toLowerCase().includes(talkerFilter)) {
+        continue;
+      }
+      for (const message of transcript.messages) {
+        const timestamp = message.time.getTime();
+        if (startMs !== null && timestamp < startMs) continue;
+        if (endMs !== null && timestamp > endMs) continue;
+        if (senderFilter && !`${message.sender}\n${message.senderName}`.toLowerCase().includes(senderFilter)) continue;
+        if (q && !transcriptMessageSearchText(transcript, message).includes(q)) continue;
+        matched.push(transcriptMessageToSearchResult(transcript, message));
+      }
+    }
+    matched.sort((a, b) => (b.time ?? 0) - (a.time ?? 0) || b.seq - a.seq);
+    const totalMatched = matched.length;
+    const results = matched.slice(0, limit);
+    return { available: true, reason: '', totalMatched, truncated: totalMatched > results.length, results };
+  }
+
+  async getChatHistory(params: ChatHistoryParams): Promise<ChatHistoryResponse> {
+    await this.simulate();
+    const requestedTalker = (params.talker ?? '').trim();
+    const transcripts = buildMockTranscripts(this.now());
+    const transcript =
+      transcripts.find((item) => item.talker === requestedTalker) ??
+      transcripts.find((item) => item.talkerName === requestedTalker) ??
+      null;
+    const baseTalker = transcript?.talker ?? requestedTalker;
+    const baseName = transcript?.talkerName ?? '';
+    const baseGroup = transcript?.isGroup ?? baseTalker.endsWith('@chatroom');
+    if (this.decryptedDbs <= 0) {
+      return {
+        available: false,
+        reason: '微信数据库尚未解密，请先在同步与 AI 设置中完成只读解密',
+        talker: baseTalker,
+        talkerName: baseName,
+        isGroup: baseGroup,
+        messages: [],
+      };
+    }
+    if (!transcript) {
+      return { available: true, reason: '', talker: baseTalker, talkerName: baseName, isGroup: baseGroup, messages: [] };
+    }
+    const startMs = parseChatDateBound(params.start, 'start');
+    const endMs = parseChatDateBound(params.end, 'end');
+    const source = transcript.messages.filter((message) => {
+      const timestamp = message.time.getTime();
+      if (startMs !== null && timestamp < startMs) return false;
+      if (endMs !== null && timestamp > endMs) return false;
+      return true;
+    });
+    const anchorSeq =
+      typeof params.anchorSeq === 'number' && Number.isFinite(params.anchorSeq) ? Math.round(params.anchorSeq) : null;
+    const before = Math.min(50, Math.max(0, Math.round(params.before ?? 8)));
+    const after = Math.min(50, Math.max(0, Math.round(params.after ?? 8)));
+    const limit = clampChatLimit(params.limit, 200);
+    let windowStart = 0;
+    let windowEnd = source.length;
+    if (anchorSeq !== null) {
+      const anchorIndex = source.findIndex((message) => message.seq === anchorSeq);
+      if (anchorIndex >= 0) {
+        windowStart = Math.max(0, anchorIndex - before);
+        windowEnd = Math.min(source.length, anchorIndex + after + 1);
+      } else {
+        let insertion = source.findIndex((message) => message.seq > anchorSeq);
+        if (insertion < 0) insertion = source.length;
+        windowStart = Math.max(0, insertion - before);
+        windowEnd = Math.min(source.length, insertion + after);
+      }
+    } else if (source.length > limit) {
+      windowStart = source.length - limit;
+    }
+    const messages = source
+      .slice(windowStart, windowEnd)
+      .map((message) => transcriptMessageToContext(message, anchorSeq !== null && message.seq === anchorSeq));
+    return {
+      available: true,
+      reason: '',
+      talker: transcript.talker,
+      talkerName: transcript.talkerName,
+      isGroup: transcript.isGroup,
       messages,
     };
   }

@@ -145,6 +145,7 @@ export function SettingsTab() {
   const [visionEnabled, setVisionEnabled] = useState(false);
   const [visionModel, setVisionModel] = useState('');
   const [visionMaxImagesPerSync, setVisionMaxImagesPerSync] = useState(6);
+  const [attachmentExtractEnabled, setAttachmentExtractEnabled] = useState(true);
   const [remindersEnabled, setRemindersEnabled] = useState(false);
   const [remindersListName, setRemindersListName] = useState(DEFAULT_REMINDERS_LIST_NAME);
   const [formError, setFormError] = useState<string | null>(null);
@@ -183,6 +184,7 @@ export function SettingsTab() {
     setVisionMaxImagesPerSync(config.visionMaxImagesPerSync ?? 6);
     setRemindersEnabled(config.remindersEnabled ?? false);
     setRemindersListName(config.remindersListName || DEFAULT_REMINDERS_LIST_NAME);
+    setAttachmentExtractEnabled(config.attachmentExtractEnabled ?? true);
   }, [config]);
 
   useEffect(() => {
@@ -217,6 +219,7 @@ export function SettingsTab() {
       visionMaxImagesPerSync !== (config.visionMaxImagesPerSync ?? 6) ||
       remindersEnabled !== (config.remindersEnabled ?? false) ||
       remindersListName.trim() !== (config.remindersListName || DEFAULT_REMINDERS_LIST_NAME) ||
+      attachmentExtractEnabled !== (config.attachmentExtractEnabled ?? true) ||
       apiKeyInput.trim() !== ''
     );
   }, [
@@ -239,6 +242,7 @@ export function SettingsTab() {
     visionMaxImagesPerSync,
     remindersEnabled,
     remindersListName,
+    attachmentExtractEnabled,
     apiKeyInput,
   ]);
 
@@ -327,6 +331,7 @@ export function SettingsTab() {
       vision_max_images_per_sync: sanitizeNumber(visionMaxImagesPerSync, 6, 1, 20),
       reminders_enabled: remindersEnabled,
       reminders_list_name: safeRemindersListName,
+      attachment_extract_enabled: attachmentExtractEnabled,
     };
     const key = apiKeyInput.trim();
     if (key) update.api_key = key;
@@ -925,6 +930,28 @@ export function SettingsTab() {
                 </div>
               ) : null}
             </div>
+
+            <div className="qq-extract-box qq-attachment-box" aria-label="附件正文抽取">
+              <div className="qq-extract-box__row">
+                <div className="qq-extract-box__label">
+                  <strong>
+                    <Glyph name="file" size={13} />
+                    附件正文抽取（DOCX / XLSX / 文本 PDF）
+                  </strong>
+                  <span className="qq-form-hint">
+                    自动从本机微信已下载的 Word / Excel / 文本 PDF 附件中抽取关键摘要与截止时间（单文件 ≤ 8 MiB，纯本地只读；加密或扫描 PDF 自动跳过）
+                  </span>
+                </div>
+                <label className="qq-inline-switch">
+                  <span>启用附件抽取</span>
+                  <Switch
+                    checked={attachmentExtractEnabled}
+                    onChange={setAttachmentExtractEnabled}
+                    label="启用附件正文抽取"
+                  />
+                </label>
+              </div>
+            </div>
           </div>
         </section>
         ) : null}
@@ -1449,6 +1476,7 @@ export function SettingsTab() {
                 setVisionMaxImagesPerSync(config.visionMaxImagesPerSync ?? 6);
                 setRemindersEnabled(config.remindersEnabled ?? false);
                 setRemindersListName(config.remindersListName || DEFAULT_REMINDERS_LIST_NAME);
+                setAttachmentExtractEnabled(config.attachmentExtractEnabled ?? true);
                 setFormError(null);
               }}
             >

@@ -92,6 +92,7 @@ export function TaskWorkspace() {
   const copyDailyDigest = useAppStore((state) => state.copyDailyDigest);
   const pushToast = useAppStore((state) => state.pushToast);
   const openTaskContext = useAppStore((state) => state.openTaskContext);
+  const openChatSearch = useAppStore((state) => state.openChatSearch);
 
   const [bucketed, setBucketed] = useState(false);
   const [collapsedBuckets, setCollapsedBuckets] = useState<Record<string, boolean>>({});
@@ -204,6 +205,15 @@ export function TaskWorkspace() {
           >
             <Glyph name="mail" size={13} />
             <span className="qq-action-label-narrow">简报</span>
+          </button>
+          <button
+            type="button"
+            className="qq-btn qq-btn--ghost qq-btn--sm qq-btn--chatsearch"
+            onClick={openChatSearch}
+            title="只读检索本地微信聊天记录（查聊天）"
+          >
+            <Glyph name="search" size={13} />
+            <span>查聊天</span>
           </button>
           <button
             type="button"

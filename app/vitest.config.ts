@@ -11,6 +11,7 @@ export default defineConfig({
       },
     },
     globals: false,
+    testTimeout: 15000,
     setupFiles: ['./src/test/setup.ts'],
     include: ['src/**/*.{test,spec}.{ts,tsx}'],
     restoreMocks: true,

@@ -179,6 +179,8 @@ export interface CoreConfig {
   remindersEnabled: boolean;
   /** Target Apple Reminders list name. */
   remindersListName: string;
+  /** Extract excerpts from local DOCX / XLSX / text-PDF attachments (default on). */
+  attachmentExtractEnabled: boolean;
 }
 
 export interface ConfigUpdate {
@@ -200,6 +202,7 @@ export interface ConfigUpdate {
   vision_max_images_per_sync?: number;
   reminders_enabled?: boolean;
   reminders_list_name?: string;
+  attachment_extract_enabled?: boolean;
   /** Write-only secret; never echoed back by GET /v1/config. */
   api_key?: string;
 }
@@ -272,6 +275,62 @@ export interface TaskContextResponse {
   taskId: string;
   talker: string;
   talkerName: string;
+  messages: TaskContextMessage[];
+}
+
+export interface ChatSearchParams {
+  q?: string;
+  talker?: string;
+  sender?: string;
+  start?: string;
+  end?: string;
+  limit?: number;
+}
+
+export interface ChatSearchResultItem {
+  talker: string;
+  talkerName: string;
+  isGroup: boolean;
+  seq: number;
+  time: number | null;
+  timeIso: string | null;
+  sender: string;
+  senderName: string;
+  isSelf: boolean;
+  msgType?: number;
+  appMsgType?: number;
+  content: string;
+  imageId?: string;
+  imageAvailable?: boolean;
+  quote?: ContextQuote;
+  attachment?: ContextAttachment;
+  card?: ContextCard;
+}
+
+export interface ChatSearchResponse {
+  available: boolean;
+  reason: string;
+  totalMatched: number;
+  truncated: boolean;
+  results: ChatSearchResultItem[];
+}
+
+export interface ChatHistoryParams {
+  talker: string;
+  anchorSeq?: number;
+  before?: number;
+  after?: number;
+  start?: string;
+  end?: string;
+  limit?: number;
+}
+
+export interface ChatHistoryResponse {
+  available: boolean;
+  reason: string;
+  talker: string;
+  talkerName: string;
+  isGroup: boolean;
   messages: TaskContextMessage[];
 }
 

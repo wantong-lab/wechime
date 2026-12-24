@@ -108,6 +108,13 @@ export interface DismissNoiseOptions {
   noiseKeyword?: string;
 }
 
+export interface ChatHistoryTarget {
+  talker: string;
+  talkerName: string;
+  anchorSeq?: number;
+  title?: string;
+}
+
 export interface AppStoreData {
   route: RouteName;
   providerMode: ApiMode;
@@ -143,6 +150,10 @@ export interface AppStoreData {
   undoing: boolean;
   undoEntry: UndoEntry | null;
   contextTask: Task | null;
+  /** Read-only chat search modal (`查聊天`) visibility. */
+  chatSearchOpen: boolean;
+  /** Read-only chat history transcript target (dual-mode `TaskContextModal`). */
+  contextHistoryTarget: ChatHistoryTarget | null;
   wechatSessions: WechatSession[];
   sessionsAvailable: boolean;
   sessionsLoading: boolean;
@@ -202,6 +213,9 @@ export interface AppStoreActions {
   testLlm(): Promise<LlmTestResult | null>;
   refreshWechatSessions(params?: { limit?: number; q?: string; groupsOnly?: boolean }): Promise<void>;
   openTaskContext(task: Task): void;
+  openChatSearch(): void;
+  closeChatSearch(): void;
+  openChatHistory(target: ChatHistoryTarget): void;
   closeTaskContext(): void;
   sendTestNotification(): Promise<boolean>;
   pushToast(kind: ToastKind, text: string): void;
@@ -325,6 +339,8 @@ function createInitialData(): AppStoreData {
     undoing: false,
     undoEntry: null,
     contextTask: null,
+    chatSearchOpen: false,
+    contextHistoryTarget: null,
     wechatSessions: [],
     sessionsAvailable: true,
     sessionsLoading: false,
@@ -518,6 +534,8 @@ export const useAppStore = create<AppStore>()((set, get) => {
       undoEntry: null,
       offlineBannerDismissed: false,
       contextTask: null,
+      chatSearchOpen: false,
+      contextHistoryTarget: null,
       wechatSessions: [],
       sessionsAvailable: true,
       sessionsLoading: false,
@@ -1337,11 +1355,23 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     openTaskContext(task): void {
-      set({ contextTask: task });
+      set({ contextTask: task, contextHistoryTarget: null });
+    },
+
+    openChatSearch(): void {
+      set({ chatSearchOpen: true });
+    },
+
+    closeChatSearch(): void {
+      set({ chatSearchOpen: false });
+    },
+
+    openChatHistory(target): void {
+      set({ contextTask: null, contextHistoryTarget: target, chatSearchOpen: false });
     },
 
     closeTaskContext(): void {
-      set({ contextTask: null });
+      set({ contextTask: null, contextHistoryTarget: null });
     },
 
     async sendTestNotification(): Promise<boolean> {

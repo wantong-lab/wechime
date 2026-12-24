@@ -3,6 +3,10 @@ import type {
   AddKeyResult,
   BulkTaskAction,
   BulkTaskResult,
+  ChatHistoryParams,
+  ChatHistoryResponse,
+  ChatSearchParams,
+  ChatSearchResponse,
   ConfigUpdate,
   CoreConfig,
   CoreHostStatus,
@@ -35,6 +39,8 @@ import {
   isRecord,
   normalizeAddKeyResult,
   normalizeBulkResult,
+  normalizeChatHistory,
+  normalizeChatSearch,
   normalizeConfig,
   normalizeDailyDigest,
   normalizeDecryptResult,
@@ -140,6 +146,8 @@ export interface CoreClient {
   syncReminders(options?: RemindersSyncOptions): Promise<RemindersSyncResult>;
   testLlm(): Promise<LlmTestResult>;
   getTaskContext(id: string, options?: { before?: number; after?: number }): Promise<TaskContextResponse>;
+  searchChat(params: ChatSearchParams): Promise<ChatSearchResponse>;
+  getChatHistory(params: ChatHistoryParams): Promise<ChatHistoryResponse>;
   listWechatSessions(params?: { limit?: number; q?: string; groupsOnly?: boolean }): Promise<WechatSessionsResponse>;
   bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult>;
   dismissTask(id: string, input?: DismissTaskInput): Promise<DismissTaskResult>;
@@ -312,6 +320,51 @@ export class TauriCoreClient implements CoreClient {
     query.set('after', String(Math.max(0, Math.round(options.after ?? 3))));
     const raw = await this.request('GET', `/v1/tasks/${encodeURIComponent(id)}/context?${query.toString()}`);
     return normalizeTaskContext(raw);
+  }
+
+  async searchChat(params: ChatSearchParams = {}): Promise<ChatSearchResponse> {
+    const query = new URLSearchParams();
+    const q = params.q?.trim();
+    if (q) query.set('q', q);
+    const talker = params.talker?.trim();
+    if (talker) query.set('talker', talker);
+    const sender = params.sender?.trim();
+    if (sender) query.set('sender', sender);
+    const start = params.start?.trim();
+    if (start) query.set('start', start);
+    const end = params.end?.trim();
+    if (end) query.set('end', end);
+    if (params.limit !== undefined && Number.isFinite(params.limit)) {
+      query.set('limit', String(Math.min(200, Math.max(1, Math.round(params.limit)))));
+    }
+    const qs = query.toString();
+    const raw = await this.request('GET', `/v1/chat/search${qs ? `?${qs}` : ''}`);
+    return normalizeChatSearch(raw);
+  }
+
+  async getChatHistory(params: ChatHistoryParams): Promise<ChatHistoryResponse> {
+    const query = new URLSearchParams();
+    const talker = params.talker?.trim();
+    if (talker) query.set('talker', talker);
+    if (params.anchorSeq !== undefined && Number.isFinite(params.anchorSeq)) {
+      query.set('anchor_seq', String(Math.round(params.anchorSeq)));
+    }
+    if (params.before !== undefined && Number.isFinite(params.before)) {
+      query.set('before', String(Math.max(0, Math.round(params.before))));
+    }
+    if (params.after !== undefined && Number.isFinite(params.after)) {
+      query.set('after', String(Math.max(0, Math.round(params.after))));
+    }
+    const start = params.start?.trim();
+    if (start) query.set('start', start);
+    const end = params.end?.trim();
+    if (end) query.set('end', end);
+    if (params.limit !== undefined && Number.isFinite(params.limit)) {
+      query.set('limit', String(Math.min(200, Math.max(1, Math.round(params.limit)))));
+    }
+    const qs = query.toString();
+    const raw = await this.request('GET', `/v1/chat/history${qs ? `?${qs}` : ''}`);
+    return normalizeChatHistory(raw);
   }
 
   async listWechatSessions(params: { limit?: number; q?: string; groupsOnly?: boolean } = {}): Promise<WechatSessionsResponse> {
