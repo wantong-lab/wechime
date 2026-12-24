@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import { normalizeMentionOnlySessions, normalizeSelfAliases } from '../../api/normalize';
 import type { ConfigUpdate, ExtractStrictness, SyncRun } from '../../api/types';
 import { useAppStore, type SettingsSection } from '../../stores/appStore';
 import { Glyph, type GlyphName } from '../../themes/qq-2007/icons';
@@ -141,6 +142,8 @@ export function SettingsTab() {
   const [noiseKeywords, setNoiseKeywords] = useState<string[]>([]);
   const [noiseInput, setNoiseInput] = useState('');
   const noiseComposingRef = useRef(false);
+  const [selfAliasesText, setSelfAliasesText] = useState('');
+  const [mentionOnlySessions, setMentionOnlySessions] = useState<string[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [visionEnabled, setVisionEnabled] = useState(false);
   const [visionModel, setVisionModel] = useState('');
@@ -178,6 +181,8 @@ export function SettingsTab() {
     setExtractStrictness(config.extractStrictness ?? 'balanced');
     setNoiseKeywords([...(config.noiseKeywords ?? [])]);
     setNoiseInput('');
+    setSelfAliasesText((config.selfAliases ?? []).join('\n'));
+    setMentionOnlySessions([...(config.mentionOnlySessions ?? [])]);
     setApiKeyInput('');
     setVisionEnabled(config.visionEnabled ?? false);
     setVisionModel(config.visionModel ?? '');
@@ -193,6 +198,16 @@ export function SettingsTab() {
 
   const watchList = useMemo(() => parseSessionList(watchText), [watchText]);
   const ignoreList = useMemo(() => parseSessionList(ignoreText), [ignoreText]);
+  const selfAliasList = useMemo(() => normalizeSelfAliases(selfAliasesText), [selfAliasesText]);
+  const mentionOnlyList = useMemo(() => normalizeMentionOnlySessions(mentionOnlySessions), [mentionOnlySessions]);
+  const wechatSessionNames = useMemo(() => {
+    const names = new Map<string, string>();
+    for (const session of wechatSessions) {
+      const name = session.name.trim();
+      if (session.talker && name) names.set(session.talker, name);
+    }
+    return names;
+  }, [wechatSessions]);
   const visibleSessions = useMemo(
     () => filterWechatSessions(wechatSessions, sessionQuery, groupsOnly),
     [wechatSessions, sessionQuery, groupsOnly],
@@ -214,6 +229,8 @@ export function SettingsTab() {
       notificationsEnabled !== config.notificationsEnabled ||
       extractStrictness !== (config.extractStrictness ?? 'balanced') ||
       !sameList(noiseKeywords, config.noiseKeywords ?? []) ||
+      !sameList(selfAliasList, config.selfAliases ?? []) ||
+      !sameList(mentionOnlyList, config.mentionOnlySessions ?? []) ||
       visionEnabled !== (config.visionEnabled ?? false) ||
       visionModel.trim() !== (config.visionModel ?? '') ||
       visionMaxImagesPerSync !== (config.visionMaxImagesPerSync ?? 6) ||
@@ -237,6 +254,8 @@ export function SettingsTab() {
     notificationsEnabled,
     extractStrictness,
     noiseKeywords,
+    selfAliasList,
+    mentionOnlyList,
     visionEnabled,
     visionModel,
     visionMaxImagesPerSync,
@@ -255,8 +274,34 @@ export function SettingsTab() {
     applySessionLists(toggleWatchSession(watchList, ignoreList, name));
   };
 
-  const handleToggleIgnoreSession = (name: string): void => {
+  const handleToggleIgnoreSession = (name: string, talker?: string): void => {
     applySessionLists(toggleIgnoreSession(watchList, ignoreList, name));
+    if (talker) {
+      setMentionOnlySessions((current) =>
+        current.includes(talker) ? normalizeMentionOnlySessions(current.filter((item) => item !== talker)) : current,
+      );
+    }
+  };
+
+  const handleToggleMentionOnlySession = (talker: string, name: string): void => {
+    const target = talker.trim();
+    if (!target) return;
+    if (mentionOnlyList.includes(target)) {
+      setMentionOnlySessions(mentionOnlyList.filter((item) => item !== target));
+      return;
+    }
+    setMentionOnlySessions(normalizeMentionOnlySessions([...mentionOnlyList, target]));
+    // Mutual exclusion with ignoreSessions: enabling 仅 @我 clears the
+    // session from the ignore list by both its exact talker and display name.
+    const displayName = name.trim();
+    const nextIgnore = ignoreList.filter((item) => item !== target && item !== displayName);
+    if (nextIgnore.length !== ignoreList.length) {
+      applySessionLists({ watch: watchList, ignore: nextIgnore });
+    }
+  };
+
+  const handleRemoveMentionOnly = (talker: string): void => {
+    setMentionOnlySessions((current) => normalizeMentionOnlySessions(current.filter((item) => item !== talker)));
   };
 
   const handleRemoveWatch = (name: string): void => {
@@ -326,6 +371,8 @@ export function SettingsTab() {
       notifications_enabled: notificationsEnabled,
       extract_strictness: extractStrictness,
       noise_keywords: noiseKeywords,
+      selfAliases: selfAliasList,
+      mentionOnlySessions: mentionOnlyList,
       vision_enabled: visionEnabled,
       vision_model: visionModel.trim(),
       vision_max_images_per_sync: sanitizeNumber(visionMaxImagesPerSync, 6, 1, 20),
@@ -887,6 +934,28 @@ export function SettingsTab() {
               </div>
             </div>
 
+            <div className="qq-extract-box qq-self-alias-box">
+              <div className="qq-extract-box__row qq-extract-box__row--stack">
+                <div className="qq-extract-box__label">
+                  <label className="qq-self-alias-label" htmlFor="llm-self-aliases">
+                    <Glyph name="chat" size={13} />
+                    我的自定义称呼
+                  </label>
+                  <span className="qq-form-hint">用于群聊识别未 @ 的点名，优先于微信昵称自动合并；仅本地生效。</span>
+                </div>
+                <textarea
+                  id="llm-self-aliases"
+                  className="qq-input qq-textarea qq-self-alias-input"
+                  rows={2}
+                  value={selfAliasesText}
+                  onChange={(event) => setSelfAliasesText(event.target.value)}
+                  placeholder="例如：蒋工, 小蒋（逗号或换行分隔，最多 16 个）"
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </div>
+            </div>
+
             <div className="qq-extract-box qq-vision-box" aria-label="多模态识图提待办">
               <div className="qq-extract-box__row">
                 <div className="qq-extract-box__label">
@@ -1083,6 +1152,38 @@ export function SettingsTab() {
               )}
             </div>
 
+            <div className="qq-chip-row qq-chip-row--mention">
+              <div className="qq-chips-label">仅响应 @我 / 我参与的群聊（{mentionOnlyList.length}）</div>
+              {mentionOnlyList.length > 0 ? (
+                <div className="qq-chips" aria-label="仅响应 @我 / 我参与的群聊">
+                  {mentionOnlyList.map((talker) => {
+                    const displayName = wechatSessionNames.get(talker) ?? talker;
+                    return (
+                      <span key={talker} className="qq-chip qq-chip--mention" data-mention-talker={talker}>
+                        <span className="qq-chip__name" title={`${displayName} · ${talker}`}>
+                          {displayName}
+                        </span>
+                        <button
+                          type="button"
+                          className="qq-chip__remove"
+                          aria-label={`移除仅 @我：${displayName}`}
+                          title={`移除仅 @我：${displayName}（${talker}）`}
+                          onClick={() => handleRemoveMentionOnly(talker)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
+                </div>
+              ) : (
+                <span className="qq-form-hint">尚未设置仅 @我 的群聊；在下方会话列表点击群聊行的「仅 @我」即可开启。</span>
+              )}
+              <p className="qq-form-hint">
+                多厂商大项目群推荐开启：仅当群内 @我、@所有人、我发言或命中自定义称呼时才提炼新待办。
+              </p>
+            </div>
+
             <div className="qq-session-picker" aria-label="从微信会话选择">
               <div className="qq-session-picker__head">
                 <div className="qq-session-picker__title">
@@ -1146,10 +1247,11 @@ export function SettingsTab() {
                     const name = session.name || session.talker;
                     const watching = watchList.includes(name);
                     const ignoring = ignoreList.includes(name);
+                    const mentionOnly = session.isGroup && session.talker !== '' && mentionOnlyList.includes(session.talker);
                     return (
                       <div
                         key={session.talker || name}
-                        className={`qq-session-row${watching ? ' is-watching' : ''}${ignoring ? ' is-ignored' : ''}`}
+                        className={`qq-session-row${watching ? ' is-watching' : ''}${ignoring ? ' is-ignored' : ''}${mentionOnly ? ' is-mention-only' : ''}`}
                         role="listitem"
                         data-session-name={name}
                         data-session-talker={session.talker}
@@ -1191,10 +1293,25 @@ export function SettingsTab() {
                             className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--ignore${ignoring ? ' is-active' : ''}`}
                             aria-pressed={ignoring}
                             title={ignoring ? `取消屏蔽：${name}` : `屏蔽会话：${name}`}
-                            onClick={() => handleToggleIgnoreSession(name)}
+                            onClick={() => handleToggleIgnoreSession(name, session.talker)}
                           >
                             屏蔽
                           </button>
+                          {session.isGroup ? (
+                            <button
+                              type="button"
+                              className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--mention${mentionOnly ? ' is-active' : ''}`}
+                              aria-pressed={mentionOnly}
+                              title={
+                                mentionOnly
+                                  ? `关闭仅 @我：${name}`
+                                  : `仅 @我：仅在群内 @我 / @所有人 / 我发言或命中自定义称呼时提炼（${name}）`
+                              }
+                              onClick={() => handleToggleMentionOnlySession(session.talker, name)}
+                            >
+                              仅 @我
+                            </button>
+                          ) : null}
                         </span>
                       </div>
                     );
@@ -1470,6 +1587,8 @@ export function SettingsTab() {
                 setExtractStrictness(config.extractStrictness ?? 'balanced');
                 setNoiseKeywords([...(config.noiseKeywords ?? [])]);
                 setNoiseInput('');
+                setSelfAliasesText((config.selfAliases ?? []).join('\n'));
+                setMentionOnlySessions([...(config.mentionOnlySessions ?? [])]);
                 setApiKeyInput('');
                 setVisionEnabled(config.visionEnabled ?? false);
                 setVisionModel(config.visionModel ?? '');
