@@ -22,6 +22,8 @@ import (
 
 	"github.com/klauspost/compress/zstd"
 	_ "modernc.org/sqlite"
+
+	"wx-todo-studio/core/internal/redact"
 )
 
 // ErrNotDecrypted indicates decrypted plaintext databases are not present yet.
@@ -435,27 +437,27 @@ func (r *Reader) ResolveGroupMemberName(ctx context.Context, chatroomID, memberW
 	r.cacheMu.RLock()
 	defer r.cacheMu.RUnlock()
 	if ce, ok := r.contacts[member]; ok && ce.remark != "" {
-		return ce.remark
+		return redact.Scrub(ce.remark)
 	}
 	if room != "" {
 		if members, ok := r.roomMembers[room]; ok {
 			if name := strings.TrimSpace(members[member]); name != "" {
-				return name
+				return redact.Scrub(name)
 			}
 		}
 	}
 	if ce, ok := r.contacts[member]; ok && ce.nickname != "" {
-		return ce.nickname
+		return redact.Scrub(ce.nickname)
 	}
 	if st, ok := r.strangers[member]; ok {
 		if st.remark != "" {
-			return st.remark
+			return redact.Scrub(st.remark)
 		}
 		if st.nickname != "" {
-			return st.nickname
+			return redact.Scrub(st.nickname)
 		}
 	}
-	return member
+	return redact.Scrub(member)
 }
 
 // ResolveSenderDisplayName maps a raw sender id (or already-resolved display
@@ -474,24 +476,24 @@ func (r *Reader) ResolveSenderDisplayName(ctx context.Context, talkerID, sender 
 	defer r.cacheMu.RUnlock()
 	if ce, ok := r.contacts[sender]; ok {
 		if ce.display != "" {
-			return ce.display
+			return redact.Scrub(ce.display)
 		}
 		if ce.remark != "" {
-			return ce.remark
+			return redact.Scrub(ce.remark)
 		}
 		if ce.nickname != "" {
-			return ce.nickname
+			return redact.Scrub(ce.nickname)
 		}
 	}
 	if st, ok := r.strangers[sender]; ok {
 		if st.remark != "" {
-			return st.remark
+			return redact.Scrub(st.remark)
 		}
 		if st.nickname != "" {
-			return st.nickname
+			return redact.Scrub(st.nickname)
 		}
 	}
-	return sender
+	return redact.Scrub(sender)
 }
 
 type talkerDirEntry struct {
@@ -584,13 +586,13 @@ func (r *Reader) ResolveTalker(ctx context.Context, token string) (id, name stri
 	}
 	dir := r.talkerDirectory(ctx)
 	if id, name, isGroup, ok := resolveTalkerFromDir(dir, token); ok {
-		return id, name, isGroup
+		return id, redact.Scrub(name), isGroup
 	}
 	name = token
 	if ce, ok := r.loadContacts(ctx)[token]; ok && ce.display != "" {
 		name = ce.display
 	}
-	return token, name, strings.HasSuffix(token, "@chatroom")
+	return token, redact.Scrub(name), strings.HasSuffix(token, "@chatroom")
 }
 
 // ListSessions lists sessions ordered by most recent activity. It primarily

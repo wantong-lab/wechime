@@ -6,6 +6,8 @@ import (
 	"os"
 	"sort"
 	"strings"
+
+	"wx-todo-studio/core/internal/redact"
 )
 
 // ErrInvalidContactType indicates an unsupported contact query type filter.
@@ -184,9 +186,9 @@ func (r *Reader) ListContacts(ctx context.Context, q ContactsQuery) ([]ContactIn
 		}
 		info := ContactInfo{
 			Username:    u,
-			DisplayName: display,
-			Remark:      ce.remark,
-			Nickname:    ce.nickname,
+			DisplayName: redact.Scrub(display),
+			Remark:      redact.Scrub(ce.remark),
+			Nickname:    redact.Scrub(ce.nickname),
 			IsGroup:     isGroup,
 			Members:     []ContactMember{},
 		}
@@ -205,7 +207,7 @@ func (r *Reader) ListContacts(ctx context.Context, q ContactsQuery) ([]ContactIn
 				for _, member := range memberNames {
 					info.Members = append(info.Members, ContactMember{
 						Username:    member,
-						DisplayName: r.ResolveGroupMemberName(ctx, u, member),
+						DisplayName: redact.Scrub(r.ResolveGroupMemberName(ctx, u, member)),
 					})
 				}
 			}
@@ -468,13 +470,13 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 		}
 		hit := ChatSearchHit{
 			Talker:         m.Talker,
-			TalkerName:     talkerName,
+			TalkerName:     redact.Scrub(talkerName),
 			IsGroup:        isGroup,
 			Seq:            cm.Seq,
 			Time:           cm.Time,
 			TimeISO:        cm.TimeISO,
 			Sender:         cm.Sender,
-			SenderName:     cm.SenderName,
+			SenderName:     redact.Scrub(cm.SenderName),
 			IsSelf:         cm.IsSelf,
 			MsgType:        cm.MsgType,
 			AppMsgType:     cm.AppMsgType,
@@ -508,7 +510,7 @@ func (r *Reader) GetChatHistory(ctx context.Context, talkerID string, opts ChatH
 		}
 		return &ChatHistoryResult{
 			Talker:     res.Talker,
-			TalkerName: res.TalkerName,
+			TalkerName: redact.Scrub(res.TalkerName),
 			IsGroup:    strings.HasSuffix(res.Talker, "@chatroom"),
 			Messages:   msgs,
 		}, nil
@@ -540,7 +542,7 @@ func (r *Reader) GetChatHistory(ctx context.Context, talkerID string, opts ChatH
 	}
 	return &ChatHistoryResult{
 		Talker:     talkerID,
-		TalkerName: talkerName,
+		TalkerName: redact.Scrub(talkerName),
 		IsGroup:    isGroup,
 		Messages:   out,
 	}, nil
@@ -585,6 +587,7 @@ func (s *Service) GetChatHistory(ctx context.Context, wxid, talkerToken string, 
 			res.TalkerName = resolvedName
 		}
 	}
+	res.TalkerName = redact.Scrub(res.TalkerName)
 	res.IsGroup = res.IsGroup || resolvedGroup || strings.HasSuffix(res.Talker, "@chatroom")
 	s.annotateHistoryImages(ctx, acc, res)
 	return res, nil

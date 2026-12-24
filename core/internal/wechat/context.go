@@ -102,7 +102,7 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 	}
 	res := &ContextResult{
 		Talker:     talkerID,
-		TalkerName: talkerName,
+		TalkerName: redact.Scrub(talkerName),
 		Messages:   []ContextMessage{},
 	}
 
@@ -243,7 +243,7 @@ func (r *Reader) contextMessageFrom(ctx context.Context, talkerID string, isChat
 	if isSelf {
 		senderName = "我"
 	} else if sender != "" {
-		senderName = r.ResolveSenderDisplayName(ctx, talkerID, sender)
+		senderName = redact.Scrub(r.ResolveSenderDisplayName(ctx, talkerID, sender))
 	}
 	iso := m.TimeISO
 	if iso == "" {

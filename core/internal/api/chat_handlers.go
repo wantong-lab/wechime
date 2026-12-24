@@ -8,6 +8,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/wechat"
 )
 
@@ -174,7 +175,7 @@ func (s *Server) writeChatHistoryUnavailable(w http.ResponseWriter, reason, talk
 		Available:  false,
 		Reason:     reason,
 		Talker:     talker,
-		TalkerName: talkerName,
+		TalkerName: redact.Scrub(talkerName),
 		IsGroup:    isGroup,
 		Messages:   []wechat.ContextMessage{},
 	})

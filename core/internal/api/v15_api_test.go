@@ -355,6 +355,185 @@ func TestChatSearchScrubsSecretsAndAnnotatesImages(t *testing.T) {
 	}
 }
 
+func TestChatAPIsScrubContactDisplaySecrets(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, loc)
+	msgTime := now.Unix() - 600
+	secretKey := "sk-live-contact-display-987654321"
+	secretHex := strings.Repeat("ab", 32)
+	const (
+		secretMember     = "wxid_secret_member"
+		secretRoomMember = "wxid_secret_room_member"
+	)
+	contacts := []testutil.Contact{
+		{Username: testFriendA, Remark: "A联系人 " + secretKey, NickName: "A昵称 " + secretHex},
+		{Username: testFriendB, Remark: "B联系人", NickName: "B昵称"},
+		{Username: testFriendC, Remark: "C噪声", NickName: "C昵称"},
+		{Username: testGroupA, Remark: "项目群 " + secretKey},
+		{Username: testOfficial, Remark: "官方活动号"},
+		{Username: secretMember, Remark: "成员 " + secretHex, NickName: "成员昵称"},
+	}
+	roomData := apiProtoRoomData(
+		[2]string{secretMember, "群名片 " + secretKey},
+		[2]string{secretRoomMember, "群名片 " + secretKey},
+	)
+	env := newTestEnv(t, envOptions{
+		noLLM:    true,
+		now:      now,
+		contacts: contacts,
+		chatRooms: []testutil.ChatRoomRow{
+			{Username: testGroupA, Owner: secretMember, ExtBuffer: roomData},
+		},
+		extraMessages: []testutil.MessageRow{
+			{Talker: testGroupA, Seq: 3, Time: msgTime + 6, Type: 1, Content: secretMember + ":\n秘密成员汇报项目报告"},
+		},
+	})
+	if status, raw, body := env.request(http.MethodPost, "/v1/wechat/decrypt", map[string]any{"force": true}); status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("decrypt: %d %s", status, raw)
+	}
+	assertNoSecrets := func(endpoint string, raw []byte) {
+		t.Helper()
+		if strings.Contains(string(raw), secretKey) || strings.Contains(string(raw), secretHex) {
+			t.Fatalf("%s leaked contact display secret: %s", endpoint, raw)
+		}
+	}
+
+	// ---- search: talker_name and sender_name scrubbed; routing talker raw ----
+	status, raw, body := env.request(http.MethodGet, "/v1/chat/search?q="+url.QueryEscape("项目报告")+"&limit=10", nil)
+	if status != http.StatusOK || body["available"] != true {
+		t.Fatalf("search: %d %s", status, raw)
+	}
+	assertNoSecrets("search", raw)
+	searchResults := body["results"].([]any)
+	if len(searchResults) != 3 {
+		t.Fatalf("search results = %s", raw)
+	}
+	var friendHit, groupHit, memberHit map[string]any
+	for _, rr := range searchResults {
+		hit := rr.(map[string]any)
+		switch hit["talker"] {
+		case testFriendA:
+			friendHit = hit
+		case testGroupA:
+			if hit["sender"] == secretMember {
+				memberHit = hit
+			} else {
+				groupHit = hit
+			}
+		}
+	}
+	if friendHit == nil || groupHit == nil || memberHit == nil {
+		t.Fatalf("missing search hits friend=%v group=%v member=%v raw=%s", friendHit, groupHit, memberHit, raw)
+	}
+	if friendHit["talker_name"] != "A联系人 sk-[REDACTED]" || friendHit["sender"] != testFriendA ||
+		friendHit["sender_name"] != "A联系人 sk-[REDACTED]" {
+		t.Fatalf("friend search display = %v", friendHit)
+	}
+	if groupHit["talker_name"] != "项目群 sk-[REDACTED]" || groupHit["sender_name"] != "张三" {
+		t.Fatalf("group search display = %v", groupHit)
+	}
+	if memberHit["talker"] != testGroupA || memberHit["talker_name"] != "项目群 sk-[REDACTED]" ||
+		memberHit["sender"] != secretMember || memberHit["sender_name"] != "成员 [REDACTED]" {
+		t.Fatalf("member search display = %v", memberHit)
+	}
+
+	// ---- history: talker_name and message sender_name scrubbed ----
+	status, raw, body = env.request(http.MethodGet, "/v1/chat/history?talker="+url.QueryEscape("A联系人 sk-live-contact-display-987654321")+"&anchor_seq=1&before=0&after=0", nil)
+	if status != http.StatusOK || body["available"] != true {
+		t.Fatalf("friend history: %d %s", status, raw)
+	}
+	assertNoSecrets("friend history", raw)
+	if body["talker"] != testFriendA || body["talker_name"] != "A联系人 sk-[REDACTED]" {
+		t.Fatalf("friend history metadata = %s", raw)
+	}
+	fmsgs := body["messages"].([]any)
+	if len(fmsgs) != 1 || fmsgs[0].(map[string]any)["sender_name"] != "A联系人 sk-[REDACTED]" {
+		t.Fatalf("friend history messages = %s", raw)
+	}
+
+	status, raw, body = env.request(http.MethodGet, "/v1/chat/history?talker="+testGroupA+"&anchor_seq=3&before=0&after=0", nil)
+	if status != http.StatusOK || body["available"] != true {
+		t.Fatalf("group history: %d %s", status, raw)
+	}
+	assertNoSecrets("group history", raw)
+	if body["talker"] != testGroupA || body["talker_name"] != "项目群 sk-[REDACTED]" || body["is_group"] != true {
+		t.Fatalf("group history metadata = %s", raw)
+	}
+	gmsgs := body["messages"].([]any)
+	if len(gmsgs) != 1 {
+		t.Fatalf("group history messages = %s", raw)
+	}
+	gm := gmsgs[0].(map[string]any)
+	if gm["sender"] != secretMember || gm["sender_name"] != "成员 [REDACTED]" {
+		t.Fatalf("group history sender display = %v", gm)
+	}
+
+	// ---- contacts: display_name, remark, nickname and member display_name ----
+	status, raw, body = env.request(http.MethodGet, "/v1/chat/contacts?include_members=true&limit=100", nil)
+	if status != http.StatusOK || body["available"] != true {
+		t.Fatalf("contacts: %d %s", status, raw)
+	}
+	assertNoSecrets("contacts", raw)
+	byUsername := map[string]map[string]any{}
+	for _, rc := range body["contacts"].([]any) {
+		c := rc.(map[string]any)
+		byUsername[c["username"].(string)] = c
+	}
+	friendContact := byUsername[testFriendA]
+	if friendContact == nil {
+		t.Fatalf("friend contact missing: %s", raw)
+	}
+	if friendContact["display_name"] != "A联系人 sk-[REDACTED]" ||
+		friendContact["remark"] != "A联系人 sk-[REDACTED]" ||
+		friendContact["nickname"] != "A昵称 [REDACTED]" {
+		t.Fatalf("friend contact display = %v", friendContact)
+	}
+	groupContact := byUsername[testGroupA]
+	if groupContact == nil {
+		t.Fatalf("group contact missing: %s", raw)
+	}
+	if groupContact["display_name"] != "项目群 sk-[REDACTED]" || groupContact["remark"] != "项目群 sk-[REDACTED]" {
+		t.Fatalf("group contact display = %v", groupContact)
+	}
+	memberDisplay := map[string]any{}
+	for _, rm := range groupContact["members"].([]any) {
+		m := rm.(map[string]any)
+		memberDisplay[m["username"].(string)] = m["display_name"]
+	}
+	if memberDisplay[secretMember] != "成员 [REDACTED]" || memberDisplay[secretRoomMember] != "群名片 sk-[REDACTED]" {
+		t.Fatalf("group member display names = %v", memberDisplay)
+	}
+	if memberDisplay[secretMember] == "" || memberDisplay[secretRoomMember] == "" {
+		t.Fatalf("routing member usernames missing: %v", memberDisplay)
+	}
+}
+
+func apiProtoRoomData(users ...[2]string) []byte {
+	var out []byte
+	for _, user := range users {
+		var inner []byte
+		inner = append(inner, apiProtoBytesField(1, []byte(user[0]))...)
+		inner = append(inner, apiProtoBytesField(2, []byte(user[1]))...)
+		out = append(out, apiProtoBytesField(1, inner)...)
+	}
+	return out
+}
+
+func apiProtoBytesField(fieldNum int, data []byte) []byte {
+	out := apiProtoVarint(uint64(fieldNum)<<3 | 2)
+	out = append(out, apiProtoVarint(uint64(len(data)))...)
+	return append(out, data...)
+}
+
+func apiProtoVarint(v uint64) []byte {
+	var out []byte
+	for v >= 0x80 {
+		out = append(out, byte(v)|0x80)
+		v >>= 7
+	}
+	return append(out, byte(v))
+}
+
 func TestConfigAttachmentExtractEnabledAPI(t *testing.T) {
 	env := newTestEnv(t, envOptions{noLLM: true})
 	status, raw, body := env.request(http.MethodGet, "/v1/config", nil)

@@ -186,6 +186,9 @@ type envOptions struct {
 	masterPassphraseHex  string
 	masterPassphraseIter int
 	extraMessages        []testutil.MessageRow
+	contacts             []testutil.Contact
+	chatRooms            []testutil.ChatRoomRow
+	strangers            []testutil.StrangerRow
 	reminders            reminders.SyncEngine
 }
 
@@ -235,6 +238,15 @@ func newTestEnv(t *testing.T, opts envOptions) *testEnv {
 		Shard:                4,
 		MasterPassphraseHex:  opts.masterPassphraseHex,
 		MasterPassphraseIter: opts.masterPassphraseIter,
+	}
+	if len(opts.contacts) > 0 {
+		synthOpts.Contacts = opts.contacts
+	}
+	if len(opts.chatRooms) > 0 {
+		synthOpts.ChatRooms = opts.chatRooms
+	}
+	if len(opts.strangers) > 0 {
+		synthOpts.Strangers = opts.strangers
 	}
 	if len(opts.extraMessages) > 0 {
 		synthOpts.Messages = append(synthOpts.Messages, opts.extraMessages...)
