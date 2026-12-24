@@ -1780,15 +1780,19 @@ export class MockCoreClient implements CoreClient {
     await this.simulate();
     const latest = this.runs[0];
     const deferred = latest?.sessionsDeferred ?? 0;
-    const skipped = latest?.skippedVoiceMessages ?? 0;
+    const skippedLastRun = latest?.skippedVoiceMessages ?? 0;
+    const skippedTotal = this.runs.reduce(
+      (total, run) => total + Math.max(0, run.skippedVoiceMessages ?? 0),
+      0,
+    );
     return {
       account: 'wxid_dm****mock',
       deferredSessions: deferred,
       failedSessions: latest?.sessionsFailed ?? 0,
       oldestDeferredAt: deferred > 0 ? (latest?.finishedAt ?? latest?.startedAt ?? null) : null,
-      skippedVoiceTotal: skipped,
+      skippedVoiceTotal: skippedTotal,
       lastRunSessionsDeferred: deferred,
-      lastRunSkippedVoice: skipped,
+      lastRunSkippedVoice: skippedLastRun,
     };
   }
 

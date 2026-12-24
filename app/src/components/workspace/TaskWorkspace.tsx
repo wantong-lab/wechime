@@ -227,7 +227,7 @@ export function TaskWorkspace() {
               className="qq-deferred-pill"
               title={`立即补扫 ${deferredSessions} 个活跃会话`}
               disabled={syncing}
-              onClick={() => void runSync('rescan', 3)}
+              onClick={() => void runSync('incremental')}
             >
               <Glyph name="refresh" size={11} />
               <span>待补扫 {deferredSessions}</span>

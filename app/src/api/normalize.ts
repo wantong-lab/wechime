@@ -828,9 +828,7 @@ export function normalizeSyncCoverage(rawInput: unknown): SyncCoverage {
     deferredSessions: count(deferredRaw),
     failedSessions: count(pick(raw, 'failed_sessions', 'failedSessions', 'sessions_failed', 'sessionsFailed')),
     oldestDeferredAt: normalizeIso(pick(raw, 'oldest_deferred_at', 'oldestDeferredAt', 'oldest_deferred_time')),
-    skippedVoiceTotal: count(
-      pick(raw, 'skipped_voice_total', 'skippedVoiceTotal', 'skipped_voice_messages', 'skippedVoiceMessages'),
-    ),
+    skippedVoiceTotal: count(pick(raw, 'skipped_voice_total', 'skippedVoiceTotal')),
     lastRunSessionsDeferred: count(pick(raw, 'last_run_sessions_deferred', 'lastRunSessionsDeferred')),
     lastRunSkippedVoice: count(
       pick(

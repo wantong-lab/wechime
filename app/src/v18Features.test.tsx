@@ -240,6 +240,12 @@ describe('v1.8 deferred-session & voice-skip wire normalization', () => {
       lastRunSkippedVoice: 4,
     });
 
+    // Cumulative skipped voice total never falls back to per-run counters.
+    expect(
+      normalizeSyncCoverage({ skipped_voice_messages: 12, skippedVoiceMessages: 7 }).skippedVoiceTotal,
+    ).toBe(0);
+    expect(normalizeSyncCoverage({ skipped_voice_total: 9 }).skippedVoiceTotal).toBe(9);
+
     const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
     const invoke: InvokeFn = async <T,>(cmd: string, args?: Record<string, unknown>) => {
       calls.push({ cmd, args });
@@ -286,12 +292,16 @@ describe('v1.8 deferred-session & voice-skip wire normalization', () => {
       sessionsDeferred: 2,
       skippedVoiceMessages: 3,
     };
+    runs[1] = {
+      ...runs[1]!,
+      skippedVoiceMessages: 1,
+    };
     expect(await mock.getSyncCoverage()).toMatchObject({
       account: 'wxid_dm****mock',
       deferredSessions: 2,
       failedSessions: 1,
       oldestDeferredAt: runs[0]!.finishedAt ?? runs[0]!.startedAt,
-      skippedVoiceTotal: 3,
+      skippedVoiceTotal: 4,
       lastRunSessionsDeferred: 2,
       lastRunSkippedVoice: 3,
     });
@@ -500,7 +510,7 @@ describe('v1.8 polling & health reconciliation feedback', () => {
     expect(lastToast()).toMatchObject({ kind: 'error', text: '同步失败：模型限流' });
   });
 
-  it('reconciles a missed sync.completed through health sync_running=false and deferred fields', async () => {
+  it('reconciles a missed sync.completed through health sync_running=false and refreshes cumulative deferred counts', async () => {
     const client = await bootLiveMock();
     const run = makeRun({
       id: 'run_health_missed',
@@ -511,18 +521,22 @@ describe('v1.8 polling & health reconciliation feedback', () => {
       tasksCreated: 0,
     });
     client.listSyncRuns = async () => [run];
-    client.health = async (): Promise<HealthResponse> => ({
-      ok: true,
-      version: '1.8.0-mock',
-      wechatReady: true,
-      accountWxid: 'wxid_dm****mock',
-      decryptedDbs: 4,
-      keysCount: 6,
-      lastSync: null,
-      syncRunning: false,
-      deferredSessions: 2,
-      lastRunSessionsDeferred: 2,
-    });
+    let healthCalls = 0;
+    client.health = async (): Promise<HealthResponse> => {
+      healthCalls += 1;
+      return {
+        ok: true,
+        version: '1.8.0-mock',
+        wechatReady: true,
+        accountWxid: 'wxid_dm****mock',
+        decryptedDbs: 4,
+        keysCount: 6,
+        lastSync: null,
+        syncRunning: false,
+        deferredSessions: 5,
+        lastRunSessionsDeferred: 5,
+      };
+    };
 
     // Another window/scheduler started the run; SSE progress enters syncing.
     useAppStore.getState().handleCoreEvent({
@@ -541,11 +555,13 @@ describe('v1.8 polling & health reconciliation feedback', () => {
     expect(toast?.text).toContain('1 个会话失败');
     expect(toast?.text).toContain('2 个待后续补扫');
     expectNoOverpromise(toast?.text ?? '');
+    // Reconcile re-reads /v1/health so the cumulative count wins over the single-run value.
+    await waitFor(() => expect(useAppStore.getState().deferredSessions).toBe(5));
+    expect(healthCalls).toBeGreaterThanOrEqual(2);
     expect(useAppStore.getState().syncing).toBe(false);
-    expect(useAppStore.getState().deferredSessions).toBe(2);
     expect(useAppStore.getState().health).toMatchObject({
-      deferredSessions: 2,
-      lastRunSessionsDeferred: 2,
+      deferredSessions: 5,
+      lastRunSessionsDeferred: 5,
     });
   });
 });
@@ -586,8 +602,14 @@ describe('v1.8 status bar & compact deferred badge', () => {
     expect(partial).not.toContain('新增 0 条');
   });
 
-  it('renders a compact actionable deferred pill only when deferred sessions exist', async () => {
-    installFastMock();
+  it('renders a compact actionable deferred pill only when deferred sessions exist and triggers an incremental sync', async () => {
+    const client = installFastMock();
+    const startRequests: Array<{ mode: string; lookback_hours?: number }> = [];
+    const originalStartSync = client.startSync.bind(client);
+    client.startSync = async (request) => {
+      startRequests.push(request);
+      return originalStartSync(request);
+    };
     useAppStore.getState().setRoute('main');
     const { container } = render(<App />);
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
@@ -613,6 +635,8 @@ describe('v1.8 status bar & compact deferred badge', () => {
     expect(container.querySelector('.qq-paper__subhead')?.textContent).not.toMatch(/后续会|自动补扫|规则/);
 
     fireEvent.click(pill);
+    await waitFor(() => expect(startRequests).toHaveLength(1));
+    expect(startRequests[0]).toEqual({ mode: 'incremental' });
     await waitFor(() => expect(useAppStore.getState().syncing || useAppStore.getState().toasts.length > 0).toBe(true));
 
     act(() => {

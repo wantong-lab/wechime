@@ -660,11 +660,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (status !== 'completed' && status !== 'failed' && status !== 'error') return;
       if (completedRunIds.has(run.id)) return;
       completedRunIds.add(run.id);
-      if (get().lastSyncSummary?.runId === run.id) return;
-      const summary = summaryFromRun(run);
-      set({ lastSyncSummary: summary, deferredSessions: summary.sessionsDeferred });
-      const toast = syncToastFor(summary, run.status);
-      get().pushToast(toast.kind, toast.text);
+      if (get().lastSyncSummary?.runId !== run.id) {
+        const summary = summaryFromRun(run);
+        set({ lastSyncSummary: summary, deferredSessions: summary.sessionsDeferred });
+        const toast = syncToastFor(summary, run.status);
+        get().pushToast(toast.kind, toast.text);
+      }
+      // Re-read cumulative deferred counts from /v1/health (same as SSE/polling).
+      void get().refreshHealth();
     } catch {
       // transient errors: leave state as-is; next refresh reconciles
     }
