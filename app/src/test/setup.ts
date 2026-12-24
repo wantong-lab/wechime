@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, vi } from 'vitest';
 import { cleanup } from '@testing-library/react';
+import { setMotionPresenceInstantExit } from '../motion/usePresence';
 
 function ensureLocalStorage(): void {
   try {
@@ -39,6 +40,10 @@ function ensureLocalStorage(): void {
 }
 
 ensureLocalStorage();
+
+// Existing behavior tests expect closing overlays/collapsibles to unmount
+// synchronously; motion-specific tests opt into real exit timing explicitly.
+setMotionPresenceInstantExit(true);
 
 beforeEach(() => {
   try {
