@@ -1,5 +1,6 @@
 import './tokens.css';
 import './skin.css';
+import './motion.css';
 import tokensCssUrl from './tokens.css?url';
 import skinCssUrl from './skin.css?url';
 import manifestJson from './theme.json';
