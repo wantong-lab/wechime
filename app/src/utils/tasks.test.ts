@@ -189,7 +189,7 @@ describe('stats & aggregates', () => {
     ]);
   });
 
-  it('builds restore snapshots preserving WeChat source anchors with createdAt fallback', () => {
+  it('builds restore snapshots with numeric Unix seconds and omits non-numeric source_time', () => {
     const anchored = makeTask({
       id: 'anchor',
       platform: 'wechat',
@@ -209,18 +209,32 @@ describe('stats & aggregates', () => {
       source_talker: '123@chatroom',
       source_msg_seq: 428,
       source_time: 1798020000,
+      created_at: 1797732000,
     });
 
+    // ISO strings never go into the numeric `source_time` field.
     const isoAnchor = taskToRestoreInput(
       makeTask({ id: 'iso', platform: 'wechat', sourceMsgSeq: 12, sourceTime: '2026-12-23T10:00:00Z' }),
     );
     expect(isoAnchor.source_msg_seq).toBe(12);
-    expect(isoAnchor.source_time).toBe('2026-12-23T10:00:00Z');
+    expect(isoAnchor.source_time).toBeUndefined();
 
+    // Manual tasks with no numeric source_time omit source_time entirely.
     const fallback = taskToRestoreInput(
-      makeTask({ id: 'fallback', sourceTime: null, createdAt: '2026-12-20T02:00:00.000Z' }),
+      makeTask({
+        id: 'fallback',
+        sourceTime: null,
+        createdAt: '2026-12-20T02:00:00.000Z',
+        completedAt: '2026-12-21T03:00:00.000Z',
+        sourceAccount: 'wxid_me',
+        deadlineDate: '2026-12-25',
+      }),
     );
-    expect(fallback.source_time).toBe('2026-12-20T02:00:00.000Z');
+    expect(fallback.source_time).toBeUndefined();
     expect(fallback.source_msg_seq).toBeUndefined();
+    expect(fallback.created_at).toBe(1797732000);
+    expect(fallback.completed_at).toBe(1797822000);
+    expect(fallback.source_account).toBe('wxid_me');
+    expect(fallback.deadline_date).toBe('2026-12-25');
   });
 });

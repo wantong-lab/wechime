@@ -77,8 +77,7 @@ export function MainWindow() {
   const runSync = useAppStore((state) => state.runSync);
   const toggleFloat = useAppStore((state) => state.toggleFloat);
   const togglePill = useAppStore((state) => state.togglePill);
-  const openFloat = useAppStore((state) => state.openFloat);
-  const showPill = useAppStore((state) => state.showPill);
+  const openChatSearch = useAppStore((state) => state.openChatSearch);
   const windowMinimize = useAppStore((state) => state.windowMinimize);
   const windowToggleMaximize = useAppStore((state) => state.windowToggleMaximize);
   const windowCloseOrHide = useAppStore((state) => state.windowCloseOrHide);
@@ -123,32 +122,28 @@ export function MainWindow() {
   const modelText = config?.model ?? '';
   const latencyLabel = llmTest?.latencyMs !== null && llmTest?.latencyMs !== undefined ? formatLatency(llmTest.latencyMs) : '未测试';
   const wechatReady = Boolean(wechat?.wechatReady ?? health?.wechatReady ?? false);
-  const version = hostStatus?.appVersion || '0.1.0';
+  const version = hostStatus?.appVersion || '1.7.0';
 
+  // One visual settings entry; the action id also keeps legacy toolbar hooks reachable.
+  const settingsActionId: ToolbarActionId = activeView === 'settings' ? 'ai-settings' : 'sync-settings';
   const toolbarActions: ToolbarAction[] = [
     { id: 'sync', label: syncing ? '同步中…' : '立即同步', icon: 'sync', hint: '增量同步微信本地数据库并提取新待办', disabled: syncing },
-    { id: 'rescan', label: '补扫 3h', icon: 'rescan', hint: '补扫最近 3 小时群消息（rescan）', disabled: syncing },
-    { id: 'new', label: '新建待办', icon: 'new', hint: '聚焦到快速添加输入框（⌘/Ctrl + Enter 提交）' },
+    { id: 'lookback', label: '补扫 3h', icon: 'lookback', hint: '补扫最近 3 小时群消息', disabled: syncing },
+    { id: 'new', label: '新建待办', icon: 'new', hint: '聚焦快速添加输入框' },
     { id: 'tasks', label: '待办视图', icon: 'tasks', hint: '切换到待办工作区', active: activeView === 'tasks' },
+    { id: 'chatsearch', label: '查聊天', icon: 'search', hint: '搜索本地微信聊天记录' },
     {
-      id: 'sync-settings',
-      label: '微信与同步',
-      icon: 'database',
-      hint: '微信本地数据库解密、V2 图片密钥、自动同步策略与提醒',
-      active: activeView === 'settings' && (settingsSection === 'wechat' || settingsSection === 'sync'),
-    },
-    {
-      id: 'ai-settings',
-      label: 'AI 设置',
-      icon: 'bot',
-      hint: 'AI 模型后端、提取严格度、降噪关键词与多模态识图',
-      active: activeView === 'settings' && settingsSection === 'ai',
+      id: settingsActionId,
+      label: '设置',
+      icon: 'settings',
+      hint: '系统设置',
+      active: activeView === 'settings',
     },
     {
       id: 'float',
       label: '置顶浮窗',
       icon: 'float',
-      hint: floatVisible ? '隐藏 QQ 2007 置顶浮窗' : '显示 QQ 2007 置顶浮窗',
+      hint: floatVisible ? '隐藏置顶浮窗' : '显示置顶浮窗',
       active: floatVisible,
     },
     {
@@ -165,7 +160,7 @@ export function MainWindow() {
       case 'sync':
         void runSync('incremental');
         break;
-      case 'rescan':
+      case 'lookback':
         void runSync('rescan', 3);
         break;
       case 'new':
@@ -173,6 +168,9 @@ export function MainWindow() {
         break;
       case 'tasks':
         setActiveView('tasks');
+        break;
+      case 'chatsearch':
+        openChatSearch();
         break;
       case 'settings':
         openSettings('wechat');
@@ -219,7 +217,7 @@ export function MainWindow() {
       <slots.TitleBar
         variant="main"
         title={theme.manifest.windowTitle}
-        subtitle="只读微信待办工作台"
+        subtitle="微信待办工作台"
         windowLabel="main"
         onMinimize={() => void windowMinimize('main')}
         onToggleMaximize={() => void windowToggleMaximize('main')}
@@ -247,8 +245,6 @@ export function MainWindow() {
           mode={providerMode}
           syncing={syncing}
           lastSyncLabel={lastSyncLabel}
-          floatVisible={floatVisible}
-          pillVisible={pillVisible}
           onQuickView={setQuickView}
           onPlatform={(id) => {
             setActiveView('tasks');
@@ -261,8 +257,6 @@ export function MainWindow() {
           onOpenSettings={(section) => openSettings(section ?? 'wechat')}
           onOpenTasks={() => setActiveView('tasks')}
           onNewTask={focusComposer}
-          onOpenFloat={() => void openFloat()}
-          onOpenPill={() => void showPill()}
           onSearch={setSearchQuery}
         />
 

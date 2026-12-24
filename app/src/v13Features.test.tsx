@@ -359,7 +359,7 @@ describe('v1.3 TaskContextModal inline image preview & lightbox', () => {
     });
     const dialog = await screen.findByRole('dialog', { name: '查看微信原话' });
     await waitFor(() =>
-      expect(dialog.querySelector('.qq-chat-image-state')?.textContent).toContain('正在本地只读解密图片…'),
+      expect(dialog.querySelector('.qq-chat-image-state')?.textContent).toContain('正在解密图片…'),
     );
 
     await act(async () => {
@@ -733,7 +733,7 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '微信本地数据库' })).toBeTruthy());
 
     const details = Array.from(container.querySelectorAll('details.qq-key-details')).find((item) =>
       item.textContent?.includes('V2 图片密钥'),
@@ -741,7 +741,7 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     expect(details).toBeTruthy();
     expect(details!.open).toBe(false);
     const summary = details!.querySelector('summary') as HTMLElement;
-    expect(summary.textContent).toContain('微信 4.x V2 图片密钥（可选 · 用于查看原图与识图）');
+    expect(summary.textContent).toContain('V2 图片密钥');
     const statusPill = details!.querySelector('.qq-image-key-status') as HTMLElement;
     expect(statusPill.textContent).toBe('未配置');
 
@@ -790,22 +790,22 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     const client = installFastMock();
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
-    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="ai-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy());
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
-    expect(screen.getByText('多模态识图提待办（实验性 · 默认关闭）')).toBeTruthy();
-    expect(screen.getByText('开启后同步时自动识别微信群日程/会议截图（需模型支持多模态视觉）')).toBeTruthy();
+    expect(screen.getByText('多模态识图提待办')).toBeTruthy();
     const visionSwitch = screen.getByRole('switch', { name: '启用识图提取' });
     expect(visionSwitch.getAttribute('aria-checked')).toBe('false');
-    expect(screen.queryByLabelText('识图模型（可选，留空复用主模型）')).toBeNull();
-    expect(screen.queryByLabelText('单次同步最多识图数（1–20）')).toBeNull();
+    expect(screen.queryByLabelText('识图模型')).toBeNull();
+    expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
 
     fireEvent.click(visionSwitch);
     expect(visionSwitch.getAttribute('aria-checked')).toBe('true');
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
 
-    const modelInput = screen.getByLabelText('识图模型（可选，留空复用主模型）') as HTMLInputElement;
-    const maxInput = screen.getByLabelText('单次同步最多识图数（1–20）') as HTMLInputElement;
+    const modelInput = screen.getByLabelText('识图模型') as HTMLInputElement;
+    const maxInput = screen.getByLabelText('单次同步最多识图数') as HTMLInputElement;
     expect(modelInput.value).toBe('');
     expect(maxInput.value).toBe('6');
 
@@ -828,31 +828,31 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
 
     // Reset restores the saved vision fields.
-    fireEvent.change(screen.getByLabelText('识图模型（可选，留空复用主模型）'), {
+    fireEvent.change(screen.getByLabelText('识图模型'), {
       target: { value: 'other-vision-model' },
     });
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '还原修改' }));
     await waitFor(() =>
-      expect((screen.getByLabelText('识图模型（可选，留空复用主模型）') as HTMLInputElement).value).toBe(
+      expect((screen.getByLabelText('识图模型') as HTMLInputElement).value).toBe(
         'qwen2.5vl:7b',
       ),
     );
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
     // Out-of-range counts clamp to 1..20 on save.
-    fireEvent.change(screen.getByLabelText('单次同步最多识图数（1–20）'), { target: { value: '99' } });
+    fireEvent.change(screen.getByLabelText('单次同步最多识图数'), { target: { value: '99' } });
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.visionMaxImagesPerSync).toBe(20));
     await waitFor(() =>
-      expect((screen.getByLabelText('单次同步最多识图数（1–20）') as HTMLInputElement).value).toBe('20'),
+      expect((screen.getByLabelText('单次同步最多识图数') as HTMLInputElement).value).toBe('20'),
     );
 
     // Turning the opt-in off persists false and hides the dependent fields.
     fireEvent.click(screen.getByRole('switch', { name: '启用识图提取' }));
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.visionEnabled).toBe(false));
-    await waitFor(() => expect(screen.queryByLabelText('识图模型（可选，留空复用主模型）')).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText('识图模型')).toBeNull());
     expect((await client.getConfig()).visionEnabled).toBe(false);
   });
 });

@@ -396,7 +396,7 @@ function ContextImageAttachment({
       .then((image) => {
         if (cancelled) return;
         if (!image) {
-          setLoad({ status: 'error', message: '图片数据校验失败（仅接受本地返回的安全图片格式）' });
+          setLoad({ status: 'error', message: '图片数据校验失败' });
           return;
         }
         setLoad({ status: 'ready', image, dataUrl: image.dataUrl });
@@ -428,7 +428,7 @@ function ContextImageAttachment({
       {load.status === 'loading' ? (
         <div className="qq-chat-image-state" role="status" aria-live="polite">
           <Glyph name="sync" size={15} className="qq-spin" />
-          <span>正在本地只读解密图片…</span>
+          <span>正在解密图片…</span>
         </div>
       ) : null}
 
@@ -596,10 +596,6 @@ export function TaskContextModal() {
               {infoTitle}
             </div>
             <div className="qq-context-modal__meta">
-              <span className="qq-context-modal__readonly" title="只读查看：不会修改微信数据，也不会发送任何消息">
-                <Glyph name="shield" size={11} />
-                只读记录
-              </span>
               {task ? (
                 <>
                   {task.platform !== 'wechat' ? <span className="qq-context-modal__source">手动创建待办</span> : null}
@@ -621,7 +617,6 @@ export function TaskContextModal() {
               <div className="qq-context-state" role="status" aria-live="polite">
                 <Glyph name="sync" size={22} className="qq-spin" />
                 <p className="qq-context-state__title">正在读取微信原话…</p>
-                <p className="qq-context-state__hint">只读解密本地快照，不会修改微信数据库</p>
               </div>
             ) : null}
 
@@ -641,9 +636,7 @@ export function TaskContextModal() {
               <div className="qq-context-state" role="status">
                 <Glyph name="lock" size={24} />
                 <p className="qq-context-state__title">暂不可查看原话</p>
-                <p className="qq-context-state__hint">
-                  {context.reason || '这条待办暂无可读取的微信聊天上下文（可能是手动待办，或微信数据库尚未解密）。'}
-                </p>
+                <p className="qq-context-state__hint">{context.reason || '暂无原话上下文'}</p>
               </div>
             ) : null}
 
@@ -651,7 +644,6 @@ export function TaskContextModal() {
               <div className="qq-context-state" role="status">
                 <Glyph name="chat" size={24} />
                 <p className="qq-context-state__title">没有找到原话上下文</p>
-                <p className="qq-context-state__hint">可能对应消息已被清理，或不在当前已解密的微信数据库中。</p>
               </div>
             ) : null}
 
@@ -766,10 +758,6 @@ export function TaskContextModal() {
           </div>
 
           <footer className="qq-context-modal__foot">
-            <span className="qq-context-modal__foot-safe">
-              <Glyph name="shield" size={11} />
-              安全只读 · 仅查看本地聊天记录
-            </span>
             <button type="button" className="qq-btn qq-btn--sm" onClick={closeTaskContext}>
               关闭
             </button>
@@ -809,10 +797,6 @@ export function TaskContextModal() {
               <img className="qq-image-lightbox__img" src={lightbox.dataUrl} alt="微信聊天原图预览" />
             </div>
             <footer className="qq-image-lightbox__foot">
-              <span className="qq-image-lightbox__safe">
-                <Glyph name="shield" size={11} />
-                只读本地解密 · 不会保存或转发图片
-              </span>
               <button type="button" className="qq-btn qq-btn--sm" onClick={() => setLightbox(null)}>
                 关闭预览
               </button>

@@ -608,16 +608,11 @@ describe('v1.4 SettingsTab Apple Reminders one-way sync panel', () => {
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '微信本地数据库' })).toBeTruthy());
     fireEvent.click(screen.getByRole('tab', { name: '同步与提醒' }));
-    await waitFor(() => expect(screen.getByRole('heading', { name: '同步与提醒' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '同步策略' })).toBeTruthy());
 
-    expect(screen.getByText('Apple 提醒事项单向同步（经 iCloud 同步 iPhone）')).toBeTruthy();
-    expect(
-      screen.getByText(
-        '仅单向写入本机 Apple 提醒事项，经 iCloud 自动同步到 iPhone / Apple Watch，不开放任何网络端口。',
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText('Apple 提醒事项同步')).toBeTruthy();
 
     const remindersSwitch = screen.getByRole('switch', { name: 'Apple 提醒事项单向同步' });
     expect(remindersSwitch.getAttribute('aria-checked')).toBe('false');
@@ -666,9 +661,9 @@ describe('v1.4 SettingsTab Apple Reminders one-way sync panel', () => {
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '微信本地数据库' })).toBeTruthy());
     fireEvent.click(screen.getByRole('tab', { name: '同步与提醒' }));
-    await waitFor(() => expect(screen.getByRole('heading', { name: '同步与提醒' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '同步策略' })).toBeTruthy());
 
     fireEvent.change(screen.getByLabelText('目标列表名称'), { target: { value: '我的提醒' } });
     const syncButton = screen.getByRole('button', { name: '立即同步到提醒事项' });

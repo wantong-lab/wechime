@@ -43,15 +43,15 @@ describe('Main window (#/main)', () => {
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
 
     expect(screen.getByText('待办小蓝 · wx-todo-studio')).toBeTruthy();
-    expect(screen.getByText('只读微信待办工作台')).toBeTruthy();
-    expect(screen.getByRole('heading', { name: '待办工作台' })).toBeTruthy();
+    expect(screen.getByText('微信待办工作台')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '全部任务' })).toBeTruthy();
     expect(container.querySelectorAll('.qq-toolbar__item')).toHaveLength(8);
     expect(container.querySelector('.qq-sidebar')).toBeTruthy();
     expect(container.querySelector('.qq-buddy')).toBeTruthy();
     expect(container.querySelector('.qq-statusbar')).toBeTruthy();
-    expect(screen.getByText('安全只读')).toBeTruthy();
+    expect(container.querySelector('.qq-statusbar__safe')?.getAttribute('title')).toContain('仅读取本地微信数据');
     expect(screen.getByText('Mock 离线预览')).toBeTruthy();
-    expect(screen.getByText('离线预览模式（Mock 数据）· 未连接本地核心服务，所有操作仅用于界面演示')).toBeTruthy();
+    expect(screen.getByText('离线预览')).toBeTruthy();
     expect(document.documentElement.dataset.theme).toBe('qq-2007');
     expect(document.documentElement.dataset.window).toBe('main');
 
@@ -92,7 +92,10 @@ describe('Main window (#/main)', () => {
     fireEvent.click(within(card).getByRole('checkbox'));
     await waitFor(() => expect(card.className).toContain('is-done'));
 
-    fireEvent.click(screen.getByRole('button', { name: /清除已完成/ }));
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }));
+    fireEvent.click(screen.getByRole('menuitem', { name: /清除已完成/ }));
+    const clearDialog = screen.getByRole('dialog', { name: '清除已完成' });
+    fireEvent.click(within(clearDialog).getByRole('button', { name: '确认清除' }));
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(8));
     expect(screen.queryByText('集成测试：明天 10:00 提交周报')).toBeNull();
   });
@@ -111,7 +114,7 @@ describe('Main window (#/main)', () => {
 
     fireEvent.click(screen.getByText('高优待办'));
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(3));
-    expect(container.querySelector('.qq-paper__crumb')?.textContent).toBe('高优待办');
+    expect(container.querySelector('.qq-paper__title')?.textContent).toBe('高优待办');
 
     fireEvent.change(screen.getByLabelText('搜索待办'), { target: { value: '报销' } });
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(1));
@@ -127,7 +130,7 @@ describe('Main window (#/main)', () => {
     fireEvent.click(screen.getByText('全部来源'));
     fireEvent.click(screen.getByText('项目交付群'));
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(1));
-    expect(container.querySelector('.qq-paper__crumb')?.textContent).toBe('群聊 · 项目交付群');
+    expect(container.querySelector('.qq-paper__title')?.textContent).toBe('项目交付群');
     expect(screen.getByText('客户验收评审：准备演示环境与验收 Checklist')).toBeTruthy();
   });
 
@@ -148,14 +151,15 @@ describe('Main window (#/main)', () => {
 
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
     await waitFor(() => expect(container.querySelector('.qq-settings')).toBeTruthy());
-    expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy();
-    expect(screen.getByText('微信本地数据库（只读）')).toBeTruthy();
+    expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: '微信数据' }).getAttribute('aria-selected')).toBe('true');
+    expect(screen.getByText('微信本地数据库')).toBeTruthy();
     expect(screen.getByText('wxid_dm****mock')).toBeTruthy();
     expect(screen.getByText('9f3a****71c2')).toBeTruthy();
 
     // Switch to AI 引擎 tab → switch backend, config becomes dirty, save persists.
     fireEvent.click(screen.getByRole('tab', { name: 'AI 引擎' }));
-    expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy();
+    expect(screen.getByRole('tab', { name: 'AI 引擎' }).getAttribute('aria-selected')).toBe('true');
     fireEvent.click(screen.getByRole('radio', { name: /DeepSeek/ }));
     expect((screen.getByLabelText('Base URL') as HTMLInputElement).value).toBe('https://api.deepseek.com');
     expect((screen.getByLabelText('模型名称') as HTMLInputElement).value).toBe('deepseek-chat');

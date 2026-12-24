@@ -19,6 +19,7 @@ const SNOOZE_BUTTONS: Array<{ preset: SnoozePreset; label: string; title: string
 const PRIORITY_OPTIONS: Array<{ id: TaskPriority; label: string }> = [
   { id: 'high', label: '高优' },
   { id: 'normal', label: '普通' },
+  { id: 'low', label: '低优' },
 ];
 
 /** Retro QQ 2007 task edit dialog with quick snooze presets. */
@@ -215,7 +216,6 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
                 </button>
               ))}
             </div>
-            <p className="qq-form-hint">支持自然语言或 YYYY-MM-DD HH:mm；留空保存表示清除截止时间。</p>
           </div>
         </div>
 
@@ -225,10 +225,7 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
               {error}
             </p>
           ) : (
-            <span className="qq-dialog__foot-hint">
-              <Glyph name="shield" size={11} />
-              仅修改本地待办，不会向微信发送任何消息
-            </span>
+            <span className="qq-dialog__foot-hint" />
           )}
           <div className="qq-dialog__actions">
             <button type="button" className="qq-btn qq-btn--sm" onClick={onClose} disabled={saving}>

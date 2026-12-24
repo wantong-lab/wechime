@@ -1,4 +1,5 @@
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { normalizeSyncProgress, type NormalizedSyncProgress } from './normalize';
 import type { CoreEvent, CoreEventType } from './types';
 
 /**
@@ -48,4 +49,13 @@ export async function subscribeTauriEvents(onEvent: (event: CoreEvent) => void):
       }
     }
   };
+}
+
+/** Normalize a `sync.progress` event (or raw payload) with canonical + legacy field names. */
+export function normalizeSyncProgressEvent(input: CoreEvent | unknown): NormalizedSyncProgress {
+  if (typeof input === 'object' && input !== null && 'type' in input && 'payload' in input) {
+    const event = input as CoreEvent;
+    if (event.type === 'sync.progress') return normalizeSyncProgress(event.payload);
+  }
+  return normalizeSyncProgress(input);
 }

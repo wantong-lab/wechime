@@ -137,7 +137,7 @@ describe('QQ2007TitleBar slot', () => {
 describe('QQ2007Toolbar slot', () => {
   const actions: ToolbarAction[] = [
     { id: 'sync', label: '立即同步', icon: 'sync', hint: '同步微信' },
-    { id: 'rescan', label: '补扫 3h', icon: 'rescan', hint: '补扫' },
+    { id: 'lookback', label: '补扫 3h', icon: 'lookback', hint: '补扫' },
     { id: 'new', label: '新建待办', icon: 'new', hint: '新建' },
     { id: 'tasks', label: '待办视图', icon: 'tasks', hint: '任务', active: true },
     { id: 'settings', label: '同步与 AI', icon: 'settings', hint: '设置' },
@@ -196,27 +196,30 @@ describe('QQ2007Sidebar slot', () => {
       mode: 'mock',
       syncing: false,
       lastSyncLabel: '刚刚',
-      floatVisible: false,
-      pillVisible: true,
       onQuickView: vi.fn(),
       onPlatform: vi.fn(),
       onChat: vi.fn(),
       onOpenSettings: vi.fn(),
       onOpenTasks: vi.fn(),
       onNewTask: vi.fn(),
-      onOpenFloat: vi.fn(),
-      onOpenPill: vi.fn(),
       onSearch: vi.fn(),
       ...overrides,
     };
   }
 
-  it('renders the three collapsible groups, counts and presence card', () => {
+  it('renders the two collapsible groups, counts, single settings entry and presence card', () => {
     const props = sidebarProps();
     const { container } = render(<qq2007Theme.slots.Sidebar {...props} />);
     expect(screen.getByText('快捷视图')).toBeTruthy();
     expect(screen.getByText('来源分组')).toBeTruthy();
     expect(screen.getByText('系统设置')).toBeTruthy();
+    expect(container.querySelectorAll('[data-settings-nav]')).toHaveLength(1);
+    expect(screen.queryByText('置顶浮窗')).toBeNull();
+    expect(screen.queryByText('边缘悬浮球')).toBeNull();
+    expect(screen.queryByText('微信数据')).toBeNull();
+    expect(screen.queryByText('AI 引擎')).toBeNull();
+    expect(screen.queryByText('同步与提醒')).toBeNull();
+    expect(screen.queryByText('系统与环境')).toBeNull();
     expect(container.querySelector('[data-quickview="all"]')?.textContent).toContain('10');
     expect(container.querySelector('[data-quickview="all"]')?.className).toContain('is-active');
     expect(container.querySelector('[data-quickview="high"]')?.className).toContain('tone-danger');
@@ -224,7 +227,7 @@ describe('QQ2007Sidebar slot', () => {
     expect(screen.getByText('预览')).toBeTruthy();
   });
 
-  it('dispatches quick view, platform, chat and search callbacks', () => {
+  it('dispatches quick view, platform, chat, settings and search callbacks', () => {
     const props = sidebarProps();
     render(<qq2007Theme.slots.Sidebar {...props} />);
     fireEvent.click(screen.getByText('高优待办'));
@@ -233,18 +236,8 @@ describe('QQ2007Sidebar slot', () => {
     expect(props.onPlatform).toHaveBeenCalledWith('wechat');
     fireEvent.click(screen.getByText('项目交付群'));
     expect(props.onChat).toHaveBeenCalledWith('项目交付群');
-    fireEvent.click(screen.getByText('微信数据'));
-    expect(props.onOpenSettings).toHaveBeenCalledWith('wechat');
-    fireEvent.click(screen.getByText('AI 引擎'));
-    expect(props.onOpenSettings).toHaveBeenCalledWith('ai');
-    fireEvent.click(screen.getByText('同步与提醒'));
-    expect(props.onOpenSettings).toHaveBeenCalledWith('sync');
-    fireEvent.click(screen.getByText('系统与环境'));
-    expect(props.onOpenSettings).toHaveBeenCalledWith('system');
-    fireEvent.click(screen.getByText('置顶浮窗'));
-    expect(props.onOpenFloat).toHaveBeenCalledTimes(1);
-    fireEvent.click(screen.getByText('边缘悬浮球'));
-    expect(props.onOpenPill).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByText('系统设置'));
+    expect(props.onOpenSettings).toHaveBeenCalledTimes(1);
 
     const search = screen.getByLabelText('搜索待办') as HTMLInputElement;
     fireEvent.change(search, { target: { value: '周报' } });
@@ -279,7 +272,7 @@ describe('QQ2007Sidebar slot', () => {
 
   it('reflects live online and offline presence states', () => {
     const { rerender } = render(<qq2007Theme.slots.Sidebar {...sidebarProps({ mode: 'live', connected: true })} />);
-    expect(screen.getByText('在线 · 微信 4.x 本地 db')).toBeTruthy();
+    expect(screen.getByText('在线 · 本地微信')).toBeTruthy();
     expect(screen.getByText('在线')).toBeTruthy();
     rerender(<qq2007Theme.slots.Sidebar {...sidebarProps({ mode: 'live', connected: false })} />);
     expect(screen.getByText('离线 · 等待核心服务')).toBeTruthy();
@@ -317,7 +310,7 @@ describe('QQ2007BuddyPanel slot', () => {
     expect(screen.getAllByText('LV 07').length).toBe(1);
     expect(screen.getByText('还有 8 件待办等你处理！')).toBeTruthy();
     expect(screen.getByText('已解密 4 个')).toBeTruthy();
-    expect(screen.getByText('只读就绪')).toBeTruthy();
+    expect(screen.getByText('已就绪')).toBeTruthy();
     expect(screen.getByText('Ollama')).toBeTruthy();
     expect(screen.getByText('qwen2.5:14b')).toBeTruthy();
     expect(screen.getByText('20%')).toBeTruthy();
@@ -360,16 +353,20 @@ describe('QQ2007StatusBar slot', () => {
     };
   }
 
-  it('renders safe-readonly shield, UDS connection, sync summary, clock and version', () => {
-    const { rerender } = render(<qq2007Theme.slots.StatusBar {...statusProps()} />);
-    expect(screen.getByText('安全只读')).toBeTruthy();
-    expect(screen.getByText('UDS 核心已连接')).toBeTruthy();
+  it('renders a single shield icon with tooltip, connection state, sync summary, clock and version', () => {
+    const { container, rerender } = render(<qq2007Theme.slots.StatusBar {...statusProps()} />);
+    const shield = container.querySelector('.qq-statusbar__safe');
+    expect(shield).toBeTruthy();
+    expect(shield?.getAttribute('title')).toContain('仅读取本地微信数据');
+    expect(container.querySelector('.qq-statusbar__safe .qq-glyph')).toBeTruthy();
+    expect(container.querySelector('.qq-statusbar__safe')?.textContent).toBe('');
+    expect(screen.getByText('本地服务已连接')).toBeTruthy();
     expect(screen.getByText('上次同步 5 分钟前 · 新增 2 条')).toBeTruthy();
     expect(screen.getByText('22:48')).toBeTruthy();
     expect(screen.getByText('v0.1.0')).toBeTruthy();
 
     rerender(<qq2007Theme.slots.StatusBar {...statusProps({ connected: false })} />);
-    expect(screen.getByText('UDS 核心未连接')).toBeTruthy();
+    expect(screen.getByText('本地服务未连接')).toBeTruthy();
     rerender(<qq2007Theme.slots.StatusBar {...statusProps({ mode: 'mock', syncing: true })} />);
     expect(screen.getByText('Mock 离线预览')).toBeTruthy();
   });

@@ -307,6 +307,10 @@ export class TauriCoreClient implements CoreClient {
       body.mention_only_sessions = update.mentionOnlySessions;
       delete body.mentionOnlySessions;
     }
+    if (update.selfRoleProfile !== undefined) {
+      body.self_role_profile = update.selfRoleProfile;
+      delete body.selfRoleProfile;
+    }
     return normalizeConfig(await this.request('PUT', '/v1/config', body));
   }
 
@@ -389,7 +393,7 @@ export class TauriCoreClient implements CoreClient {
   async bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult> {
     const raw = await this.request('POST', '/v1/tasks/bulk', { ids, action });
     const result = normalizeBulkResult(raw);
-    return { ...result, action: result.action || action, affected: result.affected || 0 };
+    return { ...result, action: result.action || action };
   }
 
   async dismissTask(id: string, input: DismissTaskInput = {}): Promise<DismissTaskResult> {

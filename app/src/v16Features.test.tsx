@@ -39,9 +39,9 @@ async function bootMain(existingClient?: MockCoreClient): Promise<{ client: Mock
 
 async function openSyncSettings(container: HTMLElement): Promise<HTMLElement> {
   fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
-  await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+  await waitFor(() => expect(screen.getByRole('heading', { name: '微信本地数据库' })).toBeTruthy());
   fireEvent.click(screen.getByRole('tab', { name: '同步与提醒' }));
-  await waitFor(() => expect(screen.getByRole('heading', { name: '同步与提醒' })).toBeTruthy());
+  await waitFor(() => expect(screen.getByRole('heading', { name: '同步策略' })).toBeTruthy());
   const picker = container.querySelector('.qq-session-picker') as HTMLElement;
   await waitFor(() => expect(picker.querySelectorAll('.qq-session-row').length).toBeGreaterThanOrEqual(6));
   return picker;
@@ -215,30 +215,49 @@ describe('v1.6 SettingsTab 我的自定义称呼', () => {
     const client = installFastMock();
     const updateSpy = vi.spyOn(client, 'updateConfig');
     const { container } = await bootMain(client);
-    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="ai-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy());
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
     expect(screen.getByText('我的自定义称呼')).toBeTruthy();
-    expect(screen.getByText('用于群聊识别未 @ 的点名，优先于微信昵称自动合并；仅本地生效。')).toBeTruthy();
-    expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy();
-    const input = screen.getByLabelText('我的自定义称呼') as HTMLTextAreaElement;
+    expect(screen.queryByText('用于群聊识别未 @ 的点名，优先于微信昵称自动合并；仅本地生效。')).toBeNull();
+    const input = screen.getByLabelText('我的自定义称呼') as HTMLInputElement;
     expect(input.value).toBe('');
-    expect(input.getAttribute('placeholder')).toBe('例如：蒋工, 小蒋（逗号或换行分隔，最多 16 个）');
+    expect(input.getAttribute('placeholder')).toBe('例如：蒋工, 小蒋（按回车添加）');
+    expect(input.getAttribute('maxlength')).toBe('32');
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
-    fireEvent.change(input, { target: { value: ' 蒋工，小蒋\n蒋工\n' } });
+    // IME composition guards prevent accidental chip commit on Enter.
+    fireEvent.change(input, { target: { value: ' 蒋工 ' } });
+    fireEvent.compositionStart(input);
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.compositionEnd(input);
+    fireEvent.keyDown(input, { key: 'Enter', keyCode: 229 });
+    expect(screen.queryByRole('button', { name: '移除称呼：蒋工' })).toBeNull();
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getByRole('button', { name: '移除称呼：蒋工' })).toBeTruthy();
+    expect(input.value).toBe('');
+
+    fireEvent.change(input, { target: { value: '小蒋' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.change(input, { target: { value: '蒋工' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    expect(screen.getAllByRole('button', { name: /移除称呼：/ })).toHaveLength(2);
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     expect(screen.getByRole('button', { name: /保存配置/ }).hasAttribute('disabled')).toBe(false);
 
-    // 还原修改 restores the saved config.
+    // 还原修改 restores the saved config (empty list).
     fireEvent.click(screen.getByRole('button', { name: '还原修改' }));
-    await waitFor(() => expect((screen.getByLabelText('我的自定义称呼') as HTMLTextAreaElement).value).toBe(''));
+    await waitFor(() => expect(screen.queryByRole('button', { name: /移除称呼：/ })).toBeNull());
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
-    // Save canonicalizes the list: trim, Chinese comma, dedupe and 32-rune clamp.
-    fireEvent.change(screen.getByLabelText('我的自定义称呼'), {
-      target: { value: `蒋工，小蒋\n蒋工\n${'😀'.repeat(40)}` },
-    });
+    // Save canonicalizes overlong aliases to 32 runes.
+    fireEvent.change(input, { target: { value: '蒋工' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.change(input, { target: { value: '小蒋' } });
+    fireEvent.keyDown(input, { key: 'Enter' });
+    fireEvent.change(input, { target: { value: '😀'.repeat(40) } });
+    fireEvent.keyDown(input, { key: 'Enter' });
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
@@ -249,18 +268,12 @@ describe('v1.6 SettingsTab 我的自定义称呼', () => {
     expect(updateArg?.mentionOnlySessions).toEqual([]);
     expect(await client.getConfig()).toMatchObject({ selfAliases: expectedAliases });
     await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
-    expect((screen.getByLabelText('我的自定义称呼') as HTMLTextAreaElement).value).toBe(
-      `蒋工\n小蒋\n${'😀'.repeat(32)}`,
-    );
+    expect(screen.getAllByRole('button', { name: /移除称呼：/ })).toHaveLength(3);
 
-    // Whitespace/format-only differences normalize back to the saved list.
-    fireEvent.change(screen.getByLabelText('我的自定义称呼'), {
-      target: { value: ` 蒋工 ， 小蒋\n${'😀'.repeat(32)} ` },
-    });
-    expect(screen.queryByText('● 有未保存的修改')).toBeNull();
-
-    // Clearing the list persists an empty array (clearable).
-    fireEvent.change(screen.getByLabelText('我的自定义称呼'), { target: { value: '   ' } });
+    // Removing all chips and saving persists an empty array (clearable).
+    for (const alias of expectedAliases) {
+      fireEvent.click(screen.getByRole('button', { name: `移除称呼：${alias}` }));
+    }
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.selfAliases).toEqual([]));
@@ -279,10 +292,7 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
     const mentionChips = (): HTMLElement[] =>
       Array.from(container.querySelectorAll<HTMLElement>('.qq-chip--mention'));
 
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（0）/)).toBeTruthy();
-    expect(
-      screen.getByText('多厂商大项目群推荐开启：仅当群内 @我、@所有人、我发言或命中自定义称呼时才提炼新待办。'),
-    ).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 0')).toBeTruthy();
 
     // Group sessions expose the toggle; private chats never render it.
     expect(within(row('项目交付群')).getByRole('button', { name: '仅 @我' }).getAttribute('aria-pressed')).toBe(
@@ -303,7 +313,7 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
       'true',
     );
     expect(row('项目交付群').className).toContain('is-mention-only');
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（1）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 1')).toBeTruthy();
     expect(mentionChips()).toHaveLength(1);
     expect(mentionChips()[0]?.getAttribute('data-mention-talker')).toBe('234567@chatroom');
     expect(mentionChips()[0]?.querySelector('.qq-chip__name')?.textContent).toBe('项目交付群');
@@ -317,7 +327,7 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
       ).toBe('false'),
     );
     expect(mentionChips()).toHaveLength(0);
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（0）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 0')).toBeTruthy();
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
     // 屏蔽 家庭群 → 仅 @我 removes it from ignoreSessions.
@@ -358,11 +368,11 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
     fireEvent.click(screen.getByRole('button', { name: '移除仅 @我：家庭群' }));
     expect(mentionChips()).toHaveLength(0);
     expect(within(row('家庭群')).getByRole('button', { name: '仅 @我' }).getAttribute('aria-pressed')).toBe('false');
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（0）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 0')).toBeTruthy();
 
     // Save persists the exact talker list + mutual exclusion result.
     fireEvent.click(within(row('实验室周会群')).getByRole('button', { name: '仅 @我' }));
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（1）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 1')).toBeTruthy();
     expect(mentionChips()[0]?.querySelector('.qq-chip__name')?.textContent).toBe('实验室周会群');
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
 
@@ -371,14 +381,14 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
       expect(config?.mentionOnlySessions).toEqual(['345678@chatroom']);
       return config;
     });
-    expect(saved?.ignoreSessions).toEqual(['项目交付群']);
+    expect(saved?.ignoreSessions).toEqual(['234567@chatroom']);
     expect(saved?.watchSessions).toEqual(['研究生通知群', '实验室周会群']);
     const lastUpdate = updateSpy.mock.calls.at(-1)?.[0];
     expect(lastUpdate?.mentionOnlySessions).toEqual(['345678@chatroom']);
-    expect(lastUpdate?.ignore_sessions).toEqual(['项目交付群']);
+    expect(lastUpdate?.ignore_sessions).toEqual(['234567@chatroom']);
     expect(await client.getConfig()).toMatchObject({
       mentionOnlySessions: ['345678@chatroom'],
-      ignoreSessions: ['项目交付群'],
+      ignoreSessions: ['234567@chatroom'],
     });
     await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
   });
@@ -395,13 +405,13 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
       '项目交付群',
       '99887766@chatroom',
     ]);
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（2）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 2')).toBeTruthy();
     const groupRow = picker.querySelector('[data-session-name="项目交付群"]') as HTMLElement;
     expect(within(groupRow).getByRole('button', { name: '仅 @我' }).getAttribute('aria-pressed')).toBe('true');
 
     // Fallback talker chip can be removed with one click.
     fireEvent.click(screen.getByRole('button', { name: '移除仅 @我：99887766@chatroom' }));
     expect(container.querySelectorAll('.qq-chip--mention')).toHaveLength(1);
-    expect(screen.getByText(/仅响应 @我 \/ 我参与的群聊（1）/)).toBeTruthy();
+    expect(screen.getByText('仅 @我 群聊 · 1')).toBeTruthy();
   });
 });

@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from '../../stores/appStore';
 import { useThemeSlots } from '../../themes/ThemeContext';
 import { Glyph } from '../../themes/qq-2007/icons';
@@ -32,7 +32,7 @@ const SORT_OPTIONS: Array<{ id: SortMode; label: string }> = [
 ];
 
 export function describeFilter(filter: TaskFilter): string {
-  if (filter.chat) return `群聊 · ${filter.chat}`;
+  if (filter.chat) return filter.chat;
   switch (filter.quickView) {
     case 'todo':
       return '待办中';
@@ -47,7 +47,7 @@ export function describeFilter(filter: TaskFilter): string {
     default:
       break;
   }
-  if (filter.platform === 'wechat') return '微信来源';
+  if (filter.platform === 'wechat') return '微信消息';
   if (filter.platform === 'manual') return '手动创建';
   return '全部任务';
 }
@@ -67,6 +67,7 @@ export function TaskWorkspace() {
   const now = useClock(15_000);
 
   const tasks = useAppStore((state) => state.tasks);
+  const doneTotal = useAppStore((state) => state.doneTotal);
   const filter = useAppStore((state) => state.filter);
   const sort = useAppStore((state) => state.sort);
   const syncProgress = useAppStore((state) => state.syncProgress);
@@ -92,7 +93,6 @@ export function TaskWorkspace() {
   const copyDailyDigest = useAppStore((state) => state.copyDailyDigest);
   const pushToast = useAppStore((state) => state.pushToast);
   const openTaskContext = useAppStore((state) => state.openTaskContext);
-  const openChatSearch = useAppStore((state) => state.openChatSearch);
 
   const [bucketed, setBucketed] = useState(false);
   const [collapsedBuckets, setCollapsedBuckets] = useState<Record<string, boolean>>({});
@@ -100,6 +100,28 @@ export function TaskWorkspace() {
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [editingTask, setEditingTask] = useState<Task | null>(null);
   const [noiseTask, setNoiseTask] = useState<Task | null>(null);
+  const [overflowOpen, setOverflowOpen] = useState(false);
+  const [confirmClearOpen, setConfirmClearOpen] = useState(false);
+  const moreRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!overflowOpen) return;
+    const onPointerDown = (event: globalThis.MouseEvent): void => {
+      if (moreRef.current && event.target instanceof Node && moreRef.current.contains(event.target)) return;
+      setOverflowOpen(false);
+    };
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape') return;
+      if (event.isComposing || event.keyCode === 229) return;
+      setOverflowOpen(false);
+    };
+    window.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [overflowOpen]);
 
   const visibleTasks = useMemo(() => filterAndSortTasks(tasks, filter, sort, now), [tasks, filter, sort, now]);
   const buckets = useMemo(() => groupTasksByBucket(visibleTasks, now), [visibleTasks, now]);
@@ -113,12 +135,18 @@ export function TaskWorkspace() {
   const completion = completionPercent(stats);
   const filtered = isFilterActive(filter);
   const title = describeFilter(filter);
+  const doneCount = doneTotal ?? stats.done;
 
   const handleCreate = (input: QuickAddInput): Promise<boolean> => createTask(input);
 
   const handleRefresh = async (): Promise<void> => {
     await refreshTasks();
     pushToast('info', '待办列表已刷新');
+  };
+
+  const handleConfirmClear = async (): Promise<void> => {
+    await clearDone();
+    setConfirmClearOpen(false);
   };
 
   const toggleBatchMode = (): void => {
@@ -177,7 +205,6 @@ export function TaskWorkspace() {
     />
   );
 
-  // Keep the urgency helper referenced for the card render path consumers.
   return (
     <section className="qq-paper" aria-label="待办工作台">
       <header className="qq-paper__subhead">
@@ -185,13 +212,9 @@ export function TaskWorkspace() {
           <span className="qq-paper__title-icon" aria-hidden="true">
             <Glyph name="tasks" size={17} />
           </span>
-          <h1 className="qq-paper__title">待办工作台</h1>
-          <span className="qq-paper__title-sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="qq-paper__crumb" title={title}>
+          <h1 className="qq-paper__title" title={title}>
             {title}
-          </span>
+          </h1>
           <span className="qq-paper__count-pill" title="当前视图待办数">
             {visibleTasks.length} 条
           </span>
@@ -201,26 +224,17 @@ export function TaskWorkspace() {
             type="button"
             className="qq-btn qq-btn--ghost qq-btn--sm qq-btn--digest"
             onClick={() => void copyDailyDigest()}
-            title="复制今日待办简报（Markdown）"
+            title="复制今日待办简报"
           >
             <Glyph name="mail" size={13} />
             <span className="qq-action-label-narrow">简报</span>
           </button>
           <button
             type="button"
-            className="qq-btn qq-btn--ghost qq-btn--sm qq-btn--chatsearch"
-            onClick={openChatSearch}
-            title="只读检索本地微信聊天记录（查聊天）"
-          >
-            <Glyph name="search" size={13} />
-            <span>查聊天</span>
-          </button>
-          <button
-            type="button"
             className={`qq-btn qq-btn--ghost qq-btn--sm${bucketed ? ' is-active' : ''}`}
             aria-pressed={bucketed}
             onClick={() => setBucketed((value) => !value)}
-            title="按时间分桶查看（QQ 好友分组风格）"
+            title="按时间分桶查看"
           >
             <Glyph name="folder" size={13} />
             <span>分桶</span>
@@ -230,7 +244,7 @@ export function TaskWorkspace() {
             className={`qq-btn qq-btn--ghost qq-btn--sm${batchMode ? ' is-active' : ''}`}
             aria-pressed={batchMode}
             onClick={toggleBatchMode}
-            title="批量选择待办并执行完成 / 设为待办 / 删除"
+            title="批量选择待办"
           >
             <Glyph name="all" size={13} />
             <span>批量</span>
@@ -245,25 +259,49 @@ export function TaskWorkspace() {
               ))}
             </select>
           </label>
-          <button
-            type="button"
-            className="qq-btn qq-btn--ghost qq-btn--sm"
-            onClick={() => void handleRefresh()}
-            title="重新拉取待办列表"
-          >
-            <Glyph name="refresh" size={13} />
-            <span>刷新</span>
-          </button>
-          <button
-            type="button"
-            className="qq-btn qq-btn--ghost qq-btn--sm"
-            onClick={() => void clearDone()}
-            disabled={clearingDone || stats.done === 0}
-            title={stats.done === 0 ? '没有已完成的待办' : `清除 ${stats.done} 条已完成待办`}
-          >
-            <Glyph name="trash" size={13} />
-            <span>{clearingDone ? '清除中…' : '清除已完成'}</span>
-          </button>
+          <div className="qq-paper__more" ref={moreRef}>
+            <button
+              type="button"
+              className={`qq-btn qq-btn--ghost qq-btn--sm qq-paper__more-btn${overflowOpen ? ' is-active' : ''}`}
+              aria-label="更多操作"
+              aria-haspopup="menu"
+              aria-expanded={overflowOpen}
+              title="更多操作"
+              onClick={() => setOverflowOpen((open) => !open)}
+            >
+              <span aria-hidden="true">⋯</span>
+            </button>
+            {overflowOpen ? (
+              <div className="qq-paper__menu" role="menu" aria-label="更多操作">
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="qq-paper__menu-item"
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    void handleRefresh();
+                  }}
+                >
+                  <Glyph name="refresh" size={12} />
+                  <span>刷新</span>
+                </button>
+                <button
+                  type="button"
+                  role="menuitem"
+                  className="qq-paper__menu-item"
+                  disabled={clearingDone || doneCount === 0}
+                  title={doneCount === 0 ? '没有已完成的待办' : `清除 ${doneCount} 条已完成待办`}
+                  onClick={() => {
+                    setOverflowOpen(false);
+                    setConfirmClearOpen(true);
+                  }}
+                >
+                  <Glyph name="trash" size={12} />
+                  <span>{clearingDone ? '清除中…' : `清除已完成（${doneCount}）`}</span>
+                </button>
+              </div>
+            ) : null}
+          </div>
         </div>
       </header>
 
@@ -326,20 +364,19 @@ export function TaskWorkspace() {
             ) : providerMode === 'live' && !connected ? (
               <>
                 <p className="qq-empty__title">核心服务未连接</p>
-                <p className="qq-empty__sub">启动 core-daemon 后会自动载入本地待办；也可以先切回 Mock 预览模式体验界面。</p>
+                <p className="qq-empty__sub">连接恢复后会自动载入本地待办。</p>
               </>
             ) : filtered ? (
               <>
                 <p className="qq-empty__title">当前筛选下没有匹配的待办</p>
-                <p className="qq-empty__sub">换个快捷视图，或者清空搜索关键词再试试。</p>
                 <button type="button" className="qq-btn qq-btn--primary" onClick={resetFilter}>
                   清除全部筛选
                 </button>
               </>
             ) : (
               <>
-                <p className="qq-empty__title">还没有待办，小蓝已经就位！</p>
-                <p className="qq-empty__sub">在下方输入框添加第一条手动待办，或者点击顶部「立即同步」从微信群消息里提取。</p>
+                <p className="qq-empty__title">还没有待办</p>
+                <p className="qq-empty__sub">在下方添加一条，或点击顶部「立即同步」从微信群消息里提取。</p>
               </>
             )}
           </div>
@@ -388,11 +425,62 @@ export function TaskWorkspace() {
         </div>
       ) : null}
 
-      <QuickAddComposer creating={creatingTask} focusSignal={composerFocusTick} onCreate={handleCreate} />
+      {batchMode ? null : <QuickAddComposer creating={creatingTask} focusSignal={composerFocusTick} onCreate={handleCreate} />}
 
       <UndoBar />
       {editingTask ? <TaskEditModal task={editingTask} onClose={() => setEditingTask(null)} /> : null}
       {noiseTask ? <DismissNoiseModal task={noiseTask} onClose={() => setNoiseTask(null)} /> : null}
+      {confirmClearOpen ? (
+        <div
+          className="qq-dialog-backdrop"
+          onMouseDown={(event) => {
+            if (event.target === event.currentTarget) setConfirmClearOpen(false);
+          }}
+        >
+          <div
+            className="qq-dialog qq-clear-modal"
+            role="dialog"
+            aria-modal="true"
+            aria-label="清除已完成"
+            onMouseDown={(event) => event.stopPropagation()}
+          >
+            <header className="qq-dialog__titlebar">
+              <span className="qq-dialog__title-icon" aria-hidden="true">
+                <Glyph name="trash" size={14} />
+              </span>
+              <span className="qq-dialog__title">清除已完成</span>
+              <button
+                type="button"
+                className="qq-dialog__close"
+                aria-label="关闭清除确认"
+                title="关闭 (Esc)"
+                onClick={() => setConfirmClearOpen(false)}
+              >
+                <Glyph name="close" size={11} />
+              </button>
+            </header>
+            <div className="qq-dialog__body">
+              <p className="qq-clear-modal__text">将删除全部 {doneCount} 条已完成待办</p>
+            </div>
+            <footer className="qq-dialog__foot">
+              <div className="qq-dialog__actions">
+                <button type="button" className="qq-btn qq-btn--sm" onClick={() => setConfirmClearOpen(false)} disabled={clearingDone}>
+                  取消
+                </button>
+                <button
+                  type="button"
+                  className="qq-btn qq-btn--primary qq-btn--sm"
+                  disabled={clearingDone}
+                  onClick={() => void handleConfirmClear()}
+                >
+                  <Glyph name="check" size={12} />
+                  <span>{clearingDone ? '清除中…' : '确认清除'}</span>
+                </button>
+              </div>
+            </footer>
+          </div>
+        </div>
+      ) : null}
     </section>
   );
 }
