@@ -32,13 +32,15 @@ type SyncRun struct {
 	SessionsDeferred     int    `json:"sessions_deferred"`
 	SkippedVoiceMessages int    `json:"skipped_voice_messages"`
 	Error                string `json:"error,omitempty"`
+	ErrorCode            string `json:"error_code,omitempty"`
+	VisionUnsupported    bool   `json:"vision_unsupported,omitempty"`
 	Summary              string `json:"summary,omitempty"`
 }
 
 const syncRunColumns = `id, mode, trigger_type, status, account, lookback_hours,
 	started_at, finished_at, duration_ms, sessions_scanned, sessions_with_new,
 	sessions_failed, total_new_messages, tasks_created, tasks_deduplicated,
-	llm_calls, watermarks_advanced, sessions_deferred, skipped_voice_messages, error, summary`
+	llm_calls, watermarks_advanced, sessions_deferred, skipped_voice_messages, error, error_code, summary`
 
 func scanSyncRun(sc scanner) (SyncRun, error) {
 	var r SyncRun
@@ -46,8 +48,12 @@ func scanSyncRun(sc scanner) (SyncRun, error) {
 		&r.StartedAt, &r.FinishedAt, &r.DurationMS, &r.SessionsScanned, &r.SessionsWithNew,
 		&r.SessionsFailed, &r.TotalNewMessages, &r.TasksCreated, &r.TasksDeduplicated,
 		&r.LLMCalls, &r.WatermarksAdvanced, &r.SessionsDeferred, &r.SkippedVoiceMessages,
-		&r.Error, &r.Summary)
-	return r, err
+		&r.Error, &r.ErrorCode, &r.Summary)
+	if err != nil {
+		return r, err
+	}
+	r.VisionUnsupported = r.ErrorCode == SessionErrVisionUnsupported
+	return r, nil
 }
 
 // CreateSyncRun inserts a new run record (status defaults to running).
@@ -74,18 +80,23 @@ func (s *Store) CreateSyncRun(ctx context.Context, in SyncRun) (SyncRun, error) 
 	}
 	r.Account = strings.TrimSpace(r.Account)
 	r.Error = truncateRunes(r.Error, 500)
+	r.ErrorCode = truncateRunes(strings.TrimSpace(r.ErrorCode), 64)
+	if r.ErrorCode != SessionErrVisionUnsupported {
+		r.ErrorCode = ""
+	}
+	r.VisionUnsupported = r.ErrorCode == SessionErrVisionUnsupported
 	r.Summary = truncateRunes(r.Summary, 1000)
 	if r.StartedAt <= 0 {
 		r.StartedAt = s.now().Unix()
 	}
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO sync_runs (`+syncRunColumns+`) VALUES `+
-			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			r.ID, r.Mode, r.Trigger, r.Status, r.Account, r.LookbackHours,
 			r.StartedAt, r.FinishedAt, r.DurationMS, r.SessionsScanned, r.SessionsWithNew,
 			r.SessionsFailed, r.TotalNewMessages, r.TasksCreated, r.TasksDeduplicated,
 			r.LLMCalls, r.WatermarksAdvanced, r.SessionsDeferred, r.SkippedVoiceMessages,
-			r.Error, r.Summary,
+			r.Error, r.ErrorCode, r.Summary,
 		)
 		if err != nil {
 			return fmt.Errorf("store: create sync run: %w", err)
@@ -113,6 +124,10 @@ func (s *Store) FinishSyncRun(ctx context.Context, r SyncRun) error {
 		r.DurationMS = (r.FinishedAt - r.StartedAt) * 1000
 	}
 	r.Error = truncateRunes(r.Error, 500)
+	r.ErrorCode = truncateRunes(strings.TrimSpace(r.ErrorCode), 64)
+	if r.ErrorCode != SessionErrVisionUnsupported {
+		r.ErrorCode = ""
+	}
 	r.Summary = truncateRunes(r.Summary, 1000)
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		res, err := tx.ExecContext(ctx, `UPDATE sync_runs SET
@@ -120,13 +135,13 @@ func (s *Store) FinishSyncRun(ctx context.Context, r SyncRun) error {
 			sessions_scanned=?, sessions_with_new=?, sessions_failed=?, total_new_messages=?,
 			tasks_created=?, tasks_deduplicated=?, llm_calls=?, watermarks_advanced=?,
 			sessions_deferred=?, skipped_voice_messages=?,
-			error=?, summary=?
+			error=?, error_code=?, summary=?
 			WHERE id=?`,
 			r.Status, r.Account, r.LookbackHours, r.FinishedAt, r.DurationMS,
 			r.SessionsScanned, r.SessionsWithNew, r.SessionsFailed, r.TotalNewMessages,
 			r.TasksCreated, r.TasksDeduplicated, r.LLMCalls, r.WatermarksAdvanced,
 			r.SessionsDeferred, r.SkippedVoiceMessages,
-			r.Error, r.Summary, r.ID,
+			r.Error, r.ErrorCode, r.Summary, r.ID,
 		)
 		if err != nil {
 			return fmt.Errorf("store: finish sync run: %w", err)

@@ -1,0 +1,136 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "native_image_multi_order",
+  "category": "native_image_order",
+  "description": "Two native images are bound to their exact digest lines in sequential img_1..img_2 order with distinct decodable payloads while a demo-anchored task is rejected.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:03+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请明天提交报价单",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 3,
+      "time": "2026-12-23T09:50:02+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 4,
+      "time": "2026-12-23T09:50:03+08:00",
+      "content": "另外后天整理合同",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "[附图 img_1]",
+        "[附图 img_2]",
+        "[附图 img_2 — 对应消息 #3]"
+      ],
+      "require_image_count": 2,
+      "require_image_order": [
+        "img_1",
+        "img_2"
+      ],
+      "require_image_lines": [
+        1,
+        3
+      ],
+      "require_distinct_images": true,
+      "require_decodable_images": true,
+      "response": {
+        "tasks": [
+          {
+            "title": "查看报价系统界面",
+            "detail": "普通界面展示",
+            "ownership": "self",
+            "anchor": 1
+          },
+          {
+            "title": "提交报价单",
+            "detail": "当前卡点：报价系统账号过期登录失败",
+            "deadline": "2026-12-24 18:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 2
+          },
+          {
+            "title": "整理合同",
+            "detail": "后天前整理",
+            "deadline": "2026-12-25 18:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 4
+          }
+        ],
+        "updates": [],
+        "image_notes": [
+          {
+            "image_id": "img_1",
+            "kind": "demo",
+            "fact": "报价系统功能界面展示"
+          },
+          {
+            "image_id": "img_2",
+            "kind": "blocker",
+            "fact": "报价系统账号过期登录失败"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交报价单"
+        ],
+        "detail_contains": [
+          "登录失败"
+        ],
+        "deadline_date": "2026-12-24",
+        "deadline_time": "18:00",
+        "source_talker": "contact_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:50:01+08:00"
+      },
+      {
+        "title_contains": [
+          "整理合同"
+        ],
+        "deadline_date": "2026-12-25",
+        "deadline_time": "18:00",
+        "source_talker": "contact_a",
+        "source_seq": 4,
+        "source_time": "2026-12-23T09:50:03+08:00"
+      }
+    ],
+    "llm_calls": 1
+  }
+}

@@ -5,6 +5,7 @@
   "category": "image_negative",
   "description": "A pure error dialog screenshot without any actionable goal is never converted to a standalone task.",
   "vision_enabled": true,
+  "vision_model": "eval-vision-model",
   "sessions": [
     {
       "talker": "contact_a",

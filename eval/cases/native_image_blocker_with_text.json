@@ -1,0 +1,99 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "native_image_blocker_with_text",
+  "category": "native_image_goal",
+  "description": "Native blocker screenshot plus main-goal text yields one task anchored on the text line with blocker detail and scrubbed temporary credentials.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请今天下午五点前完成堡垒机续期，否则一直登录失败",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "[附图 img_1]",
+        "请今天下午五点前完成堡垒机续期"
+      ],
+      "require_image_count": 1,
+      "require_image_order": [
+        "img_1"
+      ],
+      "require_image_lines": [
+        1
+      ],
+      "require_distinct_images": true,
+      "require_decodable_images": true,
+      "response": {
+        "tasks": [
+          {
+            "title": "完成堡垒机续期",
+            "detail": "当前卡点：账号已过期登录失败，远程协助码 123456，今天下午五点前处理",
+            "deadline": "2026-12-23 17:00",
+            "priority": "high",
+            "ownership": "self",
+            "anchor": 2
+          }
+        ],
+        "updates": [],
+        "image_notes": [
+          {
+            "image_id": "img_1",
+            "kind": "blocker",
+            "fact": "堡垒机登录界面提示账号过期，登录失败"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "堡垒机续期"
+        ],
+        "title_not_contains": [
+          "登录失败",
+          "账号过期",
+          "123456"
+        ],
+        "detail_contains": [
+          "登录失败",
+          "远程/临时凭证"
+        ],
+        "detail_not_contains": [
+          "123456"
+        ],
+        "deadline_date": "2026-12-23",
+        "deadline_time": "17:00",
+        "priority": "high",
+        "source_talker": "contact_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:50:01+08:00"
+      }
+    ],
+    "llm_calls": 1
+  }
+}

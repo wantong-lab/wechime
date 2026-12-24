@@ -1,0 +1,79 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "native_image_notice_1on1",
+  "category": "native_image_notice",
+  "description": "Pure-image 1-on-1 native notice survives placeholder noise filtering and creates a task anchored on the image line when image_notes kind is notice.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "[附图 img_1]",
+        "[附图 img_1 — 对应消息 #1]"
+      ],
+      "require_image_count": 1,
+      "require_image_order": [
+        "img_1"
+      ],
+      "require_image_lines": [
+        1
+      ],
+      "require_distinct_images": true,
+      "require_decodable_images": true,
+      "response": {
+        "tasks": [
+          {
+            "title": "停水前储备用水",
+            "detail": "物业通知明天上午停水",
+            "deadline": "2026-12-24 09:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": [],
+        "image_notes": [
+          {
+            "image_id": "img_1",
+            "kind": "notice",
+            "fact": "物业通知：明天上午9点至12点停水，请提前储水"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "储备用水"
+        ],
+        "deadline_date": "2026-12-24",
+        "deadline_time": "09:00",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "llm_calls": 1
+  }
+}

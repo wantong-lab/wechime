@@ -1,0 +1,77 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "native_image_demo_ignored",
+  "category": "native_image_negative",
+  "description": "Native multimodal demo/UI feature screenshot with casual chat yields zero todos even when the model suggests a task anchored on the image.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "这个界面看着挺不错，晚上一起吃饭聊",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "[附图 img_1]",
+        "[附图 img_1 — 对应消息 #1]"
+      ],
+      "require_image_count": 1,
+      "require_image_order": [
+        "img_1"
+      ],
+      "require_image_lines": [
+        1
+      ],
+      "require_distinct_images": true,
+      "require_decodable_images": true,
+      "response": {
+        "tasks": [
+          {
+            "title": "查看设备功能界面",
+            "detail": "普通功能展示截图",
+            "deadline": "",
+            "priority": "low",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": [],
+        "image_notes": [
+          {
+            "image_id": "img_1",
+            "kind": "demo",
+            "fact": "手机设置界面功能展示截图"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "no_new_tasks": true,
+    "llm_calls": 1,
+    "watermarks_advanced": 1
+  }
+}

@@ -33,6 +33,17 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 - 「稍等」「等一下」表示等待或尚未完成，严禁视为已完成，也不要据此生成完成类更新。
 - 图片行以「[图片摘要: ...]」呈现客观截图描述，不是发件人亲口陈述；不得把图片摘要里的文字当作「我」发言、被 @ 或自我承接的证据，归属判断只依据真实角色标记与真实作者正文。
 
+原生附图联合理解（当摘要行出现 [附图 img_k] 时）：
+- 摘要中的 [附图 img_k] 表示该 #N 消息附带了一张实际图片；必须结合同一段对话正文及相邻消息判断截图在当前语境中的作用：
+  - "demo"：普通设备/软件界面或功能展示、状态参考截图，无需「我」采取行动，严禁生成待办；
+  - "error_only"：纯报错弹窗或错误提示截图，若没有可执行目标、请求或截止时间，严禁生成独立待办；
+  - "code_only"：仅含裸验证码/远程协助码/临时密码等临时凭证，若没有可执行目标或截止时间，严禁生成独立待办；
+  - "blocker"：截图只是完成文字目标的当前卡点/进展，必须把最终目标锚定在真实文字行，并把卡点写入 detail；
+  - "notice"：截图本身构成独立可执行的通知或请求（如停水、缴费、报名、提交材料等），可提炼为待办并锚定该附图行。
+- 摘要中出现 [附图 img_k] 时，必须同时输出紧凑的 image_notes 数组（与 tasks/updates 同级）：[{"image_id":"img_1","kind":"notice|blocker|demo|error_only|code_only","fact":"简短客观描述"}]。每条附图行对应一条 image_note，kind 必须是上述五个值之一；没有附图时 image_notes 返回 []。
+- 严禁把附图中的验证码、远程协助码、远程控制码、临时密码或一次性口令抄入 title、detail 或 append_detail；确需提及凭证时统一写为「已提供远程/临时凭证（请查看原图）」。
+- 读取或附带图片本身不构成群聊归属证据，绝不能据此认为「我」发言、被 @ 或承接任务；归属判断仍只依据真实角色标记与真实作者正文。
+
 精准度规则：
 1. 同事件合并：同一会话中围绕同一件事/同一交付物的多个步骤（如“看报告→测绕过→做优化”），合并为 1 条待办，把具体步骤写进 detail，不要拆成多条碎片待办。
 2. 已有待办追加更新：如果新消息是「本会话已有未完成待办」的补充材料/进展/临时凭证/新截止时间，放入 updates（填写对应 task_id 与 append_detail），不要重复新建一条待办。
@@ -47,8 +58,8 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 - 可选 reason 字段（不超过 120 字）可简述提炼依据，仅作自检；不要写入任何凭证、密钥或无关隐私。
 
 输出格式：
-{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal","ownership":"self","anchor":1,"support":[2],"reason":""}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":"","anchor":1}]}
-若没有新建待办，tasks 返回 []；若没有追加更新，updates 返回 []。只输出 JSON。`
+{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal","ownership":"self","anchor":1,"support":[2],"reason":""}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":"","anchor":1}],"image_notes":[{"image_id":"img_1","kind":"notice|blocker|demo|error_only|code_only","fact":"简短客观描述"}]}
+若没有新建待办，tasks 返回 []；若没有追加更新，updates 返回 []；若本段没有 [附图 img_k]，image_notes 返回 []。只输出 JSON。`
 
 // Extract-strictness prompt guidance appended to SystemPrompt for non-default
 // modes. Balanced keeps the existing baseline prompt unchanged.
@@ -110,13 +121,21 @@ func BuildUserPrompt(req ExtractRequest) string {
 	if req.UpdatesOnly {
 		modeLine = "\n\n仅更新模式：本段未检测到对我的直接点名/指派，严禁新建 tasks（tasks 必须为 []），只允许在 updates 中补充「本会话已有未完成待办」的进展。"
 	}
+	nativeLine := ""
+	nativeSchemaSuffix := ""
+	nativeEmptySuffix := ""
+	if len(req.Images) > 0 {
+		nativeLine = "\n\n本段包含原生附图（摘要行以 [附图 img_k] 标注）：请结合对话语境联合理解图片，并按系统规则同时输出 image_notes 数组：[{\"image_id\":\"img_1\",\"kind\":\"notice|blocker|demo|error_only|code_only\",\"fact\":\"简短客观描述\"}]。严禁把附图中的验证码、远程协助码或临时密码抄入 title、detail 或 append_detail，统一写为「已提供远程/临时凭证（请查看原图）」。"
+		nativeSchemaSuffix = `,"image_notes":[]`
+		nativeEmptySuffix = `,"image_notes":[]`
+	}
 	background := fmt.Sprintf("当前时间：%s", now.Format("2006-01-02 15:04"))
 	if selfProfile := formatSelfRoleProfile(req.SelfRoleProfile); selfProfile != "" {
 		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + selfProfile
 	}
 	return fmt.Sprintf(
-		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine,
+		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]%s}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]%s}。",
+		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine, nativeLine, nativeSchemaSuffix, nativeEmptySuffix,
 	)
 }
 

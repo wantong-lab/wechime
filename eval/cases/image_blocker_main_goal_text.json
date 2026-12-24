@@ -5,6 +5,7 @@
   "category": "image_goal",
   "description": "Screenshot blocker plus actionable text yields a task whose title is the final main goal and whose detail records the blocker.",
   "vision_enabled": true,
+  "vision_model": "eval-vision-model",
   "sessions": [
     {
       "talker": "contact_a",
