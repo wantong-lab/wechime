@@ -732,6 +732,10 @@ func (s *Server) toolWechatStatus(ctx context.Context, rawArgs json.RawMessage) 
 	return toolSuccessValue(redact.WechatStatus(parsed)), nil
 }
 
+// toolCoreHealth returns the core-daemon /v1/health payload verbatim except
+// for the defense-in-depth redact.Sanitize pass in toolSuccessJSON, so v1.8
+// coverage fields (last_run_sessions_deferred, deferred_sessions) pass through
+// alongside the daemon version/status fields.
 func (s *Server) toolCoreHealth(ctx context.Context, rawArgs json.RawMessage) (any, *RPCError) {
 	if _, rpcErr := decodeArgs(rawArgs); rpcErr != nil {
 		return nil, rpcErr
