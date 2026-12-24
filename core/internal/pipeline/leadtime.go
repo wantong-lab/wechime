@@ -724,6 +724,7 @@ func leadTimeFromStored(t *store.Task, now time.Time) LeadTime {
 
 // ApplyLeadTime parses a task's deadline text and fills both persisted and
 // computed lead-time fields (used before CreateTask/UpdateTask persistence).
+// Relative deadlines (明天/本周五) anchor on task.CreatedAt.
 func ApplyLeadTime(t *store.Task, now time.Time) {
 	if t == nil {
 		return
@@ -734,6 +735,23 @@ func ApplyLeadTime(t *store.Task, now time.Time) {
 	created := time.Time{}
 	if t.CreatedAt > 0 {
 		created = time.Unix(t.CreatedAt, 0).In(now.Location())
+	}
+	ApplyLeadTimeWithReference(t, created, now)
+}
+
+// ApplyLeadTimeWithReference computes lead-time metadata with an explicit
+// relative-date reference (e.g. the source message time for WeChat-extracted
+// tasks, or zero to anchor relative words on now / edit time).
+func ApplyLeadTimeWithReference(t *store.Task, ref, now time.Time) {
+	if t == nil {
+		return
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	created := time.Time{}
+	if !ref.IsZero() {
+		created = ref.In(now.Location())
 	}
 	lt := ParseLeadTime(t.Deadline, t.Title, t.Detail, created, now)
 	t.DeadlineAt = lt.DeadlineAt

@@ -71,6 +71,24 @@ func (s *Store) UpsertDecryptState(ctx context.Context, st wechat.DecryptState) 
 	})
 }
 
+// DeleteDecryptState removes one decrypt cache row (idempotent when absent).
+func (s *Store) DeleteDecryptState(ctx context.Context, account, rel string) error {
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	account = strings.TrimSpace(account)
+	rel = strings.TrimSpace(rel)
+	if account == "" || rel == "" {
+		return fmt.Errorf("%w: account and rel are required", ErrInvalidInput)
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		if _, err := tx.ExecContext(ctx, `DELETE FROM db_decrypt_state WHERE account = ? AND rel_path = ?`, account, rel); err != nil {
+			return fmt.Errorf("store: delete decrypt state: %w", err)
+		}
+		return nil
+	})
+}
+
 // ListDecryptStates lists decrypt cache rows for an account.
 func (s *Store) ListDecryptStates(ctx context.Context, account string) ([]wechat.DecryptState, error) {
 	if err := s.ensureOpen(); err != nil {

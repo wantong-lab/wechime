@@ -377,8 +377,11 @@ func TestExtractionStrictnessPrompt(t *testing.T) {
 		t.Fatalf("strict prompt missing guidance: %q", strict)
 	}
 	relaxed := SystemPromptFor("relaxed")
-	if relaxed == SystemPrompt || !strings.Contains(relaxed, "relaxed") || !strings.Contains(relaxed, "隐含") {
+	if relaxed == SystemPrompt || !strings.Contains(relaxed, "relaxed") || !strings.Contains(relaxed, "跟进") {
 		t.Fatalf("relaxed prompt missing guidance: %q", relaxed)
+	}
+	if strings.Contains(relaxed, "明确涉及「我」或团队协作的隐含任务") || strings.Contains(relaxed, "隐含任务") {
+		t.Fatalf("relaxed prompt kept confirmation-biased implicit-task wording: %q", relaxed)
 	}
 
 	// Client sends the strictness-specific system prompt to the backend.

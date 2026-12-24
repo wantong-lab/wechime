@@ -16,6 +16,45 @@ import (
 	"wx-todo-studio/core/internal/store"
 )
 
+// replaceReminderStoreTasks makes the Syncer's authoritative store mirror the
+// caller-supplied task snapshot so Syncer.Sync can reload inside its mutex.
+func replaceReminderStoreTasks(t *testing.T, st *store.Store, tasks []store.Task) {
+	t.Helper()
+	ctx := context.Background()
+	existing, _, err := st.ListTasks(ctx, store.TaskFilter{})
+	if err != nil {
+		t.Fatalf("list store tasks: %v", err)
+	}
+	for _, old := range existing {
+		if derr := st.DeleteTask(ctx, old.ID); derr != nil && !errors.Is(derr, store.ErrNotFound) {
+			t.Fatalf("delete store task %s: %v", old.ID, derr)
+		}
+	}
+	for _, task := range tasks {
+		if task.Status == "" {
+			task.Status = "todo"
+		}
+		if task.Priority == "" {
+			task.Priority = "normal"
+		}
+		if task.Platform == "" {
+			task.Platform = "macos"
+		}
+		if task.SourceType == "" {
+			task.SourceType = "manual"
+		}
+		if _, cerr := st.CreateTask(ctx, task); cerr != nil {
+			t.Fatalf("seed store task %q: %v", task.Title, cerr)
+		}
+	}
+}
+
+func syncReminderTasks(ctx context.Context, t *testing.T, syn *Syncer, listName string, tasks []store.Task) (*SyncReport, error) {
+	t.Helper()
+	replaceReminderStoreTasks(t, syn.Store, tasks)
+	return syn.Sync(ctx, listName, tasks)
+}
+
 func openReminderStore(t *testing.T) *store.Store {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "app.db")
@@ -189,7 +228,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 		Priority: "high", DeadlineAt: fixedNow.Unix() + 3600,
 	}}
 	listInput := "  工作 待办\n列表  "
-	report, err := syn.Sync(ctx, listInput, tasks)
+	report, err := syncReminderTasks(ctx, t, syn, listInput, tasks)
 	if err != nil {
 		t.Fatalf("first Sync: %v", err)
 	}
@@ -222,7 +261,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 	}
 
 	// Idempotent second sync: no create/update, one skipped.
-	report, err = syn.Sync(ctx, wantList, tasks)
+	report, err = syncReminderTasks(ctx, t, syn, wantList, tasks)
 	if err != nil {
 		t.Fatalf("second Sync: %v", err)
 	}
@@ -238,7 +277,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 		ID: "task-1", Title: "明天提交项目报告（终稿）", Detail: "记得带 U 盘和充电器", Status: "todo",
 		Priority: "low", DeadlineAt: fixedNow.Unix() + 7200,
 	}}
-	report, err = syn.Sync(ctx, wantList, updatedTasks)
+	report, err = syncReminderTasks(ctx, t, syn, wantList, updatedTasks)
 	if err != nil {
 		t.Fatalf("update Sync: %v", err)
 	}
@@ -260,7 +299,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 		ID: "task-1", Title: "明天提交项目报告（终稿）", Detail: "记得带 U 盘和充电器", Status: "done",
 		Priority: "low", DeadlineAt: fixedNow.Unix() + 7200,
 	}}
-	report, err = syn.Sync(ctx, wantList, doneTasks)
+	report, err = syncReminderTasks(ctx, t, syn, wantList, doneTasks)
 	if err != nil {
 		t.Fatalf("complete Sync: %v", err)
 	}
@@ -280,7 +319,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 	}
 
 	// Repeating done sync does not complete again.
-	report, err = syn.Sync(ctx, wantList, doneTasks)
+	report, err = syncReminderTasks(ctx, t, syn, wantList, doneTasks)
 	if err != nil {
 		t.Fatalf("repeat done Sync: %v", err)
 	}
@@ -289,7 +328,7 @@ func TestSyncLifecycleIdempotentUpdateCompleteReopen(t *testing.T) {
 	}
 
 	// Reopened task updates existing reminder (reopens completed=false).
-	report, err = syn.Sync(ctx, wantList, updatedTasks)
+	report, err = syncReminderTasks(ctx, t, syn, wantList, updatedTasks)
 	if err != nil {
 		t.Fatalf("reopen Sync: %v", err)
 	}
@@ -314,7 +353,7 @@ func TestSyncRecreatesMissingReminderAndHandlesListChange(t *testing.T) {
 	ctx := context.Background()
 
 	tasks := []store.Task{{ID: "task-2", Title: "初版标题", Status: "todo", Priority: "normal"}}
-	if _, err := syn.Sync(ctx, "微信待办", tasks); err != nil {
+	if _, err := syncReminderTasks(ctx, t, syn, "微信待办", tasks); err != nil {
 		t.Fatalf("first Sync: %v", err)
 	}
 	firstLink := linkFor(t, st, "task-2")
@@ -325,7 +364,7 @@ func TestSyncRecreatesMissingReminderAndHandlesListChange(t *testing.T) {
 	runner.seq++ // ensure recreated id differs from old
 	runner.mu.Unlock()
 	tasks[0].Title = "修订版标题"
-	report, err := syn.Sync(ctx, "微信待办", tasks)
+	report, err := syncReminderTasks(ctx, t, syn, "微信待办", tasks)
 	if err != nil {
 		t.Fatalf("recreate Sync: %v", err)
 	}
@@ -345,7 +384,7 @@ func TestSyncRecreatesMissingReminderAndHandlesListChange(t *testing.T) {
 	}
 
 	// List name change creates a new reminder in the new list.
-	report, err = syn.Sync(ctx, "新列表", tasks)
+	report, err = syncReminderTasks(ctx, t, syn, "新列表", tasks)
 	if err != nil {
 		t.Fatalf("list change Sync: %v", err)
 	}
@@ -374,7 +413,7 @@ func TestSyncInjectionPayloadsStayInArgvOnly(t *testing.T) {
 		ID: "task-inj", Title: payloadTitle, Detail: payloadDetail,
 		Status: "todo", Priority: "normal",
 	}}
-	report, err := syn.Sync(ctx, payloadList, tasks)
+	report, err := syncReminderTasks(ctx, t, syn, payloadList, tasks)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -462,7 +501,7 @@ func TestSyncSanitizesSecretsAndControlsAndIsDeterministic(t *testing.T) {
 		Status:   "todo",
 		Priority: "normal",
 	}
-	if _, err := syn.Sync(ctx, "列表", []store.Task{task}); err != nil {
+	if _, err := syncReminderTasks(ctx, t, syn, "列表", []store.Task{task}); err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
 	creates := runner.callsWith(createReminderScript)
@@ -482,7 +521,7 @@ func TestSyncSanitizesSecretsAndControlsAndIsDeterministic(t *testing.T) {
 	}
 	// Hash is deterministic regardless of wall-clock change.
 	syn.Now = func() time.Time { return t0.Add(10 * time.Minute) }
-	report, err := syn.Sync(ctx, "列表", []store.Task{task})
+	report, err := syncReminderTasks(ctx, t, syn, "列表", []store.Task{task})
 	if err != nil {
 		t.Fatalf("second Sync: %v", err)
 	}
@@ -508,7 +547,7 @@ func TestSyncActiveTaskCap(t *testing.T) {
 			Priority: "normal",
 		})
 	}
-	report, err := syn.Sync(ctx, "列表", tasks)
+	report, err := syncReminderTasks(ctx, t, syn, "列表", tasks)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -535,7 +574,7 @@ func TestSyncPermissionDeniedAndTimeout(t *testing.T) {
 		runner := newFakeRunner()
 		runner.ensureErr = errors.New(`execution error: Not authorized to send Apple events to Reminders. (-1743) key=sk-secret-abcd1234`)
 		syn := NewSyncer(st, runner)
-		report, err := syn.Sync(ctx, "列表", nil)
+		report, err := syncReminderTasks(ctx, t, syn, "列表", nil)
 		if !errors.Is(err, ErrPermissionDenied) {
 			t.Fatalf("expected ErrPermissionDenied, got %v", err)
 		}
@@ -554,7 +593,7 @@ func TestSyncPermissionDeniedAndTimeout(t *testing.T) {
 		runner := newFakeRunner()
 		runner.ensureErr = errors.New("boom sk-secret-abcd1234")
 		syn := NewSyncer(st, runner)
-		report, err := syn.Sync(ctx, "列表", nil)
+		report, err := syncReminderTasks(ctx, t, syn, "列表", nil)
 		if err == nil || report == nil || report.OK {
 			t.Fatalf("expected error report, got report=%+v err=%v", report, err)
 		}
@@ -569,7 +608,7 @@ func TestSyncPermissionDeniedAndTimeout(t *testing.T) {
 		timeoutCtx, cancel := context.WithTimeout(ctx, 30*time.Millisecond)
 		defer cancel()
 		t0 := time.Now()
-		report, err := syn.Sync(timeoutCtx, "列表", nil)
+		report, err := syncReminderTasks(timeoutCtx, t, syn, "列表", nil)
 		if !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded, got %v", err)
 		}
@@ -612,7 +651,7 @@ func TestSyncEmptyTasksStillEnsuresList(t *testing.T) {
 	st := openReminderStore(t)
 	runner := newFakeRunner()
 	syn := NewSyncer(st, runner)
-	report, err := syn.Sync(context.Background(), "  ", nil)
+	report, err := syncReminderTasks(context.Background(), t, syn, "  ", nil)
 	if err != nil {
 		t.Fatalf("Sync: %v", err)
 	}
@@ -630,7 +669,7 @@ func TestSyncInvalidResponsesAndStoreLinks(t *testing.T) {
 	runner := newFakeRunner()
 	runner.ensureResp = "NOPE"
 	syn := NewSyncer(st, runner)
-	if _, err := syn.Sync(context.Background(), "列表", nil); err == nil {
+	if _, err := syncReminderTasks(context.Background(), t, syn, "列表", nil); err == nil {
 		t.Fatal("expected ensure failure for unexpected response")
 	}
 

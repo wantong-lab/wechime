@@ -44,6 +44,12 @@ type DecryptStateStore interface {
 	UpsertDecryptState(ctx context.Context, st DecryptState) error
 }
 
+// decryptStateDeleter optionally removes a stale decrypt-state row after a
+// truncated replay so the next sync retries cleanly.
+type decryptStateDeleter interface {
+	DeleteDecryptState(ctx context.Context, account, rel string) error
+}
+
 // KeyProvider resolves per-database WeChat raw keys for an account.
 // secrets.Store satisfies this interface.
 type KeyProvider interface {
@@ -455,7 +461,7 @@ func (s *Service) decryptOne(ctx context.Context, acc *Account, db DBFile, keyHe
 			res.Error = "read decrypt state: " + sanitizeErr(err)
 			return res, 0, res.Error
 		}
-		if cached != nil &&
+		if cached != nil && cached.Mode != "truncated" &&
 			cached.DBSize == sig.DB.Size && cached.DBMtimeNS == sig.DB.MtimeNS &&
 			cached.WALSize == sig.WAL.Size && cached.WALMtimeNS == sig.WAL.MtimeNS {
 			if pi, statErr := os.Stat(plainPath); statErr == nil && pi.Mode().IsRegular() && pi.Size() > 0 && pi.Size() == cached.PlainSize {
@@ -702,6 +708,7 @@ func (s *Service) decryptAttempt(ctx context.Context, acc *Account, db DBFile, p
 
 	// Merge committed WAL frames when present. WAL format/auth problems are
 	// non-fatal: we keep the authenticated main database pages.
+	walTruncated := false
 	if walCopied {
 		block, err := aes.NewCipher(rawKey)
 		if err != nil {
@@ -713,6 +720,7 @@ func (s *Service) decryptAttempt(ctx context.Context, acc *Account, db DBFile, p
 		}
 		res.WALFrames = walRes.FramesApplied
 		res.WALNote = walRes.Reason
+		walTruncated = walRes.Truncated
 	}
 
 	if err := os.Chmod(workPath, 0o600); err != nil {
@@ -729,8 +737,24 @@ func (s *Service) decryptAttempt(ctx context.Context, acc *Account, db DBFile, p
 	_ = os.Chmod(plainPath, 0o600)
 	s.finalizePlainInstall(plainPath)
 	plainSize := wi.Size()
+	// A truncated WAL replay (e.g. a committed transaction over the bounded
+	// frame cap or a mid-write truncated WAL) must NOT cache a clean signature;
+	// drop/invalidate any prior state so the next sync retries cleanly.
 	if s.state != nil {
-		if err := s.state.UpsertDecryptState(ctx, stateFor(acc.Wxid, db.Rel, sig, plainPath, plainSize, "decrypted", s.now())); err != nil {
+		if walTruncated {
+			if deleter, ok := s.state.(decryptStateDeleter); ok {
+				if derr := deleter.DeleteDecryptState(ctx, acc.Wxid, db.Rel); derr != nil {
+					return res, 0, fmt.Errorf("invalidate decrypt state: %w", derr)
+				}
+			} else {
+				sentinel := stateFor(acc.Wxid, db.Rel, sig, plainPath, plainSize, "truncated", s.now())
+				sentinel.WALSize = -1
+				sentinel.WALMtimeNS = -1
+				if uerr := s.state.UpsertDecryptState(ctx, sentinel); uerr != nil {
+					return res, 0, fmt.Errorf("invalidate decrypt state: %w", uerr)
+				}
+			}
+		} else if err := s.state.UpsertDecryptState(ctx, stateFor(acc.Wxid, db.Rel, sig, plainPath, plainSize, "decrypted", s.now())); err != nil {
 			return res, 0, fmt.Errorf("save decrypt state: %w", err)
 		}
 	}
@@ -875,6 +899,10 @@ type walApplyResult struct {
 	CommitPages   uint32
 	Applied       bool
 	Reason        string
+	// Truncated marks an incomplete WAL replay (e.g. a committed transaction
+	// exceeding the bounded frame cap) so callers must not cache a clean
+	// decrypt-state signature and the next sync retries.
+	Truncated bool
 }
 
 type pendingWALFrame struct {
@@ -900,6 +928,7 @@ func applyWAL(ctx context.Context, walPath, plainPath string, block cipher.Block
 	if _, err := io.ReadFull(wal, header); err != nil {
 		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
 			res.Reason = "empty or truncated WAL header"
+			res.Truncated = true
 			return res, nil
 		}
 		return res, fmt.Errorf("read wal header: %w", err)
@@ -941,7 +970,7 @@ func applyWAL(ctx context.Context, walPath, plainPath string, block cipher.Block
 	}
 	defer plain.Close()
 
-	const maxPendingFrames = 8192 // ~32 MiB cap per transaction
+	const maxPendingFrames = 65536 // bounded replay cap per transaction
 	const frameHeaderSize = 24
 	frameHeader := make([]byte, frameHeaderSize)
 	frameData := make([]byte, PageSize)
@@ -963,6 +992,7 @@ func applyWAL(ctx context.Context, walPath, plainPath string, block cipher.Block
 				if res.Reason == "" {
 					res.Reason = "truncated WAL frame header"
 				}
+				res.Truncated = true
 				break
 			}
 			return res, fmt.Errorf("read wal frame header: %w", err)
@@ -978,6 +1008,7 @@ func applyWAL(ctx context.Context, walPath, plainPath string, block cipher.Block
 				if res.Reason == "" {
 					res.Reason = "truncated WAL frame page"
 				}
+				res.Truncated = true
 				break
 			}
 			return res, fmt.Errorf("read wal frame page: %w", err)
@@ -1019,6 +1050,7 @@ func applyWAL(ctx context.Context, walPath, plainPath string, block cipher.Block
 			if res.Reason == "" {
 				res.Reason = "WAL transaction too large; kept committed prefix"
 			}
+			res.Truncated = true
 			break
 		}
 		if dbSize != 0 {

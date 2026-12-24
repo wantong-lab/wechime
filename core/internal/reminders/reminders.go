@@ -242,21 +242,48 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 		return s.fail(report, err)
 	}
 
-	links, err := s.Store.ListReminderLinks(ctx)
+	// Reload authoritative tasks and reminder links INSIDE the sync mutex so
+	// stale caller snapshots can never resurrect changed/deleted tasks.
+	reloadTasks := func() ([]store.Task, error) {
+		live, _, err := s.Store.ListTasks(ctx, store.TaskFilter{})
+		if err != nil {
+			return nil, err
+		}
+		return live, nil
+	}
+	reloadLinks := func() (map[string]store.ReminderLink, error) {
+		links, err := s.Store.ListReminderLinks(ctx)
+		if err != nil {
+			return nil, err
+		}
+		byTask := make(map[string]store.ReminderLink, len(links))
+		for _, l := range links {
+			byTask[l.TaskID] = l
+		}
+		return byTask, nil
+	}
+	buildTasksByID := func(list []store.Task) map[string]store.Task {
+		byID := make(map[string]store.Task, len(list))
+		for _, t := range list {
+			id := strings.TrimSpace(t.ID)
+			if id == "" {
+				continue
+			}
+			byID[id] = t
+		}
+		return byID
+	}
+
+	var err error
+	tasks, err = reloadTasks()
 	if err != nil {
 		report.OK = false
 		return report, err
 	}
-	linkByTask := make(map[string]store.ReminderLink, len(links))
-	for _, l := range links {
-		linkByTask[l.TaskID] = l
-	}
-	tasksByID := make(map[string]store.Task, len(tasks))
-	for _, t := range tasks {
-		if strings.TrimSpace(t.ID) == "" {
-			continue
-		}
-		tasksByID[t.ID] = t
+	linkByTask, err := reloadLinks()
+	if err != nil {
+		report.OK = false
+		return report, err
 	}
 
 	active := make([]store.Task, 0, len(tasks))
@@ -269,11 +296,10 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 		}
 		active = append(active, t)
 	}
-	if len(active) > maxActiveTasksPerSync {
-		active = active[:maxActiveTasksPerSync]
-	}
 	nowUnix := nowFn().Unix()
-	activeSet := make(map[string]struct{}, len(active))
+	// The 100-item batch cap counts only actual created/updated/completed
+	// operations; unchanged skips do not consume the budget.
+	ops := 0
 	for _, t := range active {
 		if err := ctx.Err(); err != nil {
 			report.OK = false
@@ -284,7 +310,6 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 			report.Errors = append(report.Errors, "skipped task with empty title")
 			continue
 		}
-		activeSet[t.ID] = struct{}{}
 		notes := sanitizeReminderText(t.Detail, maxReminderNotesRunes)
 		priority := normalizePriorityLabel(t.Priority)
 		dueUnix := t.DeadlineAt
@@ -295,6 +320,10 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 		link, linked := linkByTask[t.ID]
 		switch {
 		case !linked || link.ReminderID == "" || strings.TrimSpace(link.ListName) != list:
+			if ops >= maxActiveTasksPerSync {
+				report.Skipped++
+				continue
+			}
 			id, cerr := s.createReminder(ctx, list, title, notes, dueUnix, nowUnix, priority)
 			if cerr != nil {
 				return s.fail(report, cerr)
@@ -308,8 +337,13 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 				return report, err
 			}
 			linkByTask[t.ID] = next
+			ops++
 			report.Created++
 		case link.LastHash != hash || link.LastStatus != "todo":
+			if ops >= maxActiveTasksPerSync {
+				report.Skipped++
+				continue
+			}
 			resp, uerr := s.updateReminder(ctx, list, link.ReminderID, title, notes, dueUnix, nowUnix, priority)
 			if uerr != nil {
 				return s.fail(report, uerr)
@@ -339,12 +373,27 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 				}
 				linkByTask[t.ID] = next
 			}
+			ops++
 			report.Updated++
 		default:
 			report.Skipped++
 		}
 	}
 
+	// Reload authoritative tasks + links again before deciding any reminder is
+	// orphaned/deleted so deletions/completions that happened during the active
+	// pass are honored and stale caller snapshots never leak through.
+	tasks, err = reloadTasks()
+	if err != nil {
+		report.OK = false
+		return report, err
+	}
+	linkByTask, err = reloadLinks()
+	if err != nil {
+		report.OK = false
+		return report, err
+	}
+	tasksByID := buildTasksByID(tasks)
 	linkIDs := make([]string, 0, len(linkByTask))
 	for id := range linkByTask {
 		linkIDs = append(linkIDs, id)
@@ -355,12 +404,13 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 		if link.LastStatus == "done" || link.ReminderID == "" {
 			continue
 		}
-		if _, isActive := activeSet[taskID]; isActive {
-			continue
-		}
 		task, exists := tasksByID[taskID]
 		if exists && !strings.EqualFold(strings.TrimSpace(task.Status), "done") {
-			// Task still exists and is active (possibly beyond the active cap).
+			// Task still exists and is active.
+			continue
+		}
+		if ops >= maxActiveTasksPerSync {
+			report.Skipped++
 			continue
 		}
 		if err := ctx.Err(); err != nil {
@@ -391,6 +441,7 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 			return report, err
 		}
 		linkByTask[taskID] = next
+		ops++
 		report.Completed++
 	}
 	return report, nil

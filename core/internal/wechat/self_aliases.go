@@ -8,8 +8,13 @@ import (
 	"wx-todo-studio/core/internal/redact"
 )
 
-// MaxSelfAliases bounds the merged signed-in account alias list.
+// MaxSelfAliases bounds the merged signed-in account alias list rendered into
+// prompts (display cap).
 const MaxSelfAliases = 8
+
+// MaxSelfAliasesMatch bounds local self-signal matching so all configured
+// aliases (config allows up to 16) participate even though prompts render 8.
+const MaxSelfAliasesMatch = 16
 
 const maxSelfAliasRunes = 32
 
@@ -18,10 +23,25 @@ const maxSelfAliasRunes = 32
 // deduplicating case-insensitively and capping at MaxSelfAliases. Raw wxid
 // identifiers, generic "我" labels and scrubbed-empty entries are never emitted.
 func MergeSelfAliases(configured, derived []string) []string {
-	out := make([]string, 0, MaxSelfAliases)
-	seen := make(map[string]struct{}, MaxSelfAliases)
+	return mergeSelfAliasesLimit(configured, derived, MaxSelfAliases)
+}
+
+// MergeSelfAliasesForMatching merges configured and derived aliases for local
+// self-signal / mention-only matching with the 16-entry matching cap. All
+// configured aliases (up to 16) are preserved; prompt rendering still caps at
+// 8 via the prompt formatters.
+func MergeSelfAliasesForMatching(configured, derived []string) []string {
+	return mergeSelfAliasesLimit(configured, derived, MaxSelfAliasesMatch)
+}
+
+func mergeSelfAliasesLimit(configured, derived []string, limit int) []string {
+	if limit <= 0 {
+		limit = MaxSelfAliases
+	}
+	out := make([]string, 0, limit)
+	seen := make(map[string]struct{}, limit)
 	add := func(raw string) {
-		if len(out) >= MaxSelfAliases {
+		if len(out) >= limit {
 			return
 		}
 		stripped := strings.Map(func(r rune) rune {

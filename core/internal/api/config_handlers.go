@@ -37,6 +37,7 @@ type configView struct {
 	WatchSessions            []string `json:"watch_sessions"`
 	IgnoreSessions           []string `json:"ignore_sessions"`
 	SelfAliases              []string `json:"self_aliases"`
+	SelfRoleProfile          string   `json:"self_role_profile"`
 	MentionOnlySessions      []string `json:"mention_only_sessions"`
 	ExtractStrictness        string   `json:"extract_strictness"`
 	NoiseKeywords            []string `json:"noise_keywords"`
@@ -88,6 +89,7 @@ func buildConfigView(cfg config.Config, apiKey string) configView {
 		WatchSessions:            cfg.WatchSessions,
 		IgnoreSessions:           cfg.IgnoreSessions,
 		SelfAliases:              cfg.SelfAliases,
+		SelfRoleProfile:          cfg.SelfRoleProfile,
 		MentionOnlySessions:      cfg.MentionOnlySessions,
 		ExtractStrictness:        cfg.ExtractStrictness,
 		NoiseKeywords:            cfg.NoiseKeywords,
@@ -158,6 +160,24 @@ func decodeHourField(raw map[string]json.RawMessage, names []string) (hour int, 
 			head := trimmed
 			if idx := strings.IndexByte(trimmed, ':'); idx >= 0 {
 				head = trimmed[:idx]
+				rest := strings.TrimSpace(trimmed[idx+1:])
+				if rest != "" {
+					minPart := rest
+					if j := strings.IndexByte(rest, ':'); j >= 0 {
+						minPart = rest[:j]
+					}
+					minPart = strings.TrimSpace(minPart)
+					if minPart == "" {
+						return 0, true, errors.New("invalid value for " + name)
+					}
+					minutes, merr := strconv.Atoi(minPart)
+					if merr != nil {
+						return 0, true, errors.New("invalid value for " + name)
+					}
+					if minutes != 0 {
+						return 0, true, errors.New(name + " must be a whole hour between 0 and 23")
+					}
+				}
 			}
 			parsed, perr := strconv.Atoi(strings.TrimSpace(head))
 			if perr != nil {
@@ -278,6 +298,13 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	} else if present {
 		v := strVal
 		addMutator(func(c *config.Config) { c.ExtractStrictness = v })
+	}
+	if _, present, err := decodeField(raw, []string{"self_role_profile"}, &strVal); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if present {
+		v := strVal
+		addMutator(func(c *config.Config) { c.SelfRoleProfile = v })
 	}
 	if _, present, err := decodeField(raw, []string{"wechat_account", "macos_wechat_wxid"}, &strVal); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
@@ -486,12 +513,18 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	if _, err := s.opts.Config.Update(func(c *config.Config) error {
-		for _, fn := range mutators {
-			fn(c)
-		}
-		return nil
-	}); err != nil {
+	if clearKey {
+		keyPresent = true
+		keyValue = ""
+	}
+	// Validate the candidate config BEFORE touching Keychain/config.json so an
+	// invalid payload never changes the stored key.
+	candidate := s.opts.Config.Current()
+	for _, fn := range mutators {
+		fn(&candidate)
+	}
+	candidate.Normalize()
+	if err := candidate.Validate(); err != nil {
 		if errors.Is(err, config.ErrInvalidConfig) {
 			writeError(w, http.StatusBadRequest, err.Error())
 		} else {
@@ -499,15 +532,40 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if clearKey {
-		keyPresent = true
-		keyValue = ""
-	}
+	// Persist the Keychain API key BEFORE config.json so a Keychain failure
+	// never leaves a mismatched provider + key pair on disk.
+	previousKey := ""
+	hadPreviousKey := false
 	if keyPresent {
+		if prev, perr := s.opts.Secrets.GetLLMAPIKey(r.Context()); perr == nil {
+			previousKey = prev
+			hadPreviousKey = true
+		}
 		if err := s.opts.Secrets.SaveLLMAPIKey(r.Context(), keyValue); err != nil {
 			writeError(w, http.StatusInternalServerError, "save API key failed")
 			return
 		}
+	}
+	if _, err := s.opts.Config.Update(func(c *config.Config) error {
+		for _, fn := range mutators {
+			fn(c)
+		}
+		return nil
+	}); err != nil {
+		if keyPresent {
+			if hadPreviousKey {
+				_ = s.opts.Secrets.SaveLLMAPIKey(context.Background(), previousKey)
+			} else {
+				// Roll back a newly-written key if there was no prior key.
+				_ = s.opts.Secrets.SaveLLMAPIKey(context.Background(), "")
+			}
+		}
+		if errors.Is(err, config.ErrInvalidConfig) {
+			writeError(w, http.StatusBadRequest, err.Error())
+		} else {
+			writeError(w, http.StatusInternalServerError, "save config failed")
+		}
+		return
 	}
 	view, err := s.configViewFor(r.Context())
 	if err != nil {

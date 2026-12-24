@@ -63,8 +63,8 @@ func TestV16SystemPromptEvidenceContractAndSchema(t *testing.T) {
 func TestV16ImagePromptGroupOwnershipContext(t *testing.T) {
 	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
 	group := BuildImageUserPrompt(ImageExtractRequest{
-		SessionName:     "青岛港项目群",
-		SenderName:      "牛文奇",
+		SessionName:     "示例项目群",
+		SenderName:      "赵工",
 		MIMEType:        "image/jpeg",
 		Now:             now,
 		IsGroup:         true,
@@ -72,7 +72,7 @@ func TestV16ImagePromptGroupOwnershipContext(t *testing.T) {
 		AtSelf:          true,
 		HasOtherMention: true,
 	})
-	for _, want := range []string{"群聊归属信息", "群聊归属红线", "青岛港项目群", "皖桐", "@了我", "仅@他人"} {
+	for _, want := range []string{"群聊归属信息", "群聊归属红线", "示例项目群", "皖桐", "@了我", "仅@他人"} {
 		if !strings.Contains(group, want) {
 			t.Errorf("group image prompt missing %q:\n%s", want, group)
 		}
