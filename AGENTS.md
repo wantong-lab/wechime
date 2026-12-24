@@ -26,7 +26,7 @@ Mandatory development workflow & role boundaries (end-to-end closed loop):
    - **Pre-Push Public-Repo Privacy Gate**: Before pushing `main` or any release tag, scan tracked files and unpushed commit history to ensure zero personal paths/usernames, real client/contact names, private emails, non-mock `wxid_` IDs, or secrets enter the public repository.
 6. **Release Closeout, Safe Local Deployment & Knowledge Feedback**:
    - Update `docs/FEATURE_MAP.md` (and `README.md` if public capabilities/CLI changed) after multi-worker merges before tagging.
-   - Back up local production `app.db` / `config.json` before replacing LaunchAgent & `/Applications/wx-todo-studio.app`; after restart, run a real-machine smoke check (`/v1/health` version, `0600` socket, `PRI`/CPU sanity, live `/context` latency).
+   - Back up local production `app.db` / `config.json` before replacing LaunchAgent & `/Applications/WeChime.app`; after restart, run a real-machine smoke check (`/v1/health` version, `0600` socket, `PRI`/CPU sanity, live `/context` latency).
    - Every production bug caught in real use MUST leave behind at least one automated regression test (and, where systemic, a durable rule in `AGENTS.md`).
 
 ## 2. Hard Security & Compliance Rules (MUST FOLLOW)
