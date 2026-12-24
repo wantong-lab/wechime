@@ -346,14 +346,27 @@ func TestWatermarksMonotonicPerAccountTalker(t *testing.T) {
 	if wm.LastSeq != 10 || wm.LastTS != 1000 {
 		t.Fatalf("watermark rolled back: %+v", wm)
 	}
-	// One dimension higher advances max of each independently.
+	// A newer create_time advances lexicographically and adopts its own
+	// sort_seq even when numerically lower than the previous seq.
 	changed, _ = st.AdvanceWatermark(ctx, "acct1", "talker1", 7, 1100)
 	if !changed {
 		t.Fatal("higher ts should advance")
 	}
 	wm, _ = st.GetWatermark(ctx, "acct1", "talker1")
-	if wm.LastSeq != 10 || wm.LastTS != 1100 {
-		t.Fatalf("partial advance wrong: %+v", wm)
+	if wm.LastSeq != 7 || wm.LastTS != 1100 {
+		t.Fatalf("lexicographic advance wrong: %+v", wm)
+	}
+	// Same create_time with a lower/equal seq never rolls back.
+	if changed, err := st.AdvanceWatermark(ctx, "acct1", "talker1", 6, 1100); err != nil || changed {
+		t.Fatalf("same-ts lower seq must not advance: %v %v", changed, err)
+	}
+	// Older create_time with a higher seq never rolls back.
+	if changed, err := st.AdvanceWatermark(ctx, "acct1", "talker1", 9999, 1099); err != nil || changed {
+		t.Fatalf("older-ts higher seq must not advance: %v %v", changed, err)
+	}
+	wm, _ = st.GetWatermark(ctx, "acct1", "talker1")
+	if wm.LastSeq != 7 || wm.LastTS != 1100 {
+		t.Fatalf("watermark rolled back: %+v", wm)
 	}
 	// Independent talker and account.
 	if _, err := st.AdvanceWatermark(ctx, "acct1", "talker2", 1, 50); err != nil {
@@ -375,6 +388,43 @@ func TestWatermarksMonotonicPerAccountTalker(t *testing.T) {
 	}
 	if _, err := st.AdvanceWatermark(ctx, "", "talker", 1, 1); !errors.Is(err, ErrInvalidInput) {
 		t.Fatalf("empty account err = %v", err)
+	}
+}
+
+func TestWatermarkLexicographicRegression(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	// (ts=1000, seq=900) -> (ts=1100, seq=7) -> (ts=1100, seq=8)
+	if changed, err := st.AdvanceWatermark(ctx, "acct1", "chat", 900, 1000); err != nil || !changed {
+		t.Fatalf("advance 1: %v %v", changed, err)
+	}
+	wm, _ := st.GetWatermark(ctx, "acct1", "chat")
+	if wm.LastSeq != 900 || wm.LastTS != 1000 {
+		t.Fatalf("after advance 1: %+v", wm)
+	}
+	if changed, err := st.AdvanceWatermark(ctx, "acct1", "chat", 7, 1100); err != nil || !changed {
+		t.Fatalf("advance 2 (newer ts, lower seq): %v %v", changed, err)
+	}
+	wm, _ = st.GetWatermark(ctx, "acct1", "chat")
+	if wm.LastSeq != 7 || wm.LastTS != 1100 {
+		t.Fatalf("after advance 2: %+v", wm)
+	}
+	if changed, err := st.AdvanceWatermark(ctx, "acct1", "chat", 8, 1100); err != nil || !changed {
+		t.Fatalf("advance 3 (same ts, higher seq): %v %v", changed, err)
+	}
+	wm, _ = st.GetWatermark(ctx, "acct1", "chat")
+	if wm.LastSeq != 8 || wm.LastTS != 1100 {
+		t.Fatalf("after advance 3: %+v", wm)
+	}
+	// Replaying stale positions in any order must not move the watermark back.
+	for _, stale := range []struct{ seq, ts int64 }{{900, 1000}, {8, 1100}, {7, 1100}, {5000, 1099}} {
+		if changed, err := st.AdvanceWatermark(ctx, "acct1", "chat", stale.seq, stale.ts); err != nil || changed {
+			t.Fatalf("stale %+v advanced: %v %v", stale, changed, err)
+		}
+	}
+	wm, _ = st.GetWatermark(ctx, "acct1", "chat")
+	if wm.LastSeq != 8 || wm.LastTS != 1100 {
+		t.Fatalf("final watermark: %+v", wm)
 	}
 }
 

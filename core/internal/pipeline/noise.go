@@ -15,13 +15,20 @@ import (
 var (
 	placeholderOnlyRe = regexp.MustCompile(`^(\[[^\]\r\n]{1,24}\]\s*)+$`)
 	laughRe           = regexp.MustCompile(`^[哈呵嘿]{2,}$`)
-	ackWords          = map[string]struct{}{
+
+	// contextOnlyWords are weak acknowledgements/accepts. They are retained in
+	// the digest only when the session batch also contains actionable messages.
+	contextOnlyWords = map[string]struct{}{
 		"收到": {}, "收到了": {}, "好的": {}, "好滴": {}, "好嘞": {}, "好": {},
-		"嗯": {}, "嗯嗯": {}, "哦": {}, "哦哦": {}, "噢": {}, "喔": {},
 		"ok": {}, "okk": {}, "okok": {}, "okay": {},
+		"没问题": {}, "可以": {}, "行": {}, "行吧": {},
+		"嗯": {}, "嗯嗯": {}, "对": {}, "对的": {}, "是的": {},
+	}
+	// noiseWords are pure courtesy/filler noise that is always dropped.
+	noiseWords = map[string]struct{}{
 		"谢谢": {}, "谢谢啦": {}, "感谢": {}, "多谢": {}, "谢啦": {},
-		"行": {}, "行吧": {}, "可以": {}, "对": {}, "对的": {}, "是的": {},
-		"没问题": {}, "辛苦了": {}, "辛苦": {},
+		"辛苦": {}, "辛苦了": {}, "哈哈": {},
+		"哦": {}, "哦哦": {}, "噢": {}, "喔": {},
 	}
 	ackInterjections = []string{"哎呀", "哎", "啊", "诶", "嗯", "哦", "喔"}
 	adMessageSignals = []string{
@@ -35,6 +42,23 @@ var (
 		"notifymessage", "qmessage", "officialaccounts", "mphelper",
 	}
 )
+
+// MessageClass is the deterministic 3-way classification of one message:
+// actionable, context_only (weak ack) or noise.
+type MessageClass int
+
+const (
+	// ClassActionable is a message that may carry a real task or update.
+	ClassActionable MessageClass = iota
+	// ClassContextOnly is a weak acknowledgement such as 收到/好的/OK.
+	ClassContextOnly
+	// ClassNoise is system/sticker/empty/placeholder/ad/courtesy noise.
+	ClassNoise
+)
+
+// IsNoise reports whether the class is dropped when no actionable messages
+// exist in the batch.
+func (c MessageClass) IsNoise() bool { return c != ClassActionable }
 
 // NoiseFilterConfig configures deterministic noise filtering.
 type NoiseFilterConfig struct {
@@ -133,43 +157,65 @@ func normalizeAckText(s string) string {
 	return b.String()
 }
 
-// IsNoiseContent reports whether content is non-text, empty, a placeholder, an
-// advertisement signal, or a single-word acknowledgement.
-func (f *NoiseFilter) IsNoiseContent(content string, localType int) bool {
+// messageClassText selects the sender-authored reply body for quote replies
+// (falling back to the display text when the body is empty) and plain content
+// otherwise.
+func messageClassText(m wechat.Message) string {
+	if m.Quote != nil {
+		if body := wechat.QuoteReplyBody(m.Content, m.Quote); body != "" {
+			return body
+		}
+	}
+	return m.Content
+}
+
+// ClassifyContent classifies raw text + local_type into the 3-way taxonomy.
+func ClassifyContent(content string, localType int) MessageClass {
 	switch localType {
 	case 10000, 10002, 47: // system notice, revoke notice, sticker
-		return true
+		return ClassNoise
 	}
 	s := strings.TrimSpace(content)
 	if s == "" {
-		return true
+		return ClassNoise
 	}
 	if placeholderOnlyRe.MatchString(s) {
-		return true
+		return ClassNoise
 	}
 	for _, sig := range adMessageSignals {
 		if strings.Contains(s, sig) {
-			return true
+			return ClassNoise
 		}
 	}
 	norm := normalizeAckText(s)
 	if norm == "" {
-		return true
+		return ClassNoise
 	}
-	return isAckOnly(norm)
+	return classifyNormalizedAck(norm)
 }
 
-// isAckOnly recognizes single acknowledgement words and short combinations
-// such as "好的谢谢" or "哎呀好滴", while leaving actionable sentences intact.
-func isAckOnly(norm string) bool {
-	if norm == "" {
-		return true
+// ClassifyMessage classifies one decoded message.
+func ClassifyMessage(m wechat.Message) MessageClass {
+	if m.AppMsgNoise {
+		return ClassNoise
 	}
-	if _, ok := ackWords[norm]; ok {
-		return true
+	return ClassifyContent(messageClassText(m), m.Type)
+}
+
+// ClassifyMessage classifies one message using the filter's rules.
+func (f *NoiseFilter) ClassifyMessage(m wechat.Message) MessageClass {
+	return ClassifyMessage(m)
+}
+
+func classifyNormalizedAck(norm string) MessageClass {
+	if _, ok := contextOnlyWords[norm]; ok {
+		return ClassContextOnly
+	}
+	if _, ok := noiseWords[norm]; ok {
+		return ClassNoise
 	}
 	if laughRe.MatchString(norm) {
-		return true
+		return ClassNoise
 	}
 	rest := norm
 	for _, interj := range ackInterjections {
@@ -178,21 +224,29 @@ func isAckOnly(norm string) bool {
 		}
 	}
 	if rest != norm {
-		if _, ok := ackWords[rest]; ok {
-			return true
+		if _, ok := contextOnlyWords[rest]; ok {
+			return ClassContextOnly
+		}
+		if _, ok := noiseWords[rest]; ok {
+			return ClassNoise
 		}
 		if laughRe.MatchString(rest) {
-			return true
+			return ClassNoise
 		}
 	}
 	// Greedy longest-match decomposition into ack words.
-	words := make([]string, 0, len(ackWords))
-	for w := range ackWords {
+	total := len(contextOnlyWords) + len(noiseWords)
+	words := make([]string, 0, total)
+	for w := range contextOnlyWords {
+		words = append(words, w)
+	}
+	for w := range noiseWords {
 		words = append(words, w)
 	}
 	sort.Slice(words, func(i, j int) bool { return len(words[i]) > len(words[j]) })
 	remaining := rest
 	matched := false
+	sawContext := false
 	for remaining != "" {
 		progressed := false
 		for _, w := range words {
@@ -200,57 +254,81 @@ func isAckOnly(norm string) bool {
 				remaining = remaining[len(w):]
 				matched = true
 				progressed = true
+				if _, ok := contextOnlyWords[w]; ok {
+					sawContext = true
+				}
 				break
 			}
 		}
 		if !progressed {
-			return false
+			return ClassActionable
 		}
 	}
-	return matched
+	if !matched {
+		return ClassActionable
+	}
+	if sawContext {
+		return ClassContextOnly
+	}
+	return ClassNoise
 }
 
-// IsNoiseMessage reports whether one decoded message should be dropped.
-// Structured local_type=49 noise subtypes (transfers, red packets, video
-// channels, activity cards) are dropped deterministically while parsed quote
-// replies, files, links/mini-programs and merged forwards pass through with
-// their readable DisplayText.
+// IsNoiseContent reports whether content is non-actionable (noise or a weak
+// acknowledgement).
+func (f *NoiseFilter) IsNoiseContent(content string, localType int) bool {
+	return ClassifyContent(content, localType) != ClassActionable
+}
+
+// IsNoiseMessage reports whether one decoded message should be dropped when it
+// is the only content in a batch (noise or context_only).
 func (f *NoiseFilter) IsNoiseMessage(m wechat.Message) bool {
-	if m.AppMsgNoise {
-		return true
-	}
-	return f.IsNoiseContent(m.Content, m.Type)
+	return ClassifyMessage(m) != ClassActionable
 }
 
 // FilterResult reports filtering results for one conversation batch.
 type FilterResult struct {
-	Actionable    []wechat.Message
-	Total         int
-	NoiseDropped  int
-	SystemDropped int
+	// Actionable holds truly actionable messages only.
+	Actionable []wechat.Message
+	// ContextOnly holds weak acknowledgements (收到/好的/OK).
+	ContextOnly []wechat.Message
+	// Kept holds actionable + context_only in chronological order; it is the
+	// digest input when Actionable is non-empty.
+	Kept           []wechat.Message
+	Total          int
+	NoiseDropped   int
+	SystemDropped  int
+	ContextDropped int
 }
 
-// Filter removes noise messages while preserving chronological order.
+// Filter classifies messages while preserving chronological order.
 func (f *NoiseFilter) Filter(msgs []wechat.Message) FilterResult {
 	res := FilterResult{
-		Actionable: make([]wechat.Message, 0, len(msgs)),
-		Total:      len(msgs),
+		Actionable:  make([]wechat.Message, 0, len(msgs)),
+		ContextOnly: make([]wechat.Message, 0),
+		Kept:        make([]wechat.Message, 0, len(msgs)),
+		Total:       len(msgs),
 	}
 	for _, m := range msgs {
 		if m.Type == 10000 || m.Type == 10002 || m.Type == 47 {
 			res.SystemDropped++
 			continue
 		}
-		if f.IsNoiseMessage(m) {
+		switch ClassifyMessage(m) {
+		case ClassNoise:
 			res.NoiseDropped++
-			continue
+		case ClassContextOnly:
+			res.ContextDropped++
+			res.ContextOnly = append(res.ContextOnly, m)
+			res.Kept = append(res.Kept, m)
+		default:
+			res.Actionable = append(res.Actionable, m)
+			res.Kept = append(res.Kept, m)
 		}
-		res.Actionable = append(res.Actionable, m)
 	}
 	return res
 }
 
-// FilterMessages returns only actionable (non-noise) messages.
+// FilterMessages returns only actionable messages.
 func (f *NoiseFilter) FilterMessages(msgs []wechat.Message) []wechat.Message {
 	return f.Filter(msgs).Actionable
 }
@@ -289,6 +367,21 @@ func ContainsNoiseKeyword(text string, normalizedKeywords []string) bool {
 	return false
 }
 
+// atAllMetaSignal reports strong metadata @all evidence. Legacy messages that
+// only set AtAll (without AtAllText and without a metadata others-mention) are
+// treated as metadata for compatibility; authored text-only @所有人 (AtAllText)
+// is intentionally excluded and never overrides a metadata others-mention.
+func atAllMetaSignal(m wechat.Message) bool {
+	return m.AtAllMeta || (m.AtAll && !m.AtAllText && !m.HasOtherMention)
+}
+
+// isIsolatedOthersMention reports a message that explicitly mentions other
+// members (metadata <atuserlist>) without any self or metadata-@all signal.
+// Authored text @所有人 never overrides this veto.
+func isIsolatedOthersMention(m wechat.Message) bool {
+	return m.HasOtherMention && !m.AtSelf && !atAllMetaSignal(m) && !m.IsSelf
+}
+
 // DigestOptions bounds the conversation digest sent to the LLM.
 type DigestOptions struct {
 	MaxLines     int // default 24
@@ -297,52 +390,83 @@ type DigestOptions struct {
 	Location     *time.Location
 }
 
-// BuildDigest formats filtered messages with explicit speaker role labels:
-// [我] for self messages and [对方: 名称] for others.
-func BuildDigest(sessionName string, isGroup bool, msgs []wechat.Message, opts ...DigestOptions) string {
-	if len(msgs) == 0 {
-		return ""
-	}
-	o := DigestOptions{MaxLines: 24, MaxRunes: 3200, MaxLineRunes: 240, Location: time.Local}
-	if len(opts) > 0 {
-		opts[0].applyDefaults(&o)
-	}
-	name := digestSessionName(sessionName)
-	lines := make([]string, 0, len(msgs))
-	for _, m := range msgs {
-		line, ok := digestLine(m, name, isGroup, o.Location, o.MaxLineRunes)
-		if !ok {
-			continue
+const (
+	digestDefaultMaxLines     = 24
+	digestDefaultMaxRunes     = 3200
+	digestDefaultMaxLineRunes = 240
+	maxQuoteSnippetRunes      = 80
+	digestLinePrefixBudget    = 8 // "#NN [前文] " + newline estimate for batching cost
+)
+
+// DigestEntry is one message admitted to a digest batch. Overlap marks a
+// read-only copy of a trailing line from the previous batch ([前文]).
+type DigestEntry struct {
+	Msg     wechat.Message
+	Overlap bool
+}
+
+// DigestLineMeta is the structured batch index entry for one emitted digest
+// line (1-based lineNum -> message, overlap flag, kind).
+type DigestLineMeta struct {
+	LineNum     int
+	Msg         wechat.Message
+	IsOverlap   bool
+	ContextOnly bool
+	Kind        MessageClass
+}
+
+// DigestBatch is one bounded digest batch with its overlap prefix and native
+// owned messages.
+type DigestBatch struct {
+	Entries []DigestEntry
+	Own     []wechat.Message
+	Overlap []wechat.Message
+}
+
+func collapseDigestText(s string) string {
+	return strings.Join(strings.Fields(strings.ReplaceAll(s, "\n", " ")), " ")
+}
+
+// formatDigestMessageText renders the message body for one digest line. Quote
+// replies place the sender's own reply body FIRST followed by a bounded
+// (<= 80 runes) quote snippet so a long quote can never truncate the reply.
+func formatDigestMessageText(m wechat.Message, maxLineRunes int) (string, bool) {
+	if m.Quote != nil {
+		body := collapseDigestText(wechat.QuoteReplyBody(m.Content, m.Quote))
+		rawQuote := collapseDigestText(m.Quote.ReferContent)
+		quote := rawQuote
+		if r := []rune(quote); len(r) > maxQuoteSnippetRunes {
+			quote = string(r[:maxQuoteSnippetRunes-1]) + "…"
 		}
-		lines = append(lines, line)
+		sender := collapseDigestText(m.Quote.ReferSender)
+		if sender == "" {
+			sender = "对方"
+		}
+		suffix := ""
+		if rawQuote != "" || quote != "" {
+			suffix = " [引用 " + sender + ": " + quote + "]"
+		} else if strings.TrimSpace(m.Quote.ReferSender) != "" {
+			suffix = " [引用 " + sender + "]"
+		}
+		combined := body
+		if suffix != "" {
+			if combined == "" {
+				combined = strings.TrimSpace(suffix)
+			} else {
+				combined = combined + suffix
+			}
+		}
+		if combined == "" {
+			return "", false
+		}
+		if maxLineRunes > 0 {
+			if r := []rune(combined); len(r) > maxLineRunes {
+				combined = string(r[:maxLineRunes]) + "…"
+			}
+		}
+		return combined, true
 	}
-	if len(lines) == 0 {
-		return ""
-	}
-	if len(lines) > o.MaxLines {
-		lines = lines[len(lines)-o.MaxLines:]
-	}
-	body := strings.Join(lines, "\n")
-	if r := []rune(body); len(r) > o.MaxRunes {
-		body = "…" + string(r[len(r)-o.MaxRunes+1:])
-	}
-	kind := "私聊"
-	if isGroup {
-		kind = "群聊"
-	}
-	return fmt.Sprintf("会话名称：%s（%s）\n最新消息（已按真实发件人标明 [我] 与 [对方: 名称]）：\n%s", name, kind, body)
-}
-
-func digestSessionName(sessionName string) string {
-	name := strings.TrimSpace(sessionName)
-	if name == "" {
-		name = "未知会话"
-	}
-	return name
-}
-
-func digestLine(m wechat.Message, name string, isGroup bool, loc *time.Location, maxLineRunes int) (string, bool) {
-	text := strings.Join(strings.Fields(strings.ReplaceAll(m.Content, "\n", " ")), " ")
+	text := collapseDigestText(m.Content)
 	if text == "" {
 		return "", false
 	}
@@ -357,57 +481,203 @@ func digestLine(m wechat.Message, name string, isGroup bool, loc *time.Location,
 			text = string(r[:limit]) + "…"
 		}
 	}
+	return text, true
+}
+
+// renderDigestRole renders role, mention tags and optional context_only marker.
+func renderDigestLine(lineNum int, m wechat.Message, name string, isGroup bool, loc *time.Location, text string, cls MessageClass, overlap bool) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "#%d ", lineNum)
+	if overlap {
+		b.WriteString("[前文] ")
+	}
 	role := roleLabel(m, name, isGroup)
 	if isGroup {
 		switch {
 		case m.AtSelf:
 			role += " [@了我]"
+		case atAllMetaSignal(m):
+			role += " [@所有人]"
+		case m.HasOtherMention || m.AtOthers != "":
+			if m.AtOthers != "" {
+				role += " [仅@他人: " + m.AtOthers + "]"
+			} else {
+				role += " [仅@他人]"
+			}
 		case m.AtAll:
 			role += " [@所有人]"
-		case m.AtOthers != "":
-			role += " [仅@他人: " + m.AtOthers + "]"
 		}
+	}
+	tag := ""
+	if cls == ClassContextOnly {
+		tag = " [短回复]"
 	}
 	if m.Time > 0 {
 		ts := time.Unix(m.Time, 0).In(loc).Format("01-02 15:04")
-		return fmt.Sprintf("[%s] %s: %s", ts, role, text), true
+		fmt.Fprintf(&b, "[%s] %s: %s%s", ts, role, text, tag)
+	} else {
+		fmt.Fprintf(&b, "%s: %s%s", role, text, tag)
 	}
-	return fmt.Sprintf("%s: %s", role, text), true
+	return b.String()
+}
+
+// BuildDigest formats filtered messages with 1-based short line numbers
+// (#1..#N) and explicit speaker role labels: [我] for self messages and
+// [对方: 名称] for others.
+func BuildDigest(sessionName string, isGroup bool, msgs []wechat.Message, opts ...DigestOptions) string {
+	entries := make([]DigestEntry, len(msgs))
+	for i, m := range msgs {
+		entries[i] = DigestEntry{Msg: m}
+	}
+	digest, _ := BuildDigestEntries(sessionName, isGroup, entries, opts...)
+	return digest
+}
+
+// BuildDigestEntries formats entries (including read-only [前文] overlap lines)
+// and returns both the digest text and the structured 1-based line index.
+func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry, opts ...DigestOptions) (string, []DigestLineMeta) {
+	if len(entries) == 0 {
+		return "", nil
+	}
+	o := DigestOptions{MaxLines: digestDefaultMaxLines, MaxRunes: digestDefaultMaxRunes, MaxLineRunes: digestDefaultMaxLineRunes, Location: time.Local}
+	if len(opts) > 0 {
+		opts[0].applyDefaults(&o)
+	}
+	name := digestSessionName(sessionName)
+	type candidate struct {
+		msg     wechat.Message
+		text    string
+		cls     MessageClass
+		overlap bool
+	}
+	cands := make([]candidate, 0, len(entries))
+	nonOverlapIdx := make([]int, 0, len(entries))
+	for _, ent := range entries {
+		text, ok := formatDigestMessageText(ent.Msg, o.MaxLineRunes)
+		if !ok {
+			continue
+		}
+		idx := len(cands)
+		cands = append(cands, candidate{msg: ent.Msg, text: text, cls: ClassifyMessage(ent.Msg), overlap: ent.Overlap})
+		if !ent.Overlap {
+			nonOverlapIdx = append(nonOverlapIdx, idx)
+		}
+	}
+	if len(cands) == 0 {
+		return "", nil
+	}
+	// MaxLines bounds native (non-overlap) lines; overlap lines are always kept.
+	if o.MaxLines > 0 && len(nonOverlapIdx) > o.MaxLines {
+		drop := make(map[int]struct{}, len(nonOverlapIdx)-o.MaxLines)
+		for _, idx := range nonOverlapIdx[:len(nonOverlapIdx)-o.MaxLines] {
+			drop[idx] = struct{}{}
+		}
+		kept := make([]candidate, 0, len(cands)-len(drop))
+		for i, c := range cands {
+			if _, ok := drop[i]; ok {
+				continue
+			}
+			kept = append(kept, c)
+		}
+		cands = kept
+	}
+	lines := make([]string, 0, len(cands))
+	metas := make([]DigestLineMeta, 0, len(cands))
+	overlapRunes := 0
+	for i, c := range cands {
+		lineNum := i + 1
+		line := renderDigestLine(lineNum, c.msg, name, isGroup, o.Location, c.text, c.cls, c.overlap)
+		lines = append(lines, line)
+		if c.overlap {
+			overlapRunes += utf8.RuneCountInString(line) + 1
+		}
+		metas = append(metas, DigestLineMeta{
+			LineNum:     lineNum,
+			Msg:         c.msg,
+			IsOverlap:   c.overlap,
+			ContextOnly: c.cls == ClassContextOnly,
+			Kind:        c.cls,
+		})
+	}
+	body := strings.Join(lines, "\n")
+	allowedRunes := o.MaxRunes
+	if allowedRunes > 0 && overlapRunes > 0 {
+		allowedRunes += overlapRunes
+	}
+	if allowedRunes > 0 {
+		if r := []rune(body); len(r) > allowedRunes {
+			body = "…" + string(r[len(r)-allowedRunes+1:])
+		}
+	}
+	kind := "私聊"
+	if isGroup {
+		kind = "群聊"
+	}
+	header := fmt.Sprintf("会话名称：%s（%s）\n最新消息（已按真实发件人标明 [我] 与 [对方: 名称]）：\n%s", name, kind, body)
+	return header, metas
+}
+
+func digestSessionName(sessionName string) string {
+	name := strings.TrimSpace(sessionName)
+	if name == "" {
+		name = "未知会话"
+	}
+	return name
 }
 
 // chunkDigestBatches partitions messages into chronological batches that each
-// fit inside BuildDigest's default MaxLines/MaxRunes bounds without dropping
-// any whole message. This lets the orchestrator advance a session watermark
-// only past messages actually included in a successful LLM extraction.
-func chunkDigestBatches(sessionName string, isGroup bool, msgs []wechat.Message) [][]wechat.Message {
+// fit inside the digest line/rune bounds without dropping any whole message.
+// Batches after the first are prefixed with up to 2 read-only [前文] trailing
+// lines from the previous batch so cross-boundary request/reply pairs stay
+// connected without advancing watermarks or allowing tasks on overlap lines.
+func chunkDigestBatches(sessionName string, isGroup bool, msgs []wechat.Message) []DigestBatch {
 	if len(msgs) == 0 {
 		return nil
 	}
-	const (
-		maxLines     = 24
-		maxRunes     = 3200
-		maxLineRunes = 240
-	)
 	name := digestSessionName(sessionName)
-	batches := make([][]wechat.Message, 0, (len(msgs)+maxLines-1)/maxLines)
+	batches := make([]DigestBatch, 0, (len(msgs)+digestDefaultMaxLines-1)/digestDefaultMaxLines)
 	var cur []wechat.Message
 	cost := 0
+	flush := func() {
+		if len(cur) == 0 {
+			return
+		}
+		b := DigestBatch{Own: cur}
+		batches = append(batches, b)
+		cur = nil
+		cost = 0
+	}
 	for _, m := range msgs {
-		line, ok := digestLine(m, name, isGroup, time.Local, maxLineRunes)
+		text, ok := formatDigestMessageText(m, digestDefaultMaxLineRunes)
 		lc := 0
 		if ok {
-			lc = utf8.RuneCountInString(line) + 1 // + newline separator
+			rendered := renderDigestLine(0, m, name, isGroup, time.Local, text, ClassifyMessage(m), false)
+			lc = utf8.RuneCountInString(rendered) + digestLinePrefixBudget
 		}
-		if len(cur) > 0 && (len(cur) >= maxLines || (lc > 0 && cost+lc > maxRunes)) {
-			batches = append(batches, cur)
-			cur = nil
-			cost = 0
+		if len(cur) > 0 && (len(cur) >= digestDefaultMaxLines || (lc > 0 && cost+lc > digestDefaultMaxRunes)) {
+			flush()
 		}
 		cur = append(cur, m)
 		cost += lc
 	}
-	if len(cur) > 0 {
-		batches = append(batches, cur)
+	flush()
+	for i := range batches {
+		b := &batches[i]
+		b.Entries = make([]DigestEntry, 0, len(b.Own)+2)
+		if i > 0 {
+			prevOwn := batches[i-1].Own
+			start := len(prevOwn) - 2
+			if start < 0 {
+				start = 0
+			}
+			for _, pm := range prevOwn[start:] {
+				b.Entries = append(b.Entries, DigestEntry{Msg: pm, Overlap: true})
+				b.Overlap = append(b.Overlap, pm)
+			}
+		}
+		for _, m := range b.Own {
+			b.Entries = append(b.Entries, DigestEntry{Msg: m})
+		}
 	}
 	return batches
 }

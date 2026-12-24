@@ -86,6 +86,9 @@ type ExtractRequest struct {
 	SelfMsgCount int
 	AtSelfCount  int
 	AtAllCount   int
+	// UpdatesOnly restricts the model to appending updates to the provided
+	// open tasks (used by mention_only_sessions without any self signal).
+	UpdatesOnly bool
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision
@@ -100,14 +103,26 @@ type ImageExtractRequest struct {
 	Now         time.Time
 	// Model optionally overrides the configured vision model.
 	Model string
+	// Group ownership context (populated for group chats only).
+	IsGroup         bool
+	SelfNames       []string
+	IsSelf          bool
+	AtSelf          bool
+	AtAll           bool
+	HasOtherMention bool
 }
 
-// TaskSuggestion is one extracted candidate to-do.
+// TaskSuggestion is one extracted candidate to-do. Ownership/Anchor/Support
+// are compact evidence fields used by the deterministic Go verification gate
+// (omitempty keeps legacy extractor payloads compatible).
 type TaskSuggestion struct {
-	Title    string `json:"title"`
-	Detail   string `json:"detail"`
-	Deadline string `json:"deadline"`
-	Priority string `json:"priority"`
+	Title     string `json:"title"`
+	Detail    string `json:"detail"`
+	Deadline  string `json:"deadline"`
+	Priority  string `json:"priority"`
+	Ownership string `json:"ownership,omitempty"` // "self" | "other"
+	Anchor    int    `json:"anchor,omitempty"`    // 1-based digest line number
+	Support   []int  `json:"support,omitempty"`   // up to 2 supporting line numbers
 }
 
 // TaskUpdate is one LLM-requested append/update to an existing same-session
@@ -117,6 +132,7 @@ type TaskUpdate struct {
 	AppendDetail string `json:"append_detail"`
 	Deadline     string `json:"deadline"`
 	Priority     string `json:"priority"`
+	Anchor       int    `json:"anchor,omitempty"` // 1-based digest line number
 }
 
 // ExtractResponse is the structured extraction result. It stays backward
@@ -417,10 +433,13 @@ func ollamaTaskFormat() map[string]any {
 				"items": map[string]any{
 					"type": "object",
 					"properties": map[string]any{
-						"title":    map[string]any{"type": "string"},
-						"detail":   map[string]any{"type": "string"},
-						"deadline": map[string]any{"type": "string"},
-						"priority": map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
+						"title":     map[string]any{"type": "string"},
+						"detail":    map[string]any{"type": "string"},
+						"deadline":  map[string]any{"type": "string"},
+						"priority":  map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
+						"ownership": map[string]any{"type": "string", "enum": []string{"self", "other"}},
+						"anchor":    map[string]any{"type": "integer"},
+						"support":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
 					},
 					"required": []string{"title", "detail", "deadline", "priority"},
 				},
@@ -434,6 +453,7 @@ func ollamaTaskFormat() map[string]any {
 						"append_detail": map[string]any{"type": "string"},
 						"deadline":      map[string]any{"type": "string"},
 						"priority":      map[string]any{"type": "string"},
+						"anchor":        map[string]any{"type": "integer"},
 					},
 					"required": []string{"task_id", "append_detail", "deadline", "priority"},
 				},
@@ -846,6 +866,9 @@ func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
 		if u.TaskID == "" {
 			continue
 		}
+		if u.Anchor < 0 {
+			u.Anchor = 0
+		}
 		u.AppendDetail = strings.TrimSpace(u.AppendDetail)
 		if r := []rune(u.AppendDetail); len(r) > 500 {
 			u.AppendDetail = string(r[:500])
@@ -897,6 +920,37 @@ func normalizeSuggestions(in []TaskSuggestion) []TaskSuggestion {
 			t.Priority = "low"
 		default:
 			t.Priority = "normal"
+		}
+		switch strings.ToLower(strings.TrimSpace(t.Ownership)) {
+		case "self", "other":
+			t.Ownership = strings.ToLower(strings.TrimSpace(t.Ownership))
+		default:
+			t.Ownership = ""
+		}
+		if t.Anchor < 0 {
+			t.Anchor = 0
+		}
+		if len(t.Support) > 0 {
+			seen := make(map[int]struct{}, 2)
+			clean := make([]int, 0, 2)
+			for _, n := range t.Support {
+				if n <= 0 {
+					continue
+				}
+				if _, dup := seen[n]; dup {
+					continue
+				}
+				seen[n] = struct{}{}
+				clean = append(clean, n)
+				if len(clean) >= 2 {
+					break
+				}
+			}
+			if len(clean) == 0 {
+				t.Support = nil
+			} else {
+				t.Support = clean
+			}
 		}
 		out = append(out, t)
 	}

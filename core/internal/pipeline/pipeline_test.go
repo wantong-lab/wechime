@@ -49,8 +49,28 @@ func TestNoiseFilterDeterministic(t *testing.T) {
 		}
 	}
 	fr := f.Filter(append(append([]wechat.Message{}, noise...), keep[:5]...))
-	if len(fr.Actionable) != 5 || fr.SystemDropped != 3 || fr.NoiseDropped != len(noise)-3 {
-		t.Fatalf("filter counts: %+v", fr)
+	// 3-way classification: 5 actionable, 6 context_only (收到/好的/嗯/OK/ok/哎呀好滴),
+	// 10 pure noise, 3 system.
+	if len(fr.Actionable) != 5 || len(fr.ContextOnly) != 6 || len(fr.Kept) != 11 ||
+		fr.SystemDropped != 3 || fr.NoiseDropped != 10 || fr.ContextDropped != 6 {
+		t.Fatalf("filter counts: actionable=%d context=%d kept=%d system=%d noise=%d ctxdrop=%d",
+			len(fr.Actionable), len(fr.ContextOnly), len(fr.Kept), fr.SystemDropped, fr.NoiseDropped, fr.ContextDropped)
+	}
+	// Strong self-commitments stay actionable; weak acks are context_only.
+	for _, m := range []wechat.Message{{Content: "收到"}, {Content: "好的"}, {Content: "OK"}, {Content: "没问题"}} {
+		if got := ClassifyMessage(m); got != ClassContextOnly {
+			t.Errorf("ClassifyMessage(%q) = %v, want context_only", m.Content, got)
+		}
+	}
+	for _, m := range []wechat.Message{{Content: "谢谢"}, {Content: "辛苦了"}, {Content: "哈哈"}, {Content: "哦"}} {
+		if got := ClassifyMessage(m); got != ClassNoise {
+			t.Errorf("ClassifyMessage(%q) = %v, want noise", m.Content, got)
+		}
+	}
+	for _, m := range []wechat.Message{{Content: "我来处理"}, {Content: "我负责这个"}, {Content: "我测一下"}} {
+		if got := ClassifyMessage(m); got != ClassActionable {
+			t.Errorf("ClassifyMessage(%q) = %v, want actionable", m.Content, got)
+		}
 	}
 
 	if !f.IgnoreTalker("gh_123abc", "公众号") || !f.IgnoreTalker("weixin", "微信") || !f.IgnoreTalker("filehelper", "文件传输助手") || !f.IgnoreTalker("x@openim", "") {
@@ -947,8 +967,13 @@ func TestOrchestratorBatchesDigestAndPreservesBatchWatermark(t *testing.T) {
 	if !strings.Contains(d1, "任务-01") || !strings.Contains(d1, "任务-24") || strings.Contains(d1, "任务-25") {
 		t.Fatalf("first batch digest wrong: %s", d1)
 	}
-	if !strings.Contains(d2, "任务-25") || !strings.Contains(d2, "任务-30") || strings.Contains(d2, "任务-24") {
+	// Second batch carries the 2-line read-only [前文] overlap from batch 1.
+	if !strings.Contains(d2, "[前文]") || !strings.Contains(d2, "任务-23") || !strings.Contains(d2, "任务-24") ||
+		!strings.Contains(d2, "任务-25") || !strings.Contains(d2, "任务-30") {
 		t.Fatalf("second batch digest wrong: %s", d2)
+	}
+	if strings.Contains(d1, "[前文]") {
+		t.Fatalf("first batch must not contain overlap lines: %s", d1)
 	}
 
 	ext.mu.Lock()

@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -595,8 +596,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	openTitles := make([]string, 0, len(allTasks))
 	doneTitles := make([]string, 0)
 	existingCandidates := map[dedupScopeKey][]DedupCandidate{}
-	openTasksByTalker := map[string][]llm.OpenTaskRef{}
-	openTaskIDsByTalker := map[string]map[string]struct{}{}
+	openTasksByScope := map[dedupScopeKey][]llm.OpenTaskRef{}
 	for _, t := range allTasks {
 		if strings.TrimSpace(t.Title) == "" {
 			continue
@@ -612,18 +612,8 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 				Title:        t.Title,
 				DeadlineDate: t.DeadlineDate,
 			})
-			if t.Status != "done" {
-				talkerKey := strings.TrimSpace(t.SourceTalker)
-				if t.Status == "todo" {
-					if ids := openTaskIDsByTalker[talkerKey]; ids == nil {
-						openTaskIDsByTalker[talkerKey] = map[string]struct{}{t.ID: {}}
-					} else {
-						ids[t.ID] = struct{}{}
-					}
-				}
-				if len(openTasksByTalker[talkerKey]) < 8 {
-					openTasksByTalker[talkerKey] = append(openTasksByTalker[talkerKey], openTaskRefFromTask(t))
-				}
+			if t.Status != "done" && len(openTasksByScope[scope]) < 8 {
+				openTasksByScope[scope] = append(openTasksByScope[scope], openTaskRefFromTask(t))
 			}
 		}
 	}
@@ -709,14 +699,11 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			defer wg.Done()
 			for sess := range jobs {
 				talkerKey := strings.TrimSpace(sess.Username)
-				sessionOpenTasks := append([]llm.OpenTaskRef(nil), openTasksByTalker[talkerKey]...)
-				sessionOpenTaskIDs := make(map[string]struct{}, len(openTaskIDsByTalker[talkerKey]))
-				for id := range openTaskIDsByTalker[talkerKey] {
-					sessionOpenTaskIDs[id] = struct{}{}
-				}
+				scopeKey := dedupScopeKey{account: strings.TrimSpace(acc.Wxid), talker: talkerKey}
+				sessionOpenTasks := append([]llm.OpenTaskRef(nil), openTasksByScope[scopeKey]...)
 				out := o.processSession(
 					ctx, acc.Wxid, acc.AccountDir, sess, req.Mode, floorTS, now, cfg,
-					openTitles, doneTitles, existingCandidates, sessionOpenTasks, sessionOpenTaskIDs,
+					openTitles, doneTitles, existingCandidates, sessionOpenTasks,
 					getExtractor, o.maxPerSess, &imageBudget,
 				)
 				resMu.Lock()
@@ -901,13 +888,13 @@ type dedupScopeKey struct {
 	talker  string
 }
 
+// messagePosition returns the lexicographically greatest (Time, Seq) pair so
+// watermarks never mix a newer timestamp with an older sort_seq (or vice versa).
 func messagePosition(msgs []wechat.Message) (maxSeq, maxTS int64) {
 	for _, m := range msgs {
-		if m.Seq > maxSeq {
-			maxSeq = m.Seq
-		}
-		if m.Time > maxTS {
+		if m.Time > maxTS || (m.Time == maxTS && m.Seq > maxSeq) {
 			maxTS = m.Time
+			maxSeq = m.Seq
 		}
 	}
 	return maxSeq, maxTS
@@ -925,7 +912,6 @@ func (o *Orchestrator) processSession(
 	openTitles, doneTitles []string,
 	existing map[dedupScopeKey][]DedupCandidate,
 	sessionOpenTasks []llm.OpenTaskRef,
-	openTaskIDs map[string]struct{},
 	getExtractor func() (TaskExtractor, error),
 	maxMessages int,
 	imageBudget *atomic.Int64,
@@ -1015,14 +1001,42 @@ func (o *Orchestrator) processSession(
 	}
 
 	noiseKeywords := NormalizeNoiseKeywords(cfg.NoiseKeywords)
-	scope := dedupScopeKey{account: account, talker: talker}
+	scope := dedupScopeKey{account: strings.TrimSpace(account), talker: strings.TrimSpace(talker)}
 	localCandidates := make([]DedupCandidate, 0)
 
-	// processSuggestions validates, filters, deduplicates and persists model
-	// suggestions. It returns false when persistence failed and the caller must
-	// preserve the session watermark for retry.
-	processSuggestions := func(suggestions []llm.TaskSuggestion, sourceSeq, sourceTime int64) bool {
+	// Resolve merged self aliases once per group session: configured aliases
+	// first, then group card + contact metadata (cap 8, never raw wxid).
+	var selfNames []string
+	if isGroup {
+		if provider, ok := o.wechat.(SelfAliasProvider); ok {
+			selfNames = provider.SelfAliases(ctx, account, talker)
+		}
+		selfNames = wechat.MergeSelfAliases(cfg.SelfAliases, selfNames)
+	}
+
+	// Exact per-group mention_only_sessions gate runs BEFORE vision and
+	// attachment extraction. Without any self-relevance signal, skip vision and
+	// attachments; skip LLM entirely when no open personal tasks exist, or run
+	// strictly in updates-only mode when they do.
+	updatesOnly := false
+	if isGroup && exactTalkerInList(cfg.MentionOnlySessions, talker) && !messagesHaveSelfSignal(fresh, selfNames) {
+		if len(sessionOpenTasks) == 0 {
+			advanceTo(maxSeq, maxTS)
+			return out
+		}
+		updatesOnly = true
+	}
+
+	// processSuggestions validates, gates, filters, deduplicates and persists
+	// model suggestions. resolve returns the exact evidence message position
+	// (or ok=false to veto the suggestion). It returns false when persistence
+	// failed and the caller must preserve the session watermark for retry.
+	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (int64, int64, bool)) bool {
 		for _, sug := range suggestions {
+			sourceSeq, sourceTime, ok := resolve(sug)
+			if !ok {
+				continue
+			}
 			title := strings.Join(strings.Fields(strings.TrimSpace(sug.Title)), " ")
 			if title == "" {
 				continue
@@ -1087,9 +1101,6 @@ func (o *Orchestrator) processSession(
 				return false
 			}
 			localCandidates = append(localCandidates, DedupCandidate{Title: created.Title, DeadlineDate: created.DeadlineDate})
-			if openTaskIDs != nil {
-				openTaskIDs[created.ID] = struct{}{}
-			}
 			if len(sessionOpenTasks) < 8 {
 				sessionOpenTasks = append(sessionOpenTasks, openTaskRefFromTask(created))
 			}
@@ -1103,11 +1114,16 @@ func (o *Orchestrator) processSession(
 
 	// Opt-in multimodal vision extraction for image messages. Disabled by
 	// default: zero calls and zero latency when cfg.VisionEnabled is false.
-	if cfg.VisionEnabled {
+	// Group chats gate each image before reading/calling the vision model so
+	// random other-vendor screenshots cannot bypass text ownership gating.
+	if cfg.VisionEnabled && !updatesOnly {
 		reader, _ := o.wechat.(ImageReader)
 		if reader != nil && imageBudget != nil {
-			for _, m := range fresh {
+			for idx, m := range fresh {
 				if m.Type != 3 || strings.TrimSpace(m.ImageID) == "" {
+					continue
+				}
+				if isGroup && !groupImageSelfRelevant(fresh, idx, m, selfNames) {
 					continue
 				}
 				if ctx.Err() != nil {
@@ -1162,13 +1178,19 @@ func (o *Orchestrator) processSession(
 				}
 				out.llmCalls++
 				suggestions, serr := imageExtractor.ExtractFromImage(ctx, llm.ImageExtractRequest{
-					SessionName: sessionName,
-					SenderName:  senderName,
-					TimeISO:     timeISO,
-					MIMEType:    mime,
-					ImageBase64: base64.StdEncoding.EncodeToString(img.Data),
-					Strictness:  cfg.ExtractStrictness,
-					Now:         now,
+					SessionName:     sessionName,
+					SenderName:      senderName,
+					TimeISO:         timeISO,
+					MIMEType:        mime,
+					ImageBase64:     base64.StdEncoding.EncodeToString(img.Data),
+					Strictness:      cfg.ExtractStrictness,
+					Now:             now,
+					IsGroup:         isGroup,
+					SelfNames:       groupSelfNamesForPrompt(isGroup, selfNames),
+					IsSelf:          m.IsSelf,
+					AtSelf:          m.AtSelf,
+					AtAll:           m.AtAll || m.AtAllMeta || m.AtAllText,
+					HasOtherMention: m.HasOtherMention,
 				})
 				if serr != nil {
 					// Vision LLM failure must not advance this session's watermark.
@@ -1184,7 +1206,13 @@ func (o *Orchestrator) processSession(
 						}
 						kept = append(kept, sug)
 					}
-					if !processSuggestions(kept, m.Seq, m.Time) {
+					imgMsg := m
+					if !processSuggestions(kept, func(sug llm.TaskSuggestion) (int64, int64, bool) {
+						if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
+							return 0, 0, false
+						}
+						return imgMsg.Seq, imgMsg.Time, true
+					}) {
 						return out
 					}
 				}
@@ -1192,34 +1220,36 @@ func (o *Orchestrator) processSession(
 		}
 	}
 
-	// Deterministic noise filtering, then configured keyword noise filtering
-	// before any message reaches the LLM.
+	// Deterministic 3-way noise filtering (actionable / context_only / noise),
+	// then configured keyword noise filtering before any message reaches the LLM.
 	filtered := o.noise.Filter(fresh)
-	if len(noiseKeywords) > 0 && len(filtered.Actionable) > 0 {
-		kept := make([]wechat.Message, 0, len(filtered.Actionable))
-		for _, m := range filtered.Actionable {
-			if ContainsNoiseKeyword(m.Content, noiseKeywords) {
-				continue
-			}
-			kept = append(kept, m)
+	keptMsgs := make([]wechat.Message, 0, len(filtered.Kept))
+	actionableCount := 0
+	for _, m := range filtered.Kept {
+		if len(noiseKeywords) > 0 && ContainsNoiseKeyword(m.Content, noiseKeywords) {
+			continue
 		}
-		filtered.Actionable = kept
+		keptMsgs = append(keptMsgs, m)
+		if ClassifyMessage(m) == ClassActionable {
+			actionableCount++
+		}
 	}
-	if len(filtered.Actionable) == 0 {
-		// Zero actionable messages after filtering: safe to advance this session.
+	if actionableCount == 0 {
+		// Zero actionable messages (only context_only + noise): drop everything
+		// and advance this session with zero LLM calls.
 		advanceTo(maxSeq, maxTS)
 		return out
 	}
 
-	// Map each actionable message back to its position in fresh so watermark
-	// advances include interleaved/trailing noise messages too.
-	actionableIdx := make([]int, len(filtered.Actionable))
+	// Map each kept message back to its position in fresh so batch fallback
+	// anchors and watermark advancement include interleaved/trailing noise.
+	keptIdx := make([]int, len(keptMsgs))
 	lookup := 0
-	for ai, am := range filtered.Actionable {
+	for ki, km := range keptMsgs {
 		matched := false
 		for lookup < len(fresh) {
-			if fresh[lookup] == am {
-				actionableIdx[ai] = lookup
+			if fresh[lookup] == km {
+				keptIdx[ki] = lookup
 				lookup++
 				matched = true
 				break
@@ -1227,19 +1257,21 @@ func (o *Orchestrator) processSession(
 			lookup++
 		}
 		if !matched {
-			actionableIdx[ai] = len(fresh) - 1
+			keptIdx[ki] = len(fresh) - 1
 		}
 	}
+
 	// Bounded read-only attachment text extraction (DOCX/XLSX/text PDF):
 	// at most 3 attachments per session sync; errors are non-fatal and keep the
-	// original "[文件] <name>" line intact.
-	if cfg.AttachmentExtractEnabled && strings.TrimSpace(accountDir) != "" {
+	// original "[文件] <name>" line intact. Skipped in mention-only updates-only
+	// mode (no self-relevance signal).
+	if !updatesOnly && cfg.AttachmentExtractEnabled && strings.TrimSpace(accountDir) != "" {
 		used := 0
-		for i := range filtered.Actionable {
+		for i := range keptMsgs {
 			if used >= maxAttachmentsPerSession {
 				break
 			}
-			m := &filtered.Actionable[i]
+			m := &keptMsgs[i]
 			if m.Type != 49 || m.AppMsgType != 6 || m.Attachment == nil {
 				continue
 			}
@@ -1267,27 +1299,19 @@ func (o *Orchestrator) processSession(
 		}
 	}
 
-	batches := chunkDigestBatches(sessionName, isGroup, filtered.Actionable)
-	// Resolve signed-in account aliases once per group session so every digest
-	// batch uses the same deterministic identity context.
-	var selfNames []string
-	if isGroup {
-		if provider, ok := o.wechat.(SelfAliasProvider); ok {
-			selfNames = provider.SelfAliases(ctx, account, talker)
-		}
-	}
-	// Process in digest-sized chronological batches so no actionable message is
+	batches := chunkDigestBatches(sessionName, isGroup, keptMsgs)
+	// Process in digest-sized chronological batches so no kept message is
 	// silently dropped by digest line/rune clipping before the watermark moves.
 	actOffset := 0
 	for bi, batch := range batches {
-		actEnd := actOffset + len(batch) - 1
-		if actEnd >= len(actionableIdx) {
-			actEnd = len(actionableIdx) - 1
+		actEnd := actOffset + len(batch.Own) - 1
+		if actEnd >= len(keptIdx) {
+			actEnd = len(keptIdx) - 1
 		}
 		freshEnd := len(fresh) - 1
-		if bi < len(batches)-1 && actEnd+1 < len(actionableIdx) {
-			// Include any noise between this batch and the next actionable message.
-			freshEnd = actionableIdx[actEnd+1] - 1
+		if bi < len(batches)-1 && actEnd+1 < len(keptIdx) {
+			// Include any noise between this batch and the next kept message.
+			freshEnd = keptIdx[actEnd+1] - 1
 		}
 		if freshEnd < 0 {
 			freshEnd = 0
@@ -1297,19 +1321,23 @@ func (o *Orchestrator) processSession(
 		}
 		batchMaxSeq, batchMaxTS := messagePosition(fresh[:freshEnd+1])
 		actOffset = actEnd + 1
-		digest := BuildDigest(sessionName, isGroup, batch)
+		digest, metas := BuildDigestEntries(sessionName, isGroup, batch.Entries)
 		if digest == "" {
 			continue
 		}
+		lineIndex := make(map[int]DigestLineMeta, len(metas))
+		for _, meta := range metas {
+			lineIndex[meta.LineNum] = meta
+		}
 		selfMsgCount, atSelfCount, atAllCount := 0, 0, 0
-		for _, m := range batch {
+		for _, m := range batch.Own {
 			if m.IsSelf {
 				selfMsgCount++
 			}
 			if m.AtSelf {
 				atSelfCount++
 			}
-			if m.AtAll {
+			if m.AtAll || m.AtAllMeta || m.AtAllText {
 				atAllCount++
 			}
 		}
@@ -1325,6 +1353,12 @@ func (o *Orchestrator) processSession(
 		if len(openSnapshot) > 8 {
 			openSnapshot = openSnapshot[:8]
 		}
+		allowedUpdateIDs := make(map[string]struct{}, len(openSnapshot))
+		for _, ref := range openSnapshot {
+			if id := strings.TrimSpace(ref.ID); id != "" {
+				allowedUpdateIDs[id] = struct{}{}
+			}
+		}
 		resp, err := extractWithUpdates(ctx, ex, llm.ExtractRequest{
 			Digest:             digest,
 			ExistingOpenTitles: openTitles,
@@ -1337,6 +1371,7 @@ func (o *Orchestrator) processSession(
 			SelfMsgCount:       selfMsgCount,
 			AtSelfCount:        atSelfCount,
 			AtAllCount:         atAllCount,
+			UpdatesOnly:        updatesOnly,
 		})
 		if err != nil {
 			// Critical: LLM failure means DO NOT advance this session's watermark.
@@ -1344,11 +1379,23 @@ func (o *Orchestrator) processSession(
 			out.errMsg = "LLM extraction failed: " + sanitizeSyncError(err)
 			return out
 		}
-		if !processSuggestions(resp.Tasks, batchMaxSeq, batchMaxTS) {
-			return out
+		if !updatesOnly {
+			resolve := func(sug llm.TaskSuggestion) (int64, int64, bool) {
+				if isGroup {
+					evidence, ok := verifyGroupTaskEvidence(sug, lineIndex, selfNames)
+					if !ok {
+						return 0, 0, false
+					}
+					return evidence.Seq, evidence.Time, true
+				}
+				return verifyPrivateTaskEvidence(sug, lineIndex, batchMaxSeq, batchMaxTS)
+			}
+			if !processSuggestions(resp.Tasks, resolve) {
+				return out
+			}
 		}
 		if len(resp.Updates) > 0 {
-			if !o.applyTaskUpdates(ctx, talker, resp.Updates, openTaskIDs, sessionOpenTasks, now, &out) {
+			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, sessionOpenTasks, now, &out) {
 				return out
 			}
 		}
@@ -1413,6 +1460,251 @@ func extractWithUpdates(ctx context.Context, ex TaskExtractor, req llm.ExtractRe
 
 var errSkipTaskUpdate = errors.New("pipeline: skip task update")
 
+// exactTalkerInList reports whether talker exactly equals one configured entry
+// (never substring matching).
+func exactTalkerInList(list []string, talker string) bool {
+	t := strings.TrimSpace(talker)
+	if t == "" {
+		return false
+	}
+	for _, raw := range list {
+		if strings.TrimSpace(raw) == t {
+			return true
+		}
+	}
+	return false
+}
+
+// messageHitsSelfAlias reports a case-insensitive substring match of a
+// non-empty merged self alias in the sender-authored text only.
+func messageHitsSelfAlias(m wechat.Message, aliases []string) bool {
+	text := strings.ToLower(m.AuthoredText())
+	if text == "" {
+		return false
+	}
+	for _, raw := range aliases {
+		a := strings.ToLower(strings.TrimSpace(raw))
+		if a != "" && strings.Contains(text, a) {
+			return true
+		}
+	}
+	return false
+}
+
+// messageHasSelfSignal reports deterministic self-relevance evidence on one
+// message: IsSelf, AtSelf, metadata @all, or a self-alias mention in authored
+// text.
+func messageHasSelfSignal(m wechat.Message, aliases []string) bool {
+	if m.IsSelf || m.AtSelf || atAllMetaSignal(m) {
+		return true
+	}
+	return messageHitsSelfAlias(m, aliases)
+}
+
+func messagesHaveSelfSignal(msgs []wechat.Message, aliases []string) bool {
+	for _, m := range msgs {
+		if messageHasSelfSignal(m, aliases) {
+			return true
+		}
+	}
+	return false
+}
+
+// groupImageSelfRelevant gates group vision extraction before any image read
+// or vision LLM call. Images that only mention other members are skipped; all
+// other group images require a self-relevance signal on the image itself or on
+// an adjacent message (within ±2 messages and ±300s, same sender or self).
+func groupImageSelfRelevant(fresh []wechat.Message, idx int, img wechat.Message, aliases []string) bool {
+	if isIsolatedOthersMention(img) {
+		return false
+	}
+	if messageHasSelfSignal(img, aliases) {
+		return true
+	}
+	lo := idx - 2
+	if lo < 0 {
+		lo = 0
+	}
+	hi := idx + 2
+	if hi >= len(fresh) {
+		hi = len(fresh) - 1
+	}
+	imgSender := strings.TrimSpace(img.Sender)
+	for j := lo; j <= hi; j++ {
+		if j == idx {
+			continue
+		}
+		adj := fresh[j]
+		if img.Time > 0 && adj.Time > 0 {
+			diff := img.Time - adj.Time
+			if diff < 0 {
+				diff = -diff
+			}
+			if diff > 300 {
+				continue
+			}
+		}
+		sameSender := adj.IsSelf || img.IsSelf || (imgSender != "" && strings.TrimSpace(adj.Sender) == imgSender)
+		if !sameSender {
+			continue
+		}
+		if messageHasSelfSignal(adj, aliases) {
+			return true
+		}
+	}
+	return false
+}
+
+func groupSelfNamesForPrompt(isGroup bool, names []string) []string {
+	if !isGroup || len(names) == 0 {
+		return nil
+	}
+	return append([]string(nil), names...)
+}
+
+var selfClaimMarkers = []string{
+	"我来", "我负责", "我处理", "我测", "我做", "我写", "我改", "我修", "我发",
+	"我买", "我订", "我去", "我跟进", "我完成", "我提交", "我准备", "我安排",
+	"我确认", "我参加", "我联系", "我通知", "我汇报", "我承担", "我搞定",
+	"我帮", "我弄", "我盯", "交给我", "归我", "我这边",
+}
+
+var selfClaimRe = regexp.MustCompile(`我[^，。；！？,.!?\s]{0,6}(来|负责|处理|测|做|写|改|修|发|买|订|去|跟进|完成|提交|准备|安排|确认|参加|联系|通知|汇报|承担|搞定|帮|弄|盯|跟)`)
+
+// isSelfClaimMessage reports an explicit independent self-claim/commitment
+// authored by the signed-in account (e.g. "出口我来测"), never a mere status
+// update or unrelated self message.
+func isSelfClaimMessage(m wechat.Message) bool {
+	if !m.IsSelf {
+		return false
+	}
+	if ClassifyMessage(m) != ClassActionable {
+		return false
+	}
+	text := m.AuthoredText()
+	if text == "" {
+		text = m.Content
+	}
+	if !strings.Contains(text, "我") {
+		return false
+	}
+	for _, kw := range selfClaimMarkers {
+		if strings.Contains(text, kw) {
+			return true
+		}
+	}
+	return selfClaimRe.MatchString(text)
+}
+
+// lineHasSelfRelevance reports whether a digest line carries deterministic
+// self-relevance evidence for group ownership verification.
+func lineHasSelfRelevance(m wechat.Message, selfNames []string) bool {
+	if m.IsSelf || m.AtSelf || atAllMetaSignal(m) {
+		return true
+	}
+	// Authored text @所有人 is a weak broadcast signal; it never overrides a
+	// metadata others-mention (checked by isIsolatedOthersMention first).
+	if m.AtAllText && !m.HasOtherMention {
+		return true
+	}
+	return messageHitsSelfAlias(m, selfNames)
+}
+
+// verifyGroupTaskEvidence is the deterministic Go gate for group-chat task
+// suggestions. It returns the exact evidence message to anchor SourceSeq /
+// SourceTime on, or ok=false to veto the suggestion.
+func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, selfNames []string) (wechat.Message, bool) {
+	var zero wechat.Message
+	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
+		return zero, false
+	}
+	if sug.Anchor <= 0 {
+		return zero, false
+	}
+	anchor, ok := index[sug.Anchor]
+	if !ok || anchor.IsOverlap || anchor.Kind == ClassNoise {
+		return zero, false
+	}
+	// Collect valid support lines (non-overlap only).
+	actionableSupports := make([]DigestLineMeta, 0, len(sug.Support))
+	var selfClaim *DigestLineMeta
+	for _, n := range sug.Support {
+		if n <= 0 {
+			continue
+		}
+		meta, ok := index[n]
+		if !ok || meta.IsOverlap || meta.Kind == ClassNoise {
+			continue
+		}
+		if meta.Kind != ClassActionable {
+			continue
+		}
+		actionableSupports = append(actionableSupports, meta)
+		if selfClaim == nil && isSelfClaimMessage(meta.Msg) {
+			c := meta
+			selfClaim = &c
+		}
+	}
+	// Weak ack anchor: require an actionable support line and run ownership
+	// checks on that supporting request + anchor.
+	if anchor.Kind == ClassContextOnly {
+		if len(actionableSupports) == 0 {
+			return zero, false
+		}
+		for _, sup := range actionableSupports {
+			if isSelfClaimMessage(sup.Msg) {
+				return sup.Msg, true
+			}
+			if isIsolatedOthersMention(sup.Msg) {
+				if selfClaim != nil {
+					return selfClaim.Msg, true
+				}
+				continue
+			}
+			if lineHasSelfRelevance(sup.Msg, selfNames) {
+				return sup.Msg, true
+			}
+			if selfClaim != nil {
+				return selfClaim.Msg, true
+			}
+		}
+		return zero, false
+	}
+	// Hard veto on others-mention: only an explicit self-claim support line
+	// overrides it, and the task anchors on that claim message.
+	if isIsolatedOthersMention(anchor.Msg) {
+		if selfClaim != nil {
+			return selfClaim.Msg, true
+		}
+		return zero, false
+	}
+	if lineHasSelfRelevance(anchor.Msg, selfNames) {
+		return anchor.Msg, true
+	}
+	// No self-relevance on the anchor (plain group chatter or a quoted
+	// @所有人 that is not authored text): require an explicit self-claim.
+	if selfClaim != nil {
+		return selfClaim.Msg, true
+	}
+	return zero, false
+}
+
+// verifyPrivateTaskEvidence validates private-chat suggestions. Legacy
+// extractors omitting anchor (0) keep batchMaxSeq/batchMaxTS compatibility.
+func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, fallbackSeq, fallbackTS int64) (int64, int64, bool) {
+	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
+		return 0, 0, false
+	}
+	if sug.Anchor > 0 {
+		meta, ok := index[sug.Anchor]
+		if !ok || meta.IsOverlap || meta.Kind == ClassNoise {
+			return 0, 0, false
+		}
+		return meta.Msg.Seq, meta.Msg.Time, true
+	}
+	return fallbackSeq, fallbackTS, true
+}
+
 func normalizeUpdatePriority(raw string) string {
 	switch strings.ToLower(strings.TrimSpace(raw)) {
 	case "high", "urgent":
@@ -1427,13 +1719,18 @@ func normalizeUpdatePriority(raw string) string {
 }
 
 // applyTaskUpdates safely appends LLM-provided updates to same-session open
-// todos. Unknown/cross-session/done task IDs are ignored; detail text is
-// scrubbed and capped; status is never downgraded and tasks are never deleted.
+// todos. Only task IDs present in the exact prompt snapshot (allowedUpdateIDs)
+// are eligible; account/talker/status are re-verified before mutating; group
+// updates anchored on out-of-range or isolated others-mention lines are
+// rejected. Detail text is scrubbed and capped; status is never downgraded and
+// tasks are never deleted.
 func (o *Orchestrator) applyTaskUpdates(
 	ctx context.Context,
-	talker string,
+	account, talker string,
+	isGroup bool,
 	updates []llm.TaskUpdate,
-	openTaskIDs map[string]struct{},
+	allowedUpdateIDs map[string]struct{},
+	index map[int]DigestLineMeta,
 	sessionOpenTasks []llm.OpenTaskRef,
 	now time.Time,
 	out *sessionOutcome,
@@ -1443,8 +1740,17 @@ func (o *Orchestrator) applyTaskUpdates(
 		if id == "" {
 			continue
 		}
-		if _, ok := openTaskIDs[id]; !ok {
+		if _, ok := allowedUpdateIDs[id]; !ok {
 			continue
+		}
+		if isGroup && upd.Anchor != 0 {
+			meta, ok := index[upd.Anchor]
+			if !ok || meta.Kind == ClassNoise {
+				continue
+			}
+			if isIsolatedOthersMention(meta.Msg) {
+				continue
+			}
 		}
 		appendDetail := previewRunes(redact.Scrub(strings.TrimSpace(upd.AppendDetail)), 500)
 		deadline := previewRunes(strings.TrimSpace(upd.Deadline), 80)
@@ -1455,7 +1761,9 @@ func (o *Orchestrator) applyTaskUpdates(
 		var changed bool
 		updated, err := o.store.UpdateTaskWith(ctx, id, func(task *store.Task) error {
 			changed = false
-			if strings.TrimSpace(task.SourceTalker) != talker || task.Status != "todo" {
+			if strings.TrimSpace(task.SourceAccount) != strings.TrimSpace(account) ||
+				strings.TrimSpace(task.SourceTalker) != strings.TrimSpace(talker) ||
+				task.Status != "todo" {
 				return errSkipTaskUpdate
 			}
 			if appendDetail != "" && !strings.Contains(task.Detail, appendDetail) {

@@ -359,17 +359,19 @@ func TestOrchestratorLLMUpdatesApplySafely(t *testing.T) {
 	if sameAfter.Detail != "已有内容" {
 		t.Fatalf("duplicate detail update changed task: %+v", sameAfter)
 	}
+	// Non-prompted task IDs (outside the exact <=8 openSnapshot shown to the
+	// model) are strictly blocked, even when they belong to the same talker.
 	twiceAfter, _ := st.GetTask(ctx, appendTwice.ID)
-	if strings.Count(twiceAfter.Detail, "补充一次") != 1 {
-		t.Fatalf("duplicate update appended twice: %q", twiceAfter.Detail)
+	if twiceAfter.Detail != "旧内容" {
+		t.Fatalf("non-prompted task update must be blocked: %q", twiceAfter.Detail)
 	}
 	invalidAfter, _ := st.GetTask(ctx, invalidDeadline.ID)
 	if invalidAfter.Detail != "保留详情" || invalidAfter.Deadline != "" {
 		t.Fatalf("invalid deadline update changed task: %+v", invalidAfter)
 	}
 	ninthAfter, _ := st.GetTask(ctx, ids[8])
-	if !strings.Contains(ninthAfter.Detail, "第九个任务也能更新") {
-		t.Fatalf("9th task update not applied: %+v", ninthAfter)
+	if ninthAfter.Detail != "初始详情" {
+		t.Fatalf("9th non-prompted task update must be blocked: %+v", ninthAfter)
 	}
 
 	// Updated SSE event emitted for applied update, not for ignored ones.
@@ -390,8 +392,8 @@ func TestOrchestratorLLMUpdatesApplySafely(t *testing.T) {
 	if !foundA1 {
 		t.Fatalf("missing task.changed updated event for %s: %+v", ids[0], updatedEvents)
 	}
-	if len(updatedEvents) != 4 { // A1, A2, appendTwice, 9th
-		t.Fatalf("updated events = %d, want 4", len(updatedEvents))
+	if len(updatedEvents) != 2 { // A1, A2 only (prompted snapshot IDs)
+		t.Fatalf("updated events = %d, want 2", len(updatedEvents))
 	}
 }
 

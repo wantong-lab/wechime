@@ -55,6 +55,13 @@ func clampContextWindow(n int) int {
 	return clampContextWindowTo(n, maxContextWindow)
 }
 
+func absDiff64(a, b int64) int64 {
+	if a >= b {
+		return a - b
+	}
+	return b - a
+}
+
 func compareContextMessages(a, b Message) int {
 	if a.Time != b.Time {
 		if a.Time < b.Time {
@@ -143,7 +150,9 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 	}
 
 	// Resolve anchor: exact sort_seq when available, else nearest message at or
-	// before the task's source timestamp.
+	// before the task's source timestamp. When the same sort_seq exists across
+	// multiple shards and sourceTime is known, prefer the row whose create_time
+	// is closest to sourceTime to avoid cross-shard ambiguity.
 	var anchor *Message
 	if sourceSeq > 0 {
 		for _, sh := range shards {
@@ -155,7 +164,21 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 			}
 			for i := range msgs {
 				cand := msgs[i]
-				if anchor == nil || compareContextMessages(cand, *anchor) < 0 {
+				if anchor == nil {
+					c := cand
+					anchor = &c
+					continue
+				}
+				if sourceTime > 0 {
+					candDiff := absDiff64(cand.Time, sourceTime)
+					anchorDiff := absDiff64(anchor.Time, sourceTime)
+					if candDiff < anchorDiff || (candDiff == anchorDiff && compareContextMessages(cand, *anchor) < 0) {
+						c := cand
+						anchor = &c
+					}
+					continue
+				}
+				if compareContextMessages(cand, *anchor) < 0 {
 					c := cand
 					anchor = &c
 				}

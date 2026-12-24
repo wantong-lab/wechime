@@ -49,33 +49,39 @@ func TestNoiseFilterAppMsgStructuredSubtypes(t *testing.T) {
 			t.Errorf("appmsg noise %d should be dropped: %+v", i, m)
 		}
 	}
-	for _, m := range []wechat.Message{quote, file, link, mini, forward, plain} {
+	for _, m := range []wechat.Message{file, link, mini, forward, plain} {
 		if f.IsNoiseMessage(m) {
 			t.Errorf("actionable message should pass: %+v", m)
 		}
 	}
+	// A quote reply whose body is a weak ack ("好的，收到") is context_only:
+	// retained in Kept alongside actionable messages but not itself actionable.
+	if got := ClassifyMessage(quote); got != ClassContextOnly {
+		t.Fatalf("quote ack class = %v, want context_only", got)
+	}
 
 	all := append(append([]wechat.Message{}, noise...), quote, file, link, mini, forward, plain)
 	res := f.Filter(all)
-	if res.Total != len(all) || res.NoiseDropped != len(noise) || len(res.Actionable) != 6 {
+	if res.Total != len(all) || res.NoiseDropped != len(noise) || len(res.Actionable) != 5 || len(res.ContextOnly) != 1 || len(res.Kept) != 6 {
 		t.Fatalf("filter counts = %+v", res)
 	}
-	if res.Actionable[0].AppMsgType != 57 || res.Actionable[0].Quote == nil || res.Actionable[0].Quote.ReferSender != "王工" {
-		t.Fatalf("quote lost structured metadata: %+v", res.Actionable[0])
+	if res.Kept[0].AppMsgType != 57 || res.Kept[0].Quote == nil || res.Kept[0].Quote.ReferSender != "王工" {
+		t.Fatalf("quote lost structured metadata: %+v", res.Kept[0])
 	}
-	if res.Actionable[1].Attachment == nil || res.Actionable[1].Attachment.FileName != "项目方案.pdf" {
-		t.Fatalf("attachment lost metadata: %+v", res.Actionable[1])
+	if res.Actionable[0].Attachment == nil || res.Actionable[0].Attachment.FileName != "项目方案.pdf" {
+		t.Fatalf("attachment lost metadata: %+v", res.Actionable[0])
 	}
-	if res.Actionable[2].Card == nil || res.Actionable[2].Card.Kind != "link" {
-		t.Fatalf("card lost metadata: %+v", res.Actionable[2])
+	if res.Actionable[1].Card == nil || res.Actionable[1].Card.Kind != "link" {
+		t.Fatalf("card lost metadata: %+v", res.Actionable[1])
 	}
-	// Rich readable text reaches digest generation.
-	digest := BuildDigest("测试会话", false, res.Actionable)
+	// Rich readable text reaches digest generation; quote reply body comes
+	// first followed by a bounded quote snippet.
+	digest := BuildDigest("测试会话", false, res.Kept)
 	if digest == "" {
 		t.Fatal("digest empty for actionable appmsg messages")
 	}
 	for _, want := range []string{
-		"回复 王工「明天下午三点前提交项目报告」：好的，收到",
+		"好的，收到 [引用 王工: 明天下午三点前提交项目报告]",
 		"[文件] 项目方案.pdf",
 		"[链接] 技术文章 — 深入理解 Go",
 		"[小程序] 示例 — 点餐",

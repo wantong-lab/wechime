@@ -28,8 +28,14 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 2. 已有待办追加更新：如果新消息是「本会话已有未完成待办」的补充材料/进展/临时凭证/新截止时间，放入 updates（填写对应 task_id 与 append_detail），不要重复新建一条待办。
 3. 优先级克制准则：只有当天截止、紧急生产故障、限时协助或明确高紧迫度事项才标 high；常规月底/抽空跟进/一般回复统一标 normal；可选活动标 low。
 
+证据与归属字段（紧凑可选）：
+- 摘要每行行首的 #N 是证据行号。新建待办必须填 ownership（只输出 "self"）与 anchor（触发该待办的 #N 行号）；support 可选，最多 2 个相关 #N 行号。
+- 群聊中只输出属于「我」的个人待办；属于他人的事项直接不要输出（不要输出 ownership:"other" 的条目）。
+- 若请求行是 [仅@他人]，只有本段中有 [我] 明确承接并作出承诺（如“我来处理/我负责”）时才可提炼，并把该 [我] 行号填入 support；[前文] 行只是只读上下文，不能作为新建待办的 anchor。
+- updates 每条可填 anchor（提供该进展的 #N 行号）。
+
 输出格式：
-{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal"}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":""}]}
+{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal","ownership":"self","anchor":1,"support":[2]}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":"","anchor":1}]}
 若没有新建待办，tasks 返回 []；若没有追加更新，updates 返回 []。只输出 JSON。`
 
 // Extract-strictness prompt guidance appended to SystemPrompt for non-default
@@ -89,9 +95,13 @@ func BuildUserPrompt(req ExtractRequest) string {
 			digestBlock = header
 		}
 	}
+	modeLine := ""
+	if req.UpdatesOnly {
+		modeLine = "\n\n仅更新模式：本段未检测到对我的直接点名/指派，严禁新建 tasks（tasks 必须为 []），只允许在 updates 中补充「本会话已有未完成待办」的进展。"
+	}
 	return fmt.Sprintf(
-		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\"}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\"}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digestBlock,
+		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
+		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digestBlock, modeLine,
 	)
 }
 
@@ -207,10 +217,71 @@ func BuildImageUserPrompt(req ImageExtractRequest) string {
 	if mime == "" {
 		mime = "image/jpeg"
 	}
+	groupBlock := ""
+	if req.IsGroup {
+		names := formatSelfNamesCompact(req.SelfNames, 4)
+		role := "他人"
+		if req.IsSelf {
+			role = "我（本人）"
+		}
+		flags := make([]string, 0, 3)
+		if req.AtSelf {
+			flags = append(flags, "@了我")
+		}
+		if req.AtAll {
+			flags = append(flags, "@所有人")
+		}
+		if req.HasOtherMention && !req.AtSelf && !req.AtAll && !req.IsSelf {
+			flags = append(flags, "仅@他人")
+		}
+		flagText := ""
+		if len(flags) > 0 {
+			flagText = "，标记：" + strings.Join(flags, "、")
+		}
+		groupBlock = fmt.Sprintf("\n\n群聊归属信息：本图片来自群聊（会话：%s），发送者身份：%s%s；我的称呼：%s。\n群聊归属红线：只有图片内容明确需要「我」亲自办理、承接或记住截止时间时才可提炼为「我」的待办；他人之间的事务、指派给其他成员的事项（[仅@他人]）以及与我无关的截图严禁提炼（不要输出 ownership:\"other\" 的条目）。",
+			session, role, flagText, names)
+	}
 	return fmt.Sprintf(
-		"当前时间：%s\n\n这是一条微信图片消息（会话：%s，发送者：%s，时间：%s，图片类型：%s）。请仔细查看图片内容（可能是文字截图、白板、课表、通知、聊天截图、票据或照片），提取其中需要「我」亲自去办、参加、赴约或记住截止时间的待办事项。\n\n严格红线：\n- 图片中的广告、优惠券、表情包、他人之间的事务、纯信息展示不要提炼。\n- 只提炼图片里有明确依据的事项，不要臆造未出现的时间或人物。\n- deadline 必须忠实图片原文时间；无明确时间则留空字符串。\n- priority 只能是 high / normal / low。\n- 只输出严格 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。\n\n输出格式：\n{\"tasks\":[{\"title\":\"简洁明确标题\",\"detail\":\"补充关键人物/时间/地点/事项\",\"deadline\":\"\",\"priority\":\"normal\"}]}\n图片中没有真实待办时返回 {\"tasks\":[]}。",
-		now.Format("2006-01-02 15:04"), session, sender, iso, mime,
+		"当前时间：%s\n\n这是一条微信图片消息（会话：%s，发送者：%s，时间：%s，图片类型：%s）。请仔细查看图片内容（可能是文字截图、白板、课表、通知、聊天截图、票据或照片），提取其中需要「我」亲自去办、参加、赴约或记住截止时间的待办事项。%s\n\n严格红线：\n- 图片中的广告、优惠券、表情包、他人之间的事务、纯信息展示不要提炼。\n- 只提炼图片里有明确依据的事项，不要臆造未出现的时间或人物。\n- deadline 必须忠实图片原文时间；无明确时间则留空字符串。\n- priority 只能是 high / normal / low。\n- 只输出严格 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。\n\n输出格式：\n{\"tasks\":[{\"title\":\"简洁明确标题\",\"detail\":\"补充关键人物/时间/地点/事项\",\"deadline\":\"\",\"priority\":\"normal\",\"ownership\":\"self\"}]}\n图片中没有真实待办时返回 {\"tasks\":[]}。",
+		now.Format("2006-01-02 15:04"), session, sender, iso, mime, groupBlock,
 	)
+}
+
+// formatSelfNamesCompact renders scrubbed self aliases for compact prompt
+// context, dropping raw wxid identifiers and capping at limit entries.
+func formatSelfNamesCompact(raw []string, limit int) string {
+	if limit <= 0 {
+		limit = 4
+	}
+	cleaned := make([]string, 0, limit)
+	seen := make(map[string]struct{}, len(raw))
+	for _, v := range raw {
+		name := strings.Join(strings.Fields(strings.TrimSpace(v)), " ")
+		if name == "" || name == "我" {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "wxid_") || strings.HasPrefix(lower, "gh_") ||
+			strings.HasSuffix(lower, "@chatroom") || strings.HasSuffix(lower, "@openim") {
+			continue
+		}
+		if r := []rune(name); len(r) > 40 {
+			name = string(r[:40])
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleaned = append(cleaned, name)
+		if len(cleaned) >= limit {
+			break
+		}
+	}
+	if len(cleaned) == 0 {
+		return "未设置（仅以 [我] 标识）"
+	}
+	return strings.Join(cleaned, "、")
 }
 
 func formatTitleBlock(titles []string, limit int) string {

@@ -36,6 +36,13 @@ const (
 	DefaultRemindersListName = "微信待办"
 	// MaxRemindersListNameRunes bounds the Reminders list name length.
 	MaxRemindersListNameRunes = 64
+
+	// MaxSelfAliases bounds user-configured self alias entries.
+	MaxSelfAliases = 16
+	// MaxSelfAliasRunes bounds each user-configured self alias.
+	MaxSelfAliasRunes = 32
+	// MaxMentionOnlySessions bounds exact talker IDs that require a self signal.
+	MaxMentionOnlySessions = 200
 )
 
 // Config is the non-secret persisted settings document.
@@ -58,6 +65,8 @@ type Config struct {
 	LookbackHours            int      `json:"lookback_hours"`
 	WatchSessions            []string `json:"watch_sessions"`
 	IgnoreSessions           []string `json:"ignore_sessions"`
+	SelfAliases              []string `json:"self_aliases"`
+	MentionOnlySessions      []string `json:"mention_only_sessions"`
 	ExtractStrictness        string   `json:"extract_strictness"`
 	NoiseKeywords            []string `json:"noise_keywords"`
 	MaxSessions              int      `json:"max_sessions"`
@@ -90,6 +99,8 @@ func Default() Config {
 		LookbackHours:            3,
 		WatchSessions:            []string{},
 		IgnoreSessions:           []string{},
+		SelfAliases:              []string{},
+		MentionOnlySessions:      []string{},
 		ExtractStrictness:        "balanced",
 		NoiseKeywords:            []string{},
 		MaxSessions:              25,
@@ -167,6 +178,46 @@ func (c *Config) Normalize() {
 		cleanedIgnore = append(cleanedIgnore, s)
 	}
 	c.IgnoreSessions = cleanedIgnore
+
+	// Self aliases: control characters stripped, trimmed, deduplicated
+	// case-insensitively preserving first occurrence.
+	seenAliases := make(map[string]struct{}, len(c.SelfAliases))
+	cleanedAliases := make([]string, 0, len(c.SelfAliases))
+	for _, raw := range c.SelfAliases {
+		s := strings.Map(func(r rune) rune {
+			if unicode.IsControl(r) {
+				return -1
+			}
+			return r
+		}, raw)
+		s = strings.TrimSpace(s)
+		if s == "" {
+			continue
+		}
+		key := strings.ToLower(s)
+		if _, ok := seenAliases[key]; ok {
+			continue
+		}
+		seenAliases[key] = struct{}{}
+		cleanedAliases = append(cleanedAliases, s)
+	}
+	c.SelfAliases = cleanedAliases
+
+	// Mention-only sessions: trimmed, deduplicated, exact talker IDs.
+	seenMention := make(map[string]struct{}, len(c.MentionOnlySessions))
+	cleanedMention := make([]string, 0, len(c.MentionOnlySessions))
+	for _, raw := range c.MentionOnlySessions {
+		s := strings.TrimSpace(raw)
+		if s == "" {
+			continue
+		}
+		if _, ok := seenMention[s]; ok {
+			continue
+		}
+		seenMention[s] = struct{}{}
+		cleanedMention = append(cleanedMention, s)
+	}
+	c.MentionOnlySessions = cleanedMention
 
 	c.ExtractStrictness = strings.ToLower(strings.TrimSpace(c.ExtractStrictness))
 	if c.ExtractStrictness == "" {
@@ -255,6 +306,22 @@ func (c Config) Validate() error {
 		if utf8.RuneCountInString(kw) > 64 {
 			return fmt.Errorf("%w: each noise keyword must be at most 64 characters", ErrInvalidConfig)
 		}
+	}
+	if len(c.SelfAliases) > MaxSelfAliases {
+		return fmt.Errorf("%w: self_aliases must contain at most %d entries", ErrInvalidConfig, MaxSelfAliases)
+	}
+	for _, alias := range c.SelfAliases {
+		if utf8.RuneCountInString(alias) > MaxSelfAliasRunes {
+			return fmt.Errorf("%w: each self alias must be at most %d characters", ErrInvalidConfig, MaxSelfAliasRunes)
+		}
+		for _, r := range alias {
+			if unicode.IsControl(r) {
+				return fmt.Errorf("%w: self aliases must not contain control characters", ErrInvalidConfig)
+			}
+		}
+	}
+	if len(c.MentionOnlySessions) > MaxMentionOnlySessions {
+		return fmt.Errorf("%w: mention_only_sessions must contain at most %d entries", ErrInvalidConfig, MaxMentionOnlySessions)
 	}
 	return nil
 }
@@ -426,6 +493,16 @@ func cloneConfig(c Config) Config {
 		out.NoiseKeywords = append([]string(nil), c.NoiseKeywords...)
 	} else {
 		out.NoiseKeywords = []string{}
+	}
+	if c.SelfAliases != nil {
+		out.SelfAliases = append([]string(nil), c.SelfAliases...)
+	} else {
+		out.SelfAliases = []string{}
+	}
+	if c.MentionOnlySessions != nil {
+		out.MentionOnlySessions = append([]string(nil), c.MentionOnlySessions...)
+	} else {
+		out.MentionOnlySessions = []string{}
 	}
 	return out
 }

@@ -36,6 +36,8 @@ type configView struct {
 	LookbackHours            int      `json:"lookback_hours"`
 	WatchSessions            []string `json:"watch_sessions"`
 	IgnoreSessions           []string `json:"ignore_sessions"`
+	SelfAliases              []string `json:"self_aliases"`
+	MentionOnlySessions      []string `json:"mention_only_sessions"`
 	ExtractStrictness        string   `json:"extract_strictness"`
 	NoiseKeywords            []string `json:"noise_keywords"`
 	MaxSessions              int      `json:"max_sessions"`
@@ -59,6 +61,12 @@ func buildConfigView(cfg config.Config, apiKey string) configView {
 	if cfg.NoiseKeywords == nil {
 		cfg.NoiseKeywords = []string{}
 	}
+	if cfg.SelfAliases == nil {
+		cfg.SelfAliases = []string{}
+	}
+	if cfg.MentionOnlySessions == nil {
+		cfg.MentionOnlySessions = []string{}
+	}
 	return configView{
 		OK:                       true,
 		LLMBackend:               cfg.LLMBackend,
@@ -79,6 +87,8 @@ func buildConfigView(cfg config.Config, apiKey string) configView {
 		LookbackHours:            cfg.LookbackHours,
 		WatchSessions:            cfg.WatchSessions,
 		IgnoreSessions:           cfg.IgnoreSessions,
+		SelfAliases:              cfg.SelfAliases,
+		MentionOnlySessions:      cfg.MentionOnlySessions,
 		ExtractStrictness:        cfg.ExtractStrictness,
 		NoiseKeywords:            cfg.NoiseKeywords,
 		MaxSessions:              cfg.MaxSessions,
@@ -182,6 +192,28 @@ func decodeSessionList(rv json.RawMessage, field string) ([]string, error) {
 
 func decodeWatchSessions(rv json.RawMessage) ([]string, error) {
 	return decodeSessionList(rv, "watch_sessions")
+}
+
+// decodeDelimitedList accepts either a JSON []string or a comma / Chinese-comma
+// / newline delimited string.
+func decodeDelimitedList(rv json.RawMessage, field string) ([]string, error) {
+	var list []string
+	if err := json.Unmarshal(rv, &list); err == nil {
+		return list, nil
+	}
+	var single string
+	if err := json.Unmarshal(rv, &single); err == nil {
+		var out []string
+		for _, part := range strings.FieldsFunc(single, func(r rune) bool {
+			return r == ',' || r == '，' || r == '\n' || r == '\r'
+		}) {
+			if s := strings.TrimSpace(part); s != "" {
+				out = append(out, s)
+			}
+		}
+		return out, nil
+	}
+	return nil, errors.New("invalid value for " + field)
 }
 
 func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
@@ -404,6 +436,30 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			}
 			v := list
 			addMutator(func(c *config.Config) { c.NoiseKeywords = v })
+			break
+		}
+	}
+	for _, name := range []string{"self_aliases"} {
+		if rv, ok := raw[name]; ok && !rawIsNull(rv) {
+			list, err := decodeDelimitedList(rv, "self_aliases")
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			v := list
+			addMutator(func(c *config.Config) { c.SelfAliases = v })
+			break
+		}
+	}
+	for _, name := range []string{"mention_only_sessions"} {
+		if rv, ok := raw[name]; ok && !rawIsNull(rv) {
+			list, err := decodeDelimitedList(rv, "mention_only_sessions")
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			v := list
+			addMutator(func(c *config.Config) { c.MentionOnlySessions = v })
 			break
 		}
 	}

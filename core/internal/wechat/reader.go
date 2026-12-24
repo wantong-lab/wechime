@@ -88,9 +88,14 @@ type Message struct {
 	Attachment  *MessageAttachment `json:"attachment,omitempty"`
 	Card        *MessageCard       `json:"card,omitempty"`
 	// Deterministic mention attribution decoded from <msgsource><atuserlist>.
-	AtSelf   bool   `json:"at_self,omitempty"`
-	AtAll    bool   `json:"at_all,omitempty"`
-	AtOthers string `json:"at_others,omitempty"`
+	// HasOtherMention/AtSelf/AtAllMeta/AtAllText are scalar evidence facts;
+	// AtOthers is only the bounded display string (max 6 names / 120 runes).
+	AtSelf          bool   `json:"at_self,omitempty"`
+	AtAll           bool   `json:"at_all,omitempty"`
+	AtAllMeta       bool   `json:"at_all_meta,omitempty"`
+	AtAllText       bool   `json:"at_all_text,omitempty"`
+	HasOtherMention bool   `json:"has_other_mention,omitempty"`
+	AtOthers        string `json:"at_others,omitempty"`
 }
 
 // MessageQuery filters GetMessages. StartTime/EndTime are inclusive create_time
@@ -1431,12 +1436,17 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 			})
 		}
 		isSystemNotice := msgType == 10000 || msgType == 10002
-		atSelf, atAll, atOthers := parseAtUserList(sourceXML, selfWxid, func(member string) string {
+		atSelf, atAllMeta, hasOtherMention, atOthers := parseAtUserList(sourceXML, selfWxid, func(member string) string {
 			return r.ResolveSenderDisplayName(ctx, talkerID, member)
 		})
-		if isChatroom && !isSystemNotice && !atAll && containsAtAllText(content) {
-			atAll = true
+		// AtAllText only honors the sender's own authored text (never quoted
+		// ReferContent, forwarded cards or attachment display text).
+		atAllText := false
+		if isChatroom && !isSystemNotice {
+			authored := Message{Type: msgType, Content: content, Quote: quote, Card: card, Attachment: attachment}.AuthoredText()
+			atAllText = containsAtAllText(authored)
 		}
+		atAll := atAllMeta || atAllText
 		isSelf, mappedSender := resolveSenderAttribution(
 			asInt64(status), talkerID, msgType, realSenderID, idMap, selfWxid, parsedChatroomSender,
 		)
@@ -1462,27 +1472,30 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 		}
 		ct := asInt64(createTime)
 		out = append(out, Message{
-			Talker:      talkerID,
-			Seq:         asInt64(seq),
-			Time:        ct,
-			TimeISO:     epochISO(ct),
-			Type:        msgType,
-			Content:     content,
-			IsSelf:      isSelf,
-			Sender:      sender,
-			SenderName:  senderName,
-			Source:      source,
-			DB:          rel,
-			ImageID:     imageID,
-			Compressed:  compressed,
-			AppMsgType:  appMsgType,
-			AppMsgNoise: appMsgNoise,
-			Quote:       quote,
-			Attachment:  attachment,
-			Card:        card,
-			AtSelf:      atSelf,
-			AtAll:       atAll,
-			AtOthers:    atOthers,
+			Talker:          talkerID,
+			Seq:             asInt64(seq),
+			Time:            ct,
+			TimeISO:         epochISO(ct),
+			Type:            msgType,
+			Content:         content,
+			IsSelf:          isSelf,
+			Sender:          sender,
+			SenderName:      senderName,
+			Source:          source,
+			DB:              rel,
+			ImageID:         imageID,
+			Compressed:      compressed,
+			AppMsgType:      appMsgType,
+			AppMsgNoise:     appMsgNoise,
+			Quote:           quote,
+			Attachment:      attachment,
+			Card:            card,
+			AtSelf:          atSelf,
+			AtAll:           atAll,
+			AtAllMeta:       atAllMeta,
+			AtAllText:       atAllText,
+			HasOtherMention: hasOtherMention,
+			AtOthers:        atOthers,
 		})
 	}
 	if err := rows.Err(); err != nil {

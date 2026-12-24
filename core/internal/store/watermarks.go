@@ -72,7 +72,10 @@ func (s *Store) ListWatermarks(ctx context.Context, account string) ([]Watermark
 	return out, nil
 }
 
-// AdvanceWatermark monotonically advances a talker's watermark. Lower values
+// AdvanceWatermark monotonically advances a talker's watermark comparing the
+// pair (last_ts, last_seq) lexicographically: a newer create_time always wins
+// (adopting its own sort_seq even when numerically lower), and within the same
+// create_time only a strictly greater sort_seq advances. Lower/equal positions
 // never roll back an existing watermark (per-account, per-talker independent).
 // It returns true when the stored watermark increased or was first created.
 func (s *Store) AdvanceWatermark(ctx context.Context, account, talker string, lastSeq, lastTS int64) (bool, error) {
@@ -114,16 +117,13 @@ func (s *Store) AdvanceWatermark(ctx context.Context, account, talker string, la
 		case err != nil:
 			return fmt.Errorf("store: load watermark: %w", err)
 		}
-		newSeq, newTS := oldSeq, oldTS
-		if lastSeq > newSeq {
-			newSeq = lastSeq
-		}
-		if lastTS > newTS {
-			newTS = lastTS
-		}
-		if newSeq == oldSeq && newTS == oldTS {
+		advance := oldTS == 0 && lastTS > 0 ||
+			lastTS > oldTS ||
+			(lastTS == oldTS && lastSeq > oldSeq)
+		if !advance {
 			return nil
 		}
+		newSeq, newTS := lastSeq, lastTS
 		if _, err := tx.ExecContext(ctx,
 			"UPDATE session_watermarks SET last_seq = ?, last_ts = ?, updated_at = ? WHERE account = ? AND talker = ?",
 			newSeq, newTS, now, account, talker,

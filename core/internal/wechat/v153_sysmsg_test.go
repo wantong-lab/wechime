@@ -357,47 +357,52 @@ func TestV153FormatSysMsgBoundsAndMalformedSafety(t *testing.T) {
 }
 
 func TestV153ParseAtUserListDirect(t *testing.T) {
-	atSelf, atAll, others := parseAtUserList(`<msgsource><atuserlist><![CDATA[wxid_self,announcement@all]]></atuserlist></msgsource>`, "wxid_self", nil)
-	if !atSelf || !atAll || others != "" {
-		t.Fatalf("flags/others = %v %v %q", atSelf, atAll, others)
+	atSelf, atAll, hasOther, others := parseAtUserList(`<msgsource><atuserlist><![CDATA[wxid_self,announcement@all]]></atuserlist></msgsource>`, "wxid_self", nil)
+	if !atSelf || !atAll || hasOther || others != "" {
+		t.Fatalf("flags/others = %v %v %v %q", atSelf, atAll, hasOther, others)
 	}
 
-	// Raw wxids never leak without a resolver.
-	if _, _, others := parseAtUserList(`<msgsource><atuserlist>wxid_a,wxid_b</atuserlist></msgsource>`, "wxid_self", nil); others != "" {
-		t.Fatalf("raw wxid leaked into others: %q", others)
+	// Raw wxids never leak without a resolver, but still count as other mentions.
+	if _, _, hasOther, others := parseAtUserList(`<msgsource><atuserlist>wxid_a,wxid_b</atuserlist></msgsource>`, "wxid_self", nil); others != "" || !hasOther {
+		t.Fatalf("raw wxid handling: hasOther=%v others=%q", hasOther, others)
 	}
 
 	// Dedupe + display resolution + self excluded from AtOthers.
 	names := map[string]string{"wxid_a": "张三", "wxid_b": "李四", "wxid_c": "王五"}
-	atSelf, atAll, others = parseAtUserList(
+	atSelf, atAll, hasOther, others = parseAtUserList(
 		`<msgsource><atuserlist>wxid_a,wxid_a,wxid_self,wxid_b,notify@all,wxid_c,wxid_unknown,wxid_a</atuserlist></msgsource>`,
 		"wxid_self", mapResolver(names),
 	)
-	if !atSelf || !atAll {
-		t.Fatalf("expected self+all flags, got %v %v", atSelf, atAll)
+	if !atSelf || !atAll || !hasOther {
+		t.Fatalf("expected self+all+other flags, got %v %v %v", atSelf, atAll, hasOther)
 	}
 	if others != "张三、李四、王五" {
 		t.Fatalf("others = %q", others)
 	}
 
-	// Caps at 6 names and 120 runes.
-	many := make(map[string]string, 10)
-	ids := make([]string, 0, 10)
+	// Caps display at 6 names and 120 runes while still scanning tokens past
+	// the cap for self/@all/other facts.
+	many := make(map[string]string, 12)
+	ids := make([]string, 0, 12)
 	for i := 0; i < 10; i++ {
 		id := "wxid_p" + string(rune('a'+i))
 		ids = append(ids, id)
 		many[id] = strings.Repeat("名", 10) + string(rune('A'+i))
 	}
-	_, _, capped := parseAtUserList(`<msgsource><atuserlist>`+strings.Join(ids, ",")+`</atuserlist></msgsource>`, "", mapResolver(many))
+	ids = append(ids, "wxid_self", "announcement@all")
+	atSelf, atAll, hasOther, capped := parseAtUserList(`<msgsource><atuserlist>`+strings.Join(ids, ",")+`</atuserlist></msgsource>`, "wxid_self", mapResolver(many))
 	if got := len(strings.Split(capped, "、")); got != 6 {
 		t.Fatalf("capped name count = %d (%q)", got, capped)
 	}
 	if len([]rune(capped)) > maxAtOthersRunes {
 		t.Fatalf("capped runes = %d", len([]rune(capped)))
 	}
+	if !atSelf || !atAll || !hasOther {
+		t.Fatalf("flags lost after display cap: self=%v all=%v other=%v", atSelf, atAll, hasOther)
+	}
 
 	// A single overlong name is trimmed to the rune cap.
-	_, _, single := parseAtUserList(`<msgsource><atuserlist>wxid_a</atuserlist></msgsource>`, "", mapResolver(map[string]string{"wxid_a": strings.Repeat("长", 200)}))
+	_, _, _, single := parseAtUserList(`<msgsource><atuserlist>wxid_a</atuserlist></msgsource>`, "", mapResolver(map[string]string{"wxid_a": strings.Repeat("长", 200)}))
 	if len([]rune(single)) != maxAtOthersRunes {
 		t.Fatalf("single name cap runes = %d", len([]rune(single)))
 	}
@@ -585,9 +590,9 @@ func TestV153ReaderAtUserListAndSelfAliases(t *testing.T) {
 		t.Errorf("private message loaned group flags: %+v", privateMsgs[0])
 	}
 
-	// SelfAliases: contact nickname + remark + group card, deduped, no raw wxid.
+	// SelfAliases: group card first, then contact nickname + remark, deduped, no raw wxid.
 	aliases := r.SelfAliases(ctx, testGroup)
-	wantAliases := []string{"皖桐", "我的备注", "皖桐-群名片"}
+	wantAliases := []string{"皖桐-群名片", "皖桐", "我的备注"}
 	if len(aliases) != len(wantAliases) {
 		t.Fatalf("group self aliases = %v, want %v", aliases, wantAliases)
 	}
