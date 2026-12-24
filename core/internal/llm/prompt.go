@@ -94,6 +94,8 @@ func BuildUserPrompt(req ExtractRequest) string {
 	open := formatTitleBlock(req.ExistingOpenTitles, 30)
 	done := formatTitleBlock(req.DoneTitles, 25)
 	sessionOpen := formatOpenTasks(req.SessionOpenTasks, profile.MaxSessionOpenTasks, profile.DetailPreviewRunes)
+	// Digest bodies built by the orchestrator use DigestBodyMaxRunes so this
+	// final whole-line guard never drops already-indexed #N lines.
 	digest := trimDigestWholeLines(strings.TrimSpace(req.Digest), profile.MaxPromptDigestRunes)
 	digestBlock := digest
 	if req.IsGroup {
@@ -116,6 +118,34 @@ func BuildUserPrompt(req ExtractRequest) string {
 		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
 		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine,
 	)
+}
+
+// DigestHeaderReserveRunes leaves room for the digest session header (and any
+// group ownership header rendered beside it) inside MaxPromptDigestRunes.
+const DigestHeaderReserveRunes = 512
+
+// DigestBodyMaxRunes returns the clamped body rune budget for
+// BuildDigestEntries/chunk batching. It keeps the rendered digest safely
+// inside profile.MaxPromptDigestRunes (reserving DigestHeaderReserveRunes when
+// the prompt budget is larger than that reserve) so BuildUserPrompt's final
+// whole-line trim can never silently drop leading #N lines after the
+// orchestrator built its evidence line index from them.
+func DigestBodyMaxRunes(profile ContextProfile) int {
+	p := EffectiveContextProfile(profile)
+	budget := p.MaxRunes
+	if p.MaxPromptDigestRunes > 0 {
+		limit := p.MaxPromptDigestRunes
+		if limit > DigestHeaderReserveRunes {
+			limit -= DigestHeaderReserveRunes
+		}
+		if budget <= 0 || budget > limit {
+			budget = limit
+		}
+	}
+	if budget <= 0 {
+		budget = ConservativeContextProfile().MaxRunes
+	}
+	return budget
 }
 
 // trimDigestWholeLines bounds a digest without ever cutting a line in the

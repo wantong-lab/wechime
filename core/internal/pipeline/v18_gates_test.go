@@ -475,3 +475,14 @@ func TestV18IsSelfClaimGuardAndRenderedIndexWholeLines(t *testing.T) {
 		}
 	}
 }
+
+func TestV18HasTimeEvidenceLeapDayReference(t *testing.T) {
+	for _, text := range []string{"2月29日前完成", "截止02-29前回复", "明天下午三点提交"} {
+		if !hasTimeEvidence(text) {
+			t.Fatalf("hasTimeEvidence(%q) = false, want true", text)
+		}
+	}
+	if hasTimeEvidence("请确认材料内容") {
+		t.Fatal("evidence-free text treated as time evidence")
+	}
+}

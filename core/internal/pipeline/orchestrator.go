@@ -1618,7 +1618,11 @@ func (o *Orchestrator) processSession(
 			OriginalIndex: kept[i].origIdx,
 		}
 	}
-	digestOpts := DigestOptions{MaxLines: profile.MaxLines, MaxRunes: profile.MaxRunes, MaxLineRunes: profile.MaxLineRunes}
+	digestOpts := DigestOptions{
+		MaxLines:     profile.MaxLines,
+		MaxRunes:     llm.DigestBodyMaxRunes(profile),
+		MaxLineRunes: profile.MaxLineRunes,
+	}
 	batches := chunkDigestEntryBatchesWithOptions(sessionName, isGroup, entries, digestOpts)
 	if len(batches) == 0 {
 		advanceTo(maxSeq, maxTS)
@@ -1666,25 +1670,7 @@ func (o *Orchestrator) processSession(
 	}
 	openTitles, doneTitles := scopedPromptTitles(accountTasks, account, talker, now, 30, 25)
 
-	for bi, batch := range batches {
-		freshEnd := len(fresh) - 1
-		if len(batch.OwnEntries) > 0 {
-			freshEnd = batch.OwnEntries[len(batch.OwnEntries)-1].OriginalIndex
-			if bi < len(batches)-1 && len(batches[bi+1].OwnEntries) > 0 {
-				nextFirst := batches[bi+1].OwnEntries[0].OriginalIndex
-				if nextFirst-1 >= freshEnd {
-					// Include any noise between this batch and the next kept message.
-					freshEnd = nextFirst - 1
-				}
-			}
-		}
-		if freshEnd < 0 {
-			freshEnd = 0
-		}
-		if freshEnd >= len(fresh) {
-			freshEnd = len(fresh) - 1
-		}
-		_, _ = messagePosition(fresh[:freshEnd+1])
+	for _, batch := range batches {
 		digest, metas := BuildDigestEntries(sessionName, isGroup, batch.Entries, digestOpts)
 		if digest == "" {
 			continue
@@ -2172,7 +2158,9 @@ func hasTimeEvidence(text string) bool {
 	if text == "" {
 		return false
 	}
-	ref := dateOnly(time.Unix(0, 0).UTC())
+	// Use a leap-year reference so bare yearless "2月29日" / "02-29" parses as
+	// valid time evidence instead of failing against non-leap 1970.
+	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	if _, _, ok := extractDateFromText(text, ref, ref, "start"); ok {
 		return true
 	}

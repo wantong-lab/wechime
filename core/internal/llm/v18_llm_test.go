@@ -336,3 +336,25 @@ func TestV18OllamaPayloadOptionsUnchanged(t *testing.T) {
 		t.Fatalf("ollama schema lost anchor: %#v", itemProps)
 	}
 }
+
+func TestV18DigestBodyMaxRunesClampsWithinPromptBudget(t *testing.T) {
+	wide := ContextProfileFor("openai_compatible")
+	if got := DigestBodyMaxRunes(wide); got != wide.MaxRunes || got > wide.MaxPromptDigestRunes-DigestHeaderReserveRunes {
+		t.Fatalf("wide digest body budget = %d, profile=%+v", got, wide)
+	}
+	conservative := ContextProfileFor("ollama")
+	if got := DigestBodyMaxRunes(conservative); got != conservative.MaxRunes || got > conservative.MaxPromptDigestRunes-DigestHeaderReserveRunes {
+		t.Fatalf("conservative digest body budget = %d, profile=%+v", got, conservative)
+	}
+	custom := ContextProfile{MaxRunes: 5000, MaxPromptDigestRunes: 1000}
+	if got := DigestBodyMaxRunes(custom); got > 1000-DigestHeaderReserveRunes {
+		t.Fatalf("custom budget not clamped: %d", got)
+	}
+	tiny := ContextProfile{MaxRunes: 5000, MaxPromptDigestRunes: 400}
+	if got := DigestBodyMaxRunes(tiny); got > 400 {
+		t.Fatalf("tiny prompt budget exceeded: %d", got)
+	}
+	if got := DigestBodyMaxRunes(ContextProfile{}); got != ConservativeContextProfile().MaxRunes {
+		t.Fatalf("zero profile budget = %d", got)
+	}
+}
