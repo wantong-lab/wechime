@@ -503,14 +503,54 @@ describe('QQ2007Pill window drag vs click', () => {
     expect(drag).toHaveBeenCalledTimes(1);
     dispatchPointer(window, 'pointerup');
 
-    fireEvent.click(main);
+    fireEvent.click(main, { detail: 1 });
     expect(props.onRestore).not.toHaveBeenCalled();
 
     // A subsequent normal click restores normally.
     dispatchPointer(main, 'pointerdown', { button: 0, clientX: 100, clientY: 100 });
     dispatchPointer(window, 'pointerup');
-    fireEvent.click(main);
+    fireEvent.click(main, { detail: 1 });
     expect(props.onRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it('never eats a keyboard activation after a drag whose trailing click was swallowed', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    render(<qq2007Theme.slots.Pill {...props} />);
+    const main = screen.getByRole('button', { name: /还有 8 条待办/ });
+
+    // Drag >=4px and never fire a trailing mouse click (WKWebView behavior).
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    dispatchPointer(window, 'pointermove', { clientX: 110, clientY: 100 });
+    dispatchPointer(window, 'pointerup');
+    expect(drag).toHaveBeenCalledTimes(1);
+
+    // First keyboard activation (Enter -> click with detail 0) must restore.
+    fireEvent.keyDown(main, { key: 'Enter', code: 'Enter' });
+    fireEvent.click(main, { detail: 0 });
+    expect(props.onRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not suppress a detail-0 activation even without a preceding keydown', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    render(<qq2007Theme.slots.Pill {...props} />);
+    const main = screen.getByRole('button', { name: /还有 8 条待办/ });
+
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 40, clientY: 40 });
+    dispatchPointer(window, 'pointermove', { clientX: 48, clientY: 40 });
+    dispatchPointer(window, 'pointerup');
+    // No trailing pointer click arrived; a detail-0 activation still restores.
+    fireEvent.click(main, { detail: 0 });
+    expect(props.onRestore).toHaveBeenCalledTimes(1);
+
+    // And a later pointer click is unaffected.
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 40, clientY: 40 });
+    dispatchPointer(window, 'pointerup');
+    fireEvent.click(main, { detail: 1 });
+    expect(props.onRestore).toHaveBeenCalledTimes(2);
   });
 
   it('treats clicks and <4px jitter on the body as restore, never drag', () => {

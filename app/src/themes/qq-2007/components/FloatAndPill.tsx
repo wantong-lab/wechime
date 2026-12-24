@@ -89,12 +89,21 @@ export function QQ2007Pill({ todoCount, connected, syncing, mode, onRestore, onO
   };
 
   const handleMainClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
-    if (suppressClickRef.current) {
-      suppressClickRef.current = false;
+    // Only suppress pointer-originated clicks: keyboard activation (Enter/Space)
+    // produces a click with detail === 0 and must always restore, even when
+    // WKWebView swallowed the trailing mouse click after a drag.
+    const suppress = suppressClickRef.current && event.detail !== 0;
+    suppressClickRef.current = false;
+    if (suppress) {
       event.preventDefault();
       return;
     }
     onRestore();
+  };
+
+  const handleMainKeyDown = () => {
+    // Any keyboard activation clears a stale drag-click suppression flag.
+    suppressClickRef.current = false;
   };
 
   return (
@@ -108,6 +117,7 @@ export function QQ2007Pill({ todoCount, connected, syncing, mode, onRestore, onO
           type="button"
           className="qq-pill__main"
           onClick={handleMainClick}
+          onKeyDown={handleMainKeyDown}
           onPointerDown={handleMainPointerDown}
           title={title}
           aria-label={title}
