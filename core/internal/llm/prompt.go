@@ -17,6 +17,7 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 
 严格红线：
 - 忽略纯闲聊、表情包、转发新闻/视频、广告优惠券、系统通知、别人之间的事务。
+- 群聊归属红线：在群聊中，标注 [仅@他人: ...] 的消息属于明确指派给其他成员的任务，严禁提炼为「我」的待办（即便包含明确时间或交付物）；若本段消息中 [我] 未发言、未被 @、正文也未点名「我的称呼」且非 [@所有人]/全体公告，默认视为群内他人之间的协作，严禁提炼为「我」的待办（仅当内容直接属于「本会话已有未完成待办」的进展补充时才可放入 updates）。私聊或带 [@了我]/[@所有人]/点名我/[我] 亲自承接的事项正常提炼。
 - 严禁重复输出「已有未完成待办」中的事项，严禁重开「已完成待办」中的任何事项。
 - deadline 必须忠实原文时间（不要编造）；比赛/报名/提交/审核/考试等有明确截止日期时输出标准 YYYY-MM-DD HH:MM 或 YYYY-MM-DD，无时间则留空字符串。
 - priority 只能是 high / normal / low。
@@ -79,9 +80,69 @@ func BuildUserPrompt(req ExtractRequest) string {
 	if r := []rune(digest); len(r) > maxDigestRunes {
 		digest = string(r[len(r)-maxDigestRunes:])
 	}
+	digestBlock := digest
+	if req.IsGroup {
+		header := formatGroupOwnershipHeader(req)
+		if digestBlock != "" {
+			digestBlock = header + "\n" + digestBlock
+		} else {
+			digestBlock = header
+		}
+	}
 	return fmt.Sprintf(
 		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\"}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\"}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digest,
+		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digestBlock,
+	)
+}
+
+// formatGroupOwnershipHeader renders the deterministic group-chat ownership
+// context placed directly above the digest: the signed-in account's aliases
+// and the current batch's self/mention counts.
+func formatGroupOwnershipHeader(req ExtractRequest) string {
+	names := "未设置（仅以 [我] 标识）"
+	cleaned := make([]string, 0, 4)
+	seen := make(map[string]struct{}, len(req.SelfNames))
+	for _, raw := range req.SelfNames {
+		name := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
+		if name == "" || name == "我" {
+			continue
+		}
+		lower := strings.ToLower(name)
+		if strings.HasPrefix(lower, "wxid_") || strings.HasPrefix(lower, "gh_") ||
+			strings.HasSuffix(lower, "@chatroom") || strings.HasSuffix(lower, "@openim") {
+			continue
+		}
+		if r := []rune(name); len(r) > 40 {
+			name = string(r[:40])
+		}
+		key := strings.ToLower(name)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		seen[key] = struct{}{}
+		cleaned = append(cleaned, name)
+		if len(cleaned) >= 4 {
+			break
+		}
+	}
+	if len(cleaned) > 0 {
+		names = strings.Join(cleaned, "、")
+	}
+	selfMsgs := req.SelfMsgCount
+	if selfMsgs < 0 {
+		selfMsgs = 0
+	}
+	atSelf := req.AtSelfCount
+	if atSelf < 0 {
+		atSelf = 0
+	}
+	atAll := req.AtAllCount
+	if atAll < 0 {
+		atAll = 0
+	}
+	return fmt.Sprintf(
+		"会话归属信息：群聊 | 我的称呼：%s | 本段消息中 [我] 发言 %d 条、被 @ %d 次、@所有人 %d 次",
+		names, selfMsgs, atSelf, atAll,
 	)
 }
 

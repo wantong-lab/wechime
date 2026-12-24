@@ -4935,6 +4935,69 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   box-shadow: inset 3px 0 0 var(--qq-stripe-advance), 0 1px 3px rgba(150, 105, 15, 0.18), inset 0 1px 0 #ffffff;
 }
 
+/* Centered compact system notice pill (msgType 10000 / 10002). */
+.qq-chat-msg.is-system {
+  display: flex;
+  justify-content: center;
+  padding: 2px 4px;
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  box-shadow: none;
+}
+
+.qq-chat-msg__system-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 2px 6px;
+  max-width: 100%;
+  min-width: 0;
+  padding: 2px 10px;
+  border-radius: 10px;
+  border: 1px solid #d5e5f7;
+  background: linear-gradient(180deg, #f8fbff 0%, #eef5fd 100%);
+  color: #5d7896;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.qq-chat-msg__system-pill .qq-chat-msg__time {
+  flex-shrink: 0;
+  margin-left: 0;
+  font-size: 10px;
+  color: #7c93ad;
+}
+
+.qq-chat-msg__system-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.qq-chat-msg__system-pill .qq-chat-msg__badge {
+  margin-left: 0;
+  flex-shrink: 0;
+}
+
+.qq-chat-msg.is-system.is-anchor {
+  border: none;
+  background: transparent;
+  box-shadow: none;
+  padding: 2px 4px;
+}
+
+.qq-chat-msg.is-system.is-anchor .qq-chat-msg__system-pill {
+  border-color: #e4bd63;
+  background: linear-gradient(180deg, #fffdf4 0%, #fff3cf 100%);
+  color: #7a5a1c;
+  box-shadow: 0 0 0 2px rgba(224, 145, 31, 0.12);
+}
+
 .qq-context-state {
   display: flex;
   flex-direction: column;
@@ -5669,6 +5732,42 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border-left: 3px solid #e0911f;
   border-radius: 4px;
   padding: 7px 10px;
+}
+
+/* Centered system notice pill (Classic QQ 2007 transcript flow). */
+.qq-chat-msg.is-system,
+.qq-chat-msg.is-system.is-anchor {
+  display: flex;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
+  padding: 3px 6px;
+}
+
+.qq-chat-msg.is-system .qq-chat-msg__system-pill {
+  border: 1px solid #d5e5f7;
+  border-radius: 10px;
+  background: #f4f9ff;
+  color: #5d7896;
+  padding: 2px 10px;
+  font-size: 11px;
+  line-height: 1.45;
+  text-align: center;
+}
+
+.qq-chat-msg.is-system .qq-chat-msg__system-pill .qq-chat-msg__time {
+  color: #7c93ad;
+  font-size: 10px;
+  margin-left: 0;
+}
+
+.qq-chat-msg.is-system.is-anchor .qq-chat-msg__system-pill {
+  border-color: #e4bd63;
+  background: #fff9e6;
+  color: #7a5a1c;
+  box-shadow: 0 0 0 2px rgba(224, 145, 31, 0.12);
 }
 
 /* 7. Settings collapsible key details + sticky Save bar */

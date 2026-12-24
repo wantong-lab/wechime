@@ -78,6 +78,14 @@ type ExtractRequest struct {
 	// Strictness selects extraction prompt guidance: strict | balanced | relaxed
 	// (empty defaults to balanced).
 	Strictness string
+	// Group ownership attribution context (populated for group chats only):
+	// IsGroup marks group sessions, SelfNames lists human-readable aliases for
+	// the signed-in account, and the counts summarize the current digest batch.
+	IsGroup      bool
+	SelfNames    []string
+	SelfMsgCount int
+	AtSelfCount  int
+	AtAllCount   int
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision

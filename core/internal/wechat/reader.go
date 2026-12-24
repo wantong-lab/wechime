@@ -87,6 +87,10 @@ type Message struct {
 	Quote       *MessageQuote      `json:"quote,omitempty"`
 	Attachment  *MessageAttachment `json:"attachment,omitempty"`
 	Card        *MessageCard       `json:"card,omitempty"`
+	// Deterministic mention attribution decoded from <msgsource><atuserlist>.
+	AtSelf   bool   `json:"at_self,omitempty"`
+	AtAll    bool   `json:"at_all,omitempty"`
+	AtOthers string `json:"at_others,omitempty"`
 }
 
 // MessageQuery filters GetMessages. StartTime/EndTime are inclusive create_time
@@ -1376,6 +1380,7 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 			compressed = text != ""
 		}
 		source := asString(src)
+		sourceXML := decodeContent(asBytes(src))
 		content := text
 		sender := ""
 		if isChatroom && text != "" {
@@ -1416,16 +1421,39 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 			attachment = parsed.Attachment
 			card = parsed.Card
 		}
+		if msgType != 3 && msgType != 49 && needsContentFormatting(msgType, content) {
+			content = FormatWeChatMessageContent(msgType, content, func(member string) string {
+				member = strings.TrimSpace(member)
+				if member == "" {
+					return ""
+				}
+				return r.ResolveSenderDisplayName(ctx, talkerID, member)
+			})
+		}
+		isSystemNotice := msgType == 10000 || msgType == 10002
+		atSelf, atAll, atOthers := parseAtUserList(sourceXML, selfWxid, func(member string) string {
+			return r.ResolveSenderDisplayName(ctx, talkerID, member)
+		})
+		if isChatroom && !isSystemNotice && !atAll && containsAtAllText(content) {
+			atAll = true
+		}
 		isSelf, mappedSender := resolveSenderAttribution(
 			asInt64(status), talkerID, msgType, realSenderID, idMap, selfWxid, parsedChatroomSender,
 		)
+		if isSystemNotice {
+			isSelf = false
+			sender = ""
+			mappedSender = ""
+		}
 		if isSelf {
 			sender = "我"
-		} else if sender == "" && mappedSender != "" && (!isChatroom || mappedSender != talkerID) {
+		} else if !isSystemNotice && sender == "" && mappedSender != "" && (!isChatroom || mappedSender != talkerID) {
 			sender = mappedSender
 		}
 		senderName := ""
-		if isSelf {
+		if isSystemNotice {
+			senderName = "系统消息"
+		} else if isSelf {
 			senderName = "我"
 		} else if sender != "" {
 			senderName = r.ResolveSenderDisplayName(ctx, talkerID, sender)
@@ -1452,6 +1480,9 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 			Quote:       quote,
 			Attachment:  attachment,
 			Card:        card,
+			AtSelf:      atSelf,
+			AtAll:       atAll,
+			AtOthers:    atOthers,
 		})
 	}
 	if err := rows.Err(); err != nil {

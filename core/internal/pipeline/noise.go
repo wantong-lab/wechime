@@ -358,6 +358,16 @@ func digestLine(m wechat.Message, name string, isGroup bool, loc *time.Location,
 		}
 	}
 	role := roleLabel(m, name, isGroup)
+	if isGroup {
+		switch {
+		case m.AtSelf:
+			role += " [@了我]"
+		case m.AtAll:
+			role += " [@所有人]"
+		case m.AtOthers != "":
+			role += " [仅@他人: " + m.AtOthers + "]"
+		}
+	}
 	if m.Time > 0 {
 		ts := time.Unix(m.Time, 0).In(loc).Format("01-02 15:04")
 		return fmt.Sprintf("[%s] %s: %s", ts, role, text), true

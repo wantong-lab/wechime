@@ -50,6 +50,13 @@ type WeChatBackend interface {
 	GetMessages(ctx context.Context, wxid, talker string, q wechat.MessageQuery) ([]wechat.Message, error)
 }
 
+// SelfAliasProvider optionally resolves human-readable aliases for the
+// signed-in account so group prompts can identify the user by name. Optional
+// so existing WeChatBackend test doubles require no changes.
+type SelfAliasProvider interface {
+	SelfAliases(ctx context.Context, wxid, talkerID string) []string
+}
+
 // TaskExtractor extracts structured task suggestions from one conversation digest.
 type TaskExtractor interface {
 	ExtractTasks(ctx context.Context, req llm.ExtractRequest) ([]llm.TaskSuggestion, error)
@@ -933,6 +940,7 @@ func (o *Orchestrator) processSession(
 	if strings.TrimSpace(sessionName) == "" {
 		sessionName = talker
 	}
+	isGroup := sess.IsGroup || strings.HasSuffix(talker, "@chatroom")
 
 	wm, err := o.store.GetWatermark(ctx, account, talker)
 	if err != nil {
@@ -1259,7 +1267,15 @@ func (o *Orchestrator) processSession(
 		}
 	}
 
-	batches := chunkDigestBatches(sessionName, sess.IsGroup, filtered.Actionable)
+	batches := chunkDigestBatches(sessionName, isGroup, filtered.Actionable)
+	// Resolve signed-in account aliases once per group session so every digest
+	// batch uses the same deterministic identity context.
+	var selfNames []string
+	if isGroup {
+		if provider, ok := o.wechat.(SelfAliasProvider); ok {
+			selfNames = provider.SelfAliases(ctx, account, talker)
+		}
+	}
 	// Process in digest-sized chronological batches so no actionable message is
 	// silently dropped by digest line/rune clipping before the watermark moves.
 	actOffset := 0
@@ -1281,9 +1297,21 @@ func (o *Orchestrator) processSession(
 		}
 		batchMaxSeq, batchMaxTS := messagePosition(fresh[:freshEnd+1])
 		actOffset = actEnd + 1
-		digest := BuildDigest(sessionName, sess.IsGroup, batch)
+		digest := BuildDigest(sessionName, isGroup, batch)
 		if digest == "" {
 			continue
+		}
+		selfMsgCount, atSelfCount, atAllCount := 0, 0, 0
+		for _, m := range batch {
+			if m.IsSelf {
+				selfMsgCount++
+			}
+			if m.AtSelf {
+				atSelfCount++
+			}
+			if m.AtAll {
+				atAllCount++
+			}
 		}
 
 		ex, err := getExtractor()
@@ -1304,6 +1332,11 @@ func (o *Orchestrator) processSession(
 			SessionOpenTasks:   openSnapshot,
 			Now:                now,
 			Strictness:         cfg.ExtractStrictness,
+			IsGroup:            isGroup,
+			SelfNames:          append([]string(nil), selfNames...),
+			SelfMsgCount:       selfMsgCount,
+			AtSelfCount:        atSelfCount,
+			AtAllCount:         atAllCount,
 		})
 		if err != nil {
 			// Critical: LLM failure means DO NOT advance this session's watermark.

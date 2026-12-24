@@ -202,6 +202,36 @@ const QUOTE_SENDER_RE = /^回复\s+([^「：:\n]+?)\s*[「：:]/;
 const IMAGE_PLACEHOLDER_RE = /^\[(图片|image|动画表情|表情)\]$/i;
 const IMAGE_XML_RE = /^\s*(?:<\?xml\b|<msg\b|<img\b)/i;
 const STRUCTURED_PLACEHOLDER_RE = /^\[(文件|链接|小程序|合并转发|聊天记录|卡片|名片|app消息)\]$/i;
+const SYSTEM_NOTICE_RAW_XML_RE =
+  /<\s*\/?\s*(?:sysmsg|voipmsg)\b|<\?xml\b|^\s*<\s*msg\b|\b(?:aeskey|tpauthkey)\s*=/i;
+const RAW_SYSMSG_CONTENT_RE = /<\s*\/?\s*sysmsg\b/i;
+const SYSTEM_NOTICE_TAG_RE = /<\/?[A-Za-z_][^>]*>/g;
+const SYSTEM_NOTICE_HEX_KEY_RE = /\b(?:0x)?[0-9a-f]{64,96}\b/gi;
+const SYSTEM_NOTICE_API_KEY_RE = /\bsk-[A-Za-z0-9_-]{4,}\b/g;
+const SYSTEM_NOTICE_BEARER_RE = /\b(Bearer)[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
+
+/**
+ * Defensive display text for centered WeChat system notices (msgType 10000 /
+ * 10002). Raw `<sysmsg>` XML or CDN key attributes never reach the DOM, and
+ * legacy/mock payloads receive the same high-confidence secret scrubbing as
+ * core `redact.Scrub`.
+ */
+export function formatSystemNoticeContent(content: string | null | undefined): string {
+  const raw = (content ?? '').trim();
+  if (!raw) return '[系统消息]';
+  if (SYSTEM_NOTICE_RAW_XML_RE.test(raw)) return '[系统消息]';
+  let text = raw
+    .replace(SYSTEM_NOTICE_HEX_KEY_RE, '[REDACTED]')
+    .replace(SYSTEM_NOTICE_API_KEY_RE, 'sk-[REDACTED]')
+    .replace(SYSTEM_NOTICE_BEARER_RE, '$1 [REDACTED]');
+  if (text.includes('<')) {
+    text = text.replace(SYSTEM_NOTICE_TAG_RE, '');
+  }
+  text = text.replace(/\s+/g, ' ').trim();
+  if (!text) return '[系统消息]';
+  if (SYSTEM_NOTICE_RAW_XML_RE.test(text)) return '[系统消息]';
+  return text;
+}
 
 const CARD_KIND_LABELS: Record<ContextCardKind, string> = {
   link: '链接',
@@ -631,6 +661,34 @@ export function TaskContextModal() {
                   const self = message.isSelf;
                   const isAnchor =
                     message.isAnchor || (anchorFallbackSeq !== null && message.seq === anchorFallbackSeq);
+                  const isSystemNotice =
+                    message.msgType === 10000 ||
+                    message.msgType === 10002 ||
+                    RAW_SYSMSG_CONTENT_RE.test(message.content ?? '');
+                  if (isSystemNotice) {
+                    const systemText = formatSystemNoticeContent(message.content);
+                    const systemClass = ['qq-chat-msg', 'is-system', isAnchor ? 'is-anchor' : '']
+                      .filter(Boolean)
+                      .join(' ');
+                    return (
+                      <li
+                        key={`${message.seq}-${index}`}
+                        className={systemClass}
+                        data-anchor={isAnchor ? 'true' : 'false'}
+                        data-self="false"
+                        data-system="true"
+                        data-seq={message.seq}
+                        data-msg-type={message.msgType ?? ''}
+                        data-app-msg-type={message.appMsgType ?? ''}
+                      >
+                        <div className="qq-chat-msg__system-pill">
+                          <span className="qq-chat-msg__time">{formatContextTime(message)}</span>
+                          <span className="qq-chat-msg__system-text">{systemText}</span>
+                          {isAnchor ? <span className="qq-chat-msg__badge">命中原话</span> : null}
+                        </div>
+                      </li>
+                    );
+                  }
                   const displayName = self ? '我' : message.senderName || message.sender || '未知成员';
                   const isImage = message.msgType === 3;
                   const quote =

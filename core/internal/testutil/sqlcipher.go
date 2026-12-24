@@ -80,6 +80,8 @@ type MessageRow struct {
 	IsSelf            bool
 	StatusOverride    *int
 	Source            string
+	RawSource         []byte // raw source BLOB (e.g. zstd-compressed <msgsource> XML)
+	CompressSource    string // zstd-compressed into the source column
 	PackedInfoData    string // optional packed_info_data payload (e.g. image id)
 	// RealSenderID optionally populates the WeChat 4.x real_sender_id column
 	// when IncludeRealSenderID is enabled.
@@ -588,7 +590,18 @@ func createMessageDB(path string, rows []MessageRow, opts SyntheticAccountOption
 			}
 			cols := `sort_seq, create_time, local_type, message_content, compress_content, status, source`
 			placeholders := `?,?,?,?,?,?,?`
-			args := []any{r.Seq, r.Time, typ, mc, cc, status, r.Source}
+			var sourceVal any = r.Source
+			if r.RawSource != nil {
+				sourceVal = r.RawSource
+			} else if r.CompressSource != "" {
+				z, err := zstdCompress(r.CompressSource)
+				if err != nil {
+					db.Close()
+					return err
+				}
+				sourceVal = z
+			}
+			args := []any{r.Seq, r.Time, typ, mc, cc, status, sourceVal}
 			if opts.IncludeRealSenderID {
 				cols += `, real_sender_id`
 				placeholders += `,?`

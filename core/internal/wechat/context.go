@@ -261,24 +261,41 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 // contextMessageFrom converts one decoded Message into the scrubbed
 // ContextMessage shape shared by task context backtraces and chat history.
 func (r *Reader) contextMessageFrom(ctx context.Context, talkerID string, isChatroom bool, m Message, isAnchor bool) ContextMessage {
+	isSystemNotice := m.Type == 10000 || m.Type == 10002
 	sender := strings.TrimSpace(m.Sender)
 	isSelf := m.IsSelf
-	if isSelf {
-		sender = "我"
-	} else if sender == "" && !isChatroom {
-		sender = talkerID
-	}
 	senderName := sender
-	if isSelf {
-		senderName = "我"
-	} else if sender != "" {
-		senderName = redact.Scrub(r.ResolveSenderDisplayName(ctx, talkerID, sender))
+	if isSystemNotice {
+		isSelf = false
+		sender = ""
+		senderName = "系统消息"
+	} else {
+		if isSelf {
+			sender = "我"
+		} else if sender == "" && !isChatroom {
+			sender = talkerID
+		}
+		senderName = sender
+		if isSelf {
+			senderName = "我"
+		} else if sender != "" {
+			senderName = redact.Scrub(r.ResolveSenderDisplayName(ctx, talkerID, sender))
+		}
 	}
 	iso := m.TimeISO
 	if iso == "" {
 		iso = epochISO(m.Time)
 	}
-	content := redact.Scrub(m.Content)
+	content := m.Content
+	if needsContentFormatting(m.Type, content) {
+		content = FormatWeChatMessageContent(m.Type, content, func(member string) string {
+			return r.ResolveSenderDisplayName(ctx, talkerID, strings.TrimSpace(member))
+		})
+	}
+	content = redact.Scrub(content)
+	if strings.Contains(strings.ToLower(content), "<sysmsg") {
+		content = "[系统消息]"
+	}
 	imageID := ""
 	if m.Type == 3 {
 		imageID = strings.TrimSpace(m.ImageID)
