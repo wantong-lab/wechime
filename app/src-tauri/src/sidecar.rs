@@ -106,12 +106,26 @@ impl SidecarState {
                         Err(_) => return,
                     };
                     match inner.child.as_mut() {
-                        Some(child) => matches!(child.try_wait(), Ok(Some(_))),
-                        None => true,
+                        Some(child) => match child.try_wait() {
+                            Ok(Some(_)) => {
+                                // Atomically drop the handle and ownership so a
+                                // reused PID can never be signalled on shutdown.
+                                inner.child = None;
+                                inner.spawned_by_us = false;
+                                inner.state = "stopped".to_string();
+                                inner.last_error = Some("core-daemon 启动后立即退出".into());
+                                true
+                            }
+                            Ok(None) => false,
+                            Err(_) => false,
+                        },
+                        None => {
+                            inner.spawned_by_us = false;
+                            true
+                        }
                     }
                 };
                 if exited {
-                    state.set_state("stopped", Some("core-daemon 启动后立即退出".into()));
                     return;
                 }
                 if socket_is_reachable(&socket) {
@@ -139,6 +153,7 @@ impl SidecarState {
             match child.try_wait() {
                 Ok(Some(status)) => {
                     inner.child = None;
+                    inner.spawned_by_us = false;
                     inner.state = "stopped".to_string();
                     inner.last_error = Some(format!("core-daemon 已退出（{status}）"));
                 }
@@ -149,6 +164,8 @@ impl SidecarState {
                 }
                 Err(_) => {}
             }
+        } else {
+            inner.spawned_by_us = false;
         }
         if socket_reachable {
             if inner.spawned_by_us {
@@ -168,12 +185,19 @@ impl SidecarState {
     }
 
     /// Stop a daemon we spawned ourselves. Never touches externally started ones.
-    /// Sends SIGTERM first so `core-daemon` can flush WAL and unlink `core.sock`,
-    /// falling back to SIGKILL after a bounded wait.
+    /// Clears ownership atomically, verifies the child is still alive before
+    /// signalling (never signals a reused PID), sends SIGTERM first so
+    /// `core-daemon` can flush WAL and unlink `core.sock`, and falls back to
+    /// SIGKILL after a bounded wait.
     pub fn stop(&self) {
         if let Ok(mut inner) = self.inner.lock() {
-            if inner.spawned_by_us {
-                if let Some(mut child) = inner.child.take() {
+            let owned = if inner.spawned_by_us { inner.child.take() } else { None };
+            inner.spawned_by_us = false;
+            inner.state = "stopped".to_string();
+            if let Some(mut child) = owned {
+                // Only signal when the OS confirms the child is still running.
+                let still_alive = matches!(child.try_wait(), Ok(None));
+                if still_alive {
                     #[cfg(unix)]
                     {
                         let pid = child.id().to_string();
@@ -207,8 +231,6 @@ impl SidecarState {
                     }
                 }
             }
-            inner.spawned_by_us = false;
-            inner.state = "stopped".to_string();
         }
     }
 }
@@ -331,5 +353,55 @@ mod tests {
         assert!(!candidates.is_empty());
         assert!(candidates.iter().any(|p| p.ends_with("core-daemon")));
         assert!(candidates.iter().any(|p| p.to_string_lossy().contains("core/bin/core-daemon")));
+    }
+
+    fn exited_child() -> Child {
+        let mut child = Command::new("/bin/sh")
+            .args(["-c", "exit 0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => return child,
+                _ if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+                _ => return child,
+            }
+        }
+    }
+
+    #[test]
+    fn label_reaps_early_exit_and_clears_ownership() {
+        let state = SidecarState::new();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.child = Some(exited_child());
+            inner.spawned_by_us = true;
+            inner.state = "running".to_string();
+        }
+        assert_eq!(state.label(false), "stopped");
+        let inner = state.inner.lock().unwrap();
+        assert!(inner.child.is_none());
+        assert!(!inner.spawned_by_us);
+        assert_eq!(inner.state, "stopped");
+    }
+
+    #[test]
+    fn stop_clears_flags_for_already_exited_child() {
+        let state = SidecarState::new();
+        {
+            let mut inner = state.inner.lock().unwrap();
+            inner.child = Some(exited_child());
+            inner.spawned_by_us = true;
+            inner.state = "running".to_string();
+        }
+        state.stop();
+        let inner = state.inner.lock().unwrap();
+        assert!(inner.child.is_none());
+        assert!(!inner.spawned_by_us);
+        assert_eq!(inner.state, "stopped");
     }
 }

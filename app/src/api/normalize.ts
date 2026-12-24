@@ -234,6 +234,8 @@ export function normalizeTask(rawInput: unknown): Task {
     urgency,
     sourceMsgSeq: nullableNum(pick(raw, 'source_msg_seq', 'sourceMsgSeq', 'source_seq', 'sourceSeq')),
     sourceTime: nullableScalar(pick(raw, 'source_time', 'sourceTime')),
+    sourceAccount: nullableStr(pick(raw, 'source_account', 'sourceAccount')),
+    deadlineDate: nullableStr(pick(raw, 'deadline_date', 'deadlineDate')),
     createdAt: normalizeIso(pick(raw, 'created_at', 'createdAt', 'created')),
     updatedAt: normalizeIso(pick(raw, 'updated_at', 'updatedAt', 'updated')),
     completedAt: normalizeIso(pick(raw, 'completed_at', 'completedAt', 'done_at', 'finished_at')),
@@ -254,8 +256,15 @@ export function normalizeTaskList(rawInput: unknown): TaskListResponse {
   const raw = asRecord(rawInput);
   const list = Array.isArray(raw.tasks) ? raw.tasks : Array.isArray(rawInput) ? rawInput : [];
   const tasks = list.map(normalizeTask).filter((task) => task.id !== '');
+  const doneTotalRaw = pick(raw, 'done_total', 'doneTotal');
+  const doneTotal =
+    doneTotalRaw === undefined || doneTotalRaw === null ? undefined : Math.max(0, Math.round(num(doneTotalRaw, 0)));
   if (raw.stats) {
-    return { tasks, stats: normalizeStats(raw.stats) };
+    return {
+      tasks,
+      stats: normalizeStats(raw.stats),
+      ...(doneTotal !== undefined ? { doneTotal } : {}),
+    };
   }
   const todo = tasks.filter((t) => t.status === 'todo').length;
   const high = tasks.filter((t) => t.status === 'todo' && t.priority === 'high').length;
@@ -263,6 +272,7 @@ export function normalizeTaskList(rawInput: unknown): TaskListResponse {
   return {
     tasks,
     stats: { todo, high, done, total: num(raw.total, tasks.length) },
+    ...(doneTotal !== undefined ? { doneTotal } : {}),
   };
 }
 
@@ -276,6 +286,7 @@ export function normalizeHealth(rawInput: unknown): HealthResponse {
     decryptedDbs: num(pick(raw, 'decrypted_dbs', 'decryptedDbs', 'decrypted'), 0),
     keysCount: num(pick(raw, 'keys_count', 'keysCount', 'keys'), 0),
     lastSync: normalizeIso(pick(raw, 'last_sync', 'lastSync')),
+    syncRunning: bool(pick(raw, 'sync_running', 'syncRunning'), false),
   };
 }
 
@@ -349,6 +360,18 @@ function cleanStringList(value: unknown): string[] {
 const SELF_ALIASES_MAX = 16;
 const SELF_ALIAS_MAX_RUNES = 32;
 const MENTION_ONLY_SESSIONS_MAX = 200;
+export const SELF_ROLE_PROFILE_MAX_RUNES = 300;
+
+/** Trim, collapse control characters and clamp to 300 Unicode runes. */
+export function normalizeSelfRoleProfile(value: unknown): string {
+  const text = str(value, '')
+    .replace(/\r\n?/g, '\n')
+    // eslint-disable-next-line no-control-regex
+    .replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F\u007F]/g, '')
+    .trim();
+  if (!text) return '';
+  return Array.from(text).slice(0, SELF_ROLE_PROFILE_MAX_RUNES).join('').trim();
+}
 
 function splitStringList(value: unknown): string[] {
   if (Array.isArray(value)) return value.map((item) => str(item, '').trim());
@@ -416,6 +439,7 @@ export function normalizeConfig(rawInput: unknown): CoreConfig {
       str(pick(raw, 'reminders_list_name', 'remindersListName'), '').trim().slice(0, 64) ||
       DEFAULT_REMINDERS_LIST_NAME,
     attachmentExtractEnabled: bool(pick(raw, 'attachment_extract_enabled', 'attachmentExtractEnabled'), true),
+    selfRoleProfile: normalizeSelfRoleProfile(pick(raw, 'self_role_profile', 'selfRoleProfile')),
   };
 }
 
@@ -426,10 +450,15 @@ function clampVisionImageLimit(value: unknown): number {
 
 export function normalizeBulkResult(rawInput: unknown): BulkTaskResult {
   const raw = asRecord(rawInput);
+  const rawIds = pick(raw, 'affected_ids', 'affectedIds');
+  const affectedIds = Array.isArray(rawIds)
+    ? rawIds.map((item) => str(item, '').trim()).filter((id) => id !== '')
+    : undefined;
   return {
     ok: bool(raw.ok, true),
-    affected: num(pick(raw, 'affected', 'count', 'updated', 'deleted'), 0),
+    affected: Math.max(0, Math.round(num(pick(raw, 'affected', 'count', 'updated', 'deleted'), 0))),
     action: str(raw.action, ''),
+    ...(affectedIds !== undefined ? { affectedIds } : {}),
   };
 }
 
@@ -684,10 +713,98 @@ export function normalizeSyncRun(rawInput: unknown): SyncRun {
     finishedAt: normalizeIso(pick(raw, 'finished_at', 'finishedAt', 'end_time', 'completed_at')),
     lookbackHours: nullableNum(pick(raw, 'lookback_hours', 'lookbackHours')),
     sessionsScanned: num(pick(raw, 'sessions_scanned', 'sessionsScanned', 'sessions'), 0),
-    messagesScanned: num(pick(raw, 'messages_scanned', 'messagesScanned', 'messages'), 0),
+    messagesScanned: num(pick(raw, 'messages_scanned', 'messagesScanned', 'messages', 'total_new_messages', 'totalNewMessages'), 0),
+    sessionsFailed: num(pick(raw, 'sessions_failed', 'sessionsFailed'), 0),
+    totalNewMessages: num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0),
     tasksCreated: num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0),
     tasksUpdated: num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0),
     error: nullableStr(pick(raw, 'error', 'error_message', 'last_error')),
+  };
+}
+
+export interface NormalizedSyncProgress {
+  runId: string;
+  phase: string;
+  sessionsDone: number;
+  sessionsTotal: number;
+  sessionsFailed: number;
+  tasksCreated: number;
+  totalNewMessages: number;
+  current: number;
+  total: number;
+  percent: number;
+  message: string;
+}
+
+/**
+ * Canonicalize SSE `sync.progress` payloads: `sessions_done`, `sessions_total`,
+ * `sessions_failed`, `tasks_created`, `total_new_messages` plus legacy
+ * `current` / `total` / `done` aliases.
+ */
+export function normalizeSyncProgress(rawInput: unknown): NormalizedSyncProgress {
+  const raw = asRecord(rawInput);
+  const sessionsDone = Math.max(0, Math.round(num(pick(raw, 'sessions_done', 'sessionsDone', 'current', 'done'), 0)));
+  const sessionsTotal = Math.max(0, Math.round(num(pick(raw, 'sessions_total', 'sessionsTotal', 'total'), 0)));
+  const sessionsFailed = Math.max(0, Math.round(num(pick(raw, 'sessions_failed', 'sessionsFailed'), 0)));
+  const tasksCreated = Math.max(0, Math.round(num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0)));
+  const totalNewMessages = Math.max(
+    0,
+    Math.round(num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0)),
+  );
+  let percent = nullableNum(pick(raw, 'percent', 'progress', 'pct'));
+  if (percent === null) {
+    percent = sessionsTotal > 0 ? Math.round((sessionsDone / sessionsTotal) * 100) : 0;
+  }
+  const phase = str(pick(raw, 'phase', 'stage'), 'working');
+  return {
+    runId: str(pick(raw, 'run_id', 'runId'), ''),
+    phase,
+    sessionsDone,
+    sessionsTotal,
+    sessionsFailed,
+    tasksCreated,
+    totalNewMessages,
+    current: sessionsDone,
+    total: sessionsTotal,
+    percent: Math.max(0, Math.min(100, Math.round(percent))),
+    message: str(pick(raw, 'message', 'detail'), ''),
+  };
+}
+
+export interface NormalizedSyncCompleted {
+  runId: string;
+  mode: string;
+  status: string;
+  sessionsScanned: number;
+  sessionsFailed: number;
+  totalNewMessages: number;
+  tasksCreated: number;
+  tasksUpdated: number;
+  error: string | null;
+  alertTasks: SyncAlertTask[];
+}
+
+/** Canonicalize SSE `sync.completed` payloads with legacy aliases. */
+export function normalizeSyncCompleted(rawInput: unknown): NormalizedSyncCompleted {
+  const raw = asRecord(rawInput);
+  const sessionsScanned = Math.max(
+    0,
+    Math.round(num(pick(raw, 'sessions_scanned', 'sessionsScanned', 'sessions_total', 'sessionsTotal', 'sessions_done', 'sessionsDone'), 0)),
+  );
+  return {
+    runId: str(pick(raw, 'run_id', 'runId'), ''),
+    mode: str(raw.mode, 'incremental'),
+    status: str(raw.status, 'completed').trim().toLowerCase(),
+    sessionsScanned,
+    sessionsFailed: Math.max(0, Math.round(num(pick(raw, 'sessions_failed', 'sessionsFailed'), 0))),
+    totalNewMessages: Math.max(
+      0,
+      Math.round(num(pick(raw, 'total_new_messages', 'totalNewMessages', 'messages_scanned', 'messagesScanned', 'messages'), 0)),
+    ),
+    tasksCreated: Math.max(0, Math.round(num(pick(raw, 'tasks_created', 'tasksCreated', 'created'), 0))),
+    tasksUpdated: Math.max(0, Math.round(num(pick(raw, 'tasks_updated', 'tasksUpdated', 'updated'), 0))),
+    error: nullableStr(pick(raw, 'error', 'error_message', 'last_error')),
+    alertTasks: normalizeAlertTasks(raw.alert_tasks ?? raw.alertTasks),
   };
 }
 
@@ -881,7 +998,7 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     socketPath: str(pick(raw, 'socketPath', 'socket_path'), ''),
     socketReachable: bool(pick(raw, 'socketReachable', 'socket_reachable'), false),
     sidecarState: str(pick(raw, 'sidecarState', 'sidecar_state'), 'unknown'),
-    appVersion: str(pick(raw, 'appVersion', 'app_version'), '0.1.0'),
+    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.7.0'),
     coreVersion: nullableStr(pick(raw, 'coreVersion', 'core_version')),
     home: nullableStr(pick(raw, 'home')),
   };

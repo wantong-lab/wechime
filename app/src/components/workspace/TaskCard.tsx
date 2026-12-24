@@ -156,7 +156,7 @@ export function TaskCard({
             <button
               type="button"
               className="qq-context-btn"
-              title={`查看这条待办对应的微信原话（只读）：${task.title}`}
+              title={`查看原话：${task.title}`}
               onClick={() => onViewContext(task)}
             >
               <Glyph name="chat" size={11} />
@@ -181,7 +181,7 @@ export function TaskCard({
             <button
               type="button"
               className="qq-card-action qq-card-action--noise"
-              title="误报？标记为非待办，并可屏蔽会话或添加降噪关键词"
+              title="标记为非待办"
               disabled={busy}
               onClick={() => onDismissNoise(task)}
             >

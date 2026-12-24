@@ -11,18 +11,15 @@ export function ConnectionBanner() {
   const connectionError = useAppStore((state) => state.connectionError);
   const previewToggleAllowed = useAppStore((state) => state.previewToggleAllowed);
   const offlineBannerDismissed = useAppStore((state) => state.offlineBannerDismissed);
-  const hostStatus = useAppStore((state) => state.hostStatus);
   const dismissOfflineBanner = useAppStore((state) => state.dismissOfflineBanner);
   const setPreviewMode = useAppStore((state) => state.setPreviewMode);
   const bootstrap = useAppStore((state) => state.bootstrap);
 
   if (providerMode === 'mock') {
     return (
-      <div className="qq-banner qq-banner--mock" role="status">
+      <div className="qq-banner qq-banner--mock qq-banner--compact" role="status" title="离线预览模式（Mock 数据），所有操作仅用于界面演示">
         <span className="qq-banner__badge">MOCK</span>
-        <span className="qq-banner__text">
-          离线预览模式（Mock 数据）· 未连接本地核心服务，所有操作仅用于界面演示
-        </span>
+        <span className="qq-banner__text">离线预览</span>
         {previewToggleAllowed ? (
           <div className="qq-banner__actions">
             <button type="button" className="qq-banner__btn" onClick={() => void setPreviewMode(false)}>
@@ -39,7 +36,7 @@ export function ConnectionBanner() {
   return (
     <div className="qq-banner qq-banner--offline" role="alert">
       <span className="qq-banner__badge">离线</span>
-      <span className="qq-banner__text" title={connectionError ?? hostStatus?.socketPath ?? undefined}>
+      <span className="qq-banner__text" title={connectionError ?? undefined}>
         {connectionError ?? '核心服务未连接，正在自动重连…'}
       </span>
       <div className="qq-banner__actions">

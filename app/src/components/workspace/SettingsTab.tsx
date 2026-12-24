@@ -1,28 +1,35 @@
-import { useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
-import { normalizeMentionOnlySessions, normalizeSelfAliases } from '../../api/normalize';
-import type { ConfigUpdate, ExtractStrictness, SyncRun } from '../../api/types';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  normalizeMentionOnlySessions,
+  normalizeSelfAliases,
+  normalizeSelfRoleProfile,
+} from '../../api/normalize';
+import type { ConfigUpdate, CoreConfig, ExtractStrictness, SyncRun } from '../../api/types';
 import { useAppStore, type SettingsSection } from '../../stores/appStore';
 import { Glyph, type GlyphName } from '../../themes/qq-2007/icons';
-
-const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: GlyphName; subtitle: string }> = [
-  { id: 'wechat', label: '微信数据', icon: 'database', subtitle: '本地只读快照解密 · 数据库与 V2 图片密钥' },
-  { id: 'ai', label: 'AI 引擎', icon: 'bot', subtitle: '模型后端 · 提取严格度与降噪 · 多模态识图' },
-  { id: 'sync', label: '同步与提醒', icon: 'sync', subtitle: '自动同步策略 · 会话过滤 · 通知与 Apple 提醒事项' },
-  { id: 'system', label: '系统与环境', icon: 'shield', subtitle: '0600 UDS 本地核心 · 运行状态与预览模式' },
-];
 import { formatDateTime, formatLatency, formatRelativeTime, maskWxid } from '../../utils/format';
 import {
   filterWechatSessions,
-  parseSessionList,
-  toggleIgnoreSession,
-  toggleWatchSession,
+  resolveSessionLabel,
+  sessionListHas,
+  toggleIgnoreSessionEntry,
+  toggleWatchSessionEntry,
+  uniqueSessionNames,
 } from '../../utils/sessions';
 import { useClock } from '../common/useClock';
+import { TagInput } from '../common/TagInput';
+
+const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: GlyphName }> = [
+  { id: 'wechat', label: '微信数据', icon: 'database' },
+  { id: 'ai', label: 'AI 引擎', icon: 'bot' },
+  { id: 'sync', label: '同步与提醒', icon: 'sync' },
+  { id: 'system', label: '系统与环境', icon: 'settings' },
+];
 
 const BACKENDS: Array<{ id: string; name: string; desc: string; defaultModel: string; defaultBaseUrl: string }> = [
   { id: 'ollama', name: 'Ollama', desc: '本地优先 · 无需 API Key', defaultModel: 'qwen2.5:14b', defaultBaseUrl: 'http://127.0.0.1:11434' },
   { id: 'deepseek', name: 'DeepSeek', desc: '云端高性价比 · 需 API Key', defaultModel: 'deepseek-chat', defaultBaseUrl: 'https://api.deepseek.com' },
-  { id: 'openai_compatible', name: 'OpenAI 兼容', desc: '自定义 /v1/chat/completions 服务', defaultModel: '', defaultBaseUrl: '' },
+  { id: 'openai_compatible', name: 'OpenAI 兼容', desc: '自定义兼容接口', defaultModel: '', defaultBaseUrl: '' },
 ];
 
 const DEFAULT_BASE_URLS = new Set(BACKENDS.map((item) => item.defaultBaseUrl).filter(Boolean));
@@ -32,9 +39,19 @@ const STRICTNESS_OPTIONS: Array<{ id: ExtractStrictness; label: string; hint: st
   { id: 'balanced', label: '标准（推荐）', hint: '在误报与遗漏之间保持平衡' },
   { id: 'relaxed', label: '宽松（少遗漏）', hint: '尽量保留可能的待办，适合低噪通知群' },
 ];
-const TIME_RE = /^([01]?\d|2[0-3]):[0-5]\d$/;
+const QUIET_HOURS: string[] = Array.from({ length: 24 }, (_, hour) => `${String(hour).padStart(2, '0')}:00`);
 const HEX_KEY_RE = /^[0-9a-fA-F]{64}$/;
 const DEFAULT_REMINDERS_LIST_NAME = '微信待办';
+const SELF_ALIASES_MAX = 16;
+const SELF_ALIAS_MAX_LENGTH = 32;
+const SELF_ROLE_PROFILE_MAX = 300;
+
+function snapWholeHour(value: string): string {
+  const match = /^(\d{1,2})/.exec(value.trim());
+  if (!match) return '00:00';
+  const hour = Math.max(0, Math.min(23, Number(match[1])));
+  return `${String(hour).padStart(2, '0')}:00`;
+}
 
 function sanitizeNumber(value: number, fallback: number, min: number, max: number): number {
   if (!Number.isFinite(value)) return fallback;
@@ -135,14 +152,16 @@ export function SettingsTab() {
   const [quietStart, setQuietStart] = useState('23:00');
   const [quietEnd, setQuietEnd] = useState('08:00');
   const [maxSessions, setMaxSessions] = useState(30);
-  const [watchText, setWatchText] = useState('');
-  const [ignoreText, setIgnoreText] = useState('');
+  const [watchSessions, setWatchSessions] = useState<string[]>([]);
+  const [ignoreSessions, setIgnoreSessions] = useState<string[]>([]);
   const [notificationsEnabled, setNotificationsEnabled] = useState(true);
   const [extractStrictness, setExtractStrictness] = useState<ExtractStrictness>('balanced');
   const [noiseKeywords, setNoiseKeywords] = useState<string[]>([]);
   const [noiseInput, setNoiseInput] = useState('');
-  const noiseComposingRef = useRef(false);
-  const [selfAliasesText, setSelfAliasesText] = useState('');
+  const [selfAliases, setSelfAliases] = useState<string[]>([]);
+  const [selfAliasInput, setSelfAliasInput] = useState('');
+  const [selfRoleProfile, setSelfRoleProfile] = useState('');
+  const roleComposingRef = useRef(false);
   const [mentionOnlySessions, setMentionOnlySessions] = useState<string[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState('');
   const [visionEnabled, setVisionEnabled] = useState(false);
@@ -165,40 +184,50 @@ export function SettingsTab() {
   const [imageKeyMessage, setImageKeyMessage] = useState<string | null>(null);
   const [imageKeySaving, setImageKeySaving] = useState(false);
 
+  const hydratedRef = useRef(false);
+  const dirtyRef = useRef(false);
+
+  function applyConfigToForm(cfg: CoreConfig): void {
+    setEnabled(cfg.enabled);
+    setBackend(cfg.backend);
+    setModel(cfg.model);
+    setBaseUrl(cfg.baseUrl);
+    setIntervalMinutes(cfg.intervalMinutes);
+    setQuietStart(snapWholeHour(cfg.quietHoursStart));
+    setQuietEnd(snapWholeHour(cfg.quietHoursEnd));
+    setMaxSessions(cfg.maxSessions);
+    setWatchSessions([...(cfg.watchSessions ?? [])]);
+    setIgnoreSessions([...(cfg.ignoreSessions ?? [])]);
+    setNotificationsEnabled(cfg.notificationsEnabled);
+    setExtractStrictness(cfg.extractStrictness ?? 'balanced');
+    setNoiseKeywords([...(cfg.noiseKeywords ?? [])]);
+    setNoiseInput('');
+    setSelfAliases([...(cfg.selfAliases ?? [])]);
+    setSelfAliasInput('');
+    setSelfRoleProfile(cfg.selfRoleProfile ?? '');
+    setMentionOnlySessions([...(cfg.mentionOnlySessions ?? [])]);
+    setApiKeyInput('');
+    setVisionEnabled(cfg.visionEnabled ?? false);
+    setVisionModel(cfg.visionModel ?? '');
+    setVisionMaxImagesPerSync(cfg.visionMaxImagesPerSync ?? 6);
+    setRemindersEnabled(cfg.remindersEnabled ?? false);
+    setRemindersListName(cfg.remindersListName || DEFAULT_REMINDERS_LIST_NAME);
+    setAttachmentExtractEnabled(cfg.attachmentExtractEnabled ?? true);
+  }
+
   useEffect(() => {
     if (!config) return;
-    setEnabled(config.enabled);
-    setBackend(config.backend);
-    setModel(config.model);
-    setBaseUrl(config.baseUrl);
-    setIntervalMinutes(config.intervalMinutes);
-    setQuietStart(config.quietHoursStart);
-    setQuietEnd(config.quietHoursEnd);
-    setMaxSessions(config.maxSessions);
-    setWatchText(config.watchSessions.join('\n'));
-    setIgnoreText(config.ignoreSessions.join('\n'));
-    setNotificationsEnabled(config.notificationsEnabled);
-    setExtractStrictness(config.extractStrictness ?? 'balanced');
-    setNoiseKeywords([...(config.noiseKeywords ?? [])]);
-    setNoiseInput('');
-    setSelfAliasesText((config.selfAliases ?? []).join('\n'));
-    setMentionOnlySessions([...(config.mentionOnlySessions ?? [])]);
-    setApiKeyInput('');
-    setVisionEnabled(config.visionEnabled ?? false);
-    setVisionModel(config.visionModel ?? '');
-    setVisionMaxImagesPerSync(config.visionMaxImagesPerSync ?? 6);
-    setRemindersEnabled(config.remindersEnabled ?? false);
-    setRemindersListName(config.remindersListName || DEFAULT_REMINDERS_LIST_NAME);
-    setAttachmentExtractEnabled(config.attachmentExtractEnabled ?? true);
+    // Preserve unsaved form edits when a background config refresh supplies a new object.
+    if (hydratedRef.current && dirtyRef.current) return;
+    applyConfigToForm(config);
+    hydratedRef.current = true;
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [config]);
 
   useEffect(() => {
     void refreshWechatSessions({ limit: 80 });
   }, [refreshWechatSessions]);
 
-  const watchList = useMemo(() => parseSessionList(watchText), [watchText]);
-  const ignoreList = useMemo(() => parseSessionList(ignoreText), [ignoreText]);
-  const selfAliasList = useMemo(() => normalizeSelfAliases(selfAliasesText), [selfAliasesText]);
   const mentionOnlyList = useMemo(() => normalizeMentionOnlySessions(mentionOnlySessions), [mentionOnlySessions]);
   const wechatSessionNames = useMemo(() => {
     const names = new Map<string, string>();
@@ -221,16 +250,17 @@ export function SettingsTab() {
       model.trim() !== config.model ||
       baseUrl.trim() !== config.baseUrl ||
       intervalMinutes !== config.intervalMinutes ||
-      quietStart !== config.quietHoursStart ||
-      quietEnd !== config.quietHoursEnd ||
+      snapWholeHour(quietStart) !== snapWholeHour(config.quietHoursStart) ||
+      snapWholeHour(quietEnd) !== snapWholeHour(config.quietHoursEnd) ||
       maxSessions !== config.maxSessions ||
-      !sameList(watchList, config.watchSessions) ||
-      !sameList(ignoreList, config.ignoreSessions) ||
+      !sameList(watchSessions, config.watchSessions) ||
+      !sameList(ignoreSessions, config.ignoreSessions) ||
       notificationsEnabled !== config.notificationsEnabled ||
       extractStrictness !== (config.extractStrictness ?? 'balanced') ||
       !sameList(noiseKeywords, config.noiseKeywords ?? []) ||
-      !sameList(selfAliasList, config.selfAliases ?? []) ||
+      !sameList(selfAliases, config.selfAliases ?? []) ||
       !sameList(mentionOnlyList, config.mentionOnlySessions ?? []) ||
+      selfRoleProfile.trim() !== (config.selfRoleProfile ?? '') ||
       visionEnabled !== (config.visionEnabled ?? false) ||
       visionModel.trim() !== (config.visionModel ?? '') ||
       visionMaxImagesPerSync !== (config.visionMaxImagesPerSync ?? 6) ||
@@ -249,13 +279,14 @@ export function SettingsTab() {
     quietStart,
     quietEnd,
     maxSessions,
-    watchList,
-    ignoreList,
+    watchSessions,
+    ignoreSessions,
     notificationsEnabled,
     extractStrictness,
     noiseKeywords,
-    selfAliasList,
+    selfAliases,
     mentionOnlyList,
+    selfRoleProfile,
     visionEnabled,
     visionModel,
     visionMaxImagesPerSync,
@@ -264,18 +295,18 @@ export function SettingsTab() {
     attachmentExtractEnabled,
     apiKeyInput,
   ]);
+  dirtyRef.current = dirty;
 
-  const applySessionLists = (next: { watch: string[]; ignore: string[] }): void => {
-    setWatchText(next.watch.join('\n'));
-    setIgnoreText(next.ignore.join('\n'));
-  };
-
-  const handleToggleWatchSession = (name: string): void => {
-    applySessionLists(toggleWatchSession(watchList, ignoreList, name));
+  const handleToggleWatchSession = (name: string, talker?: string): void => {
+    const next = toggleWatchSessionEntry(watchSessions, ignoreSessions, talker, name);
+    setWatchSessions(next.watch);
+    setIgnoreSessions(next.ignore);
   };
 
   const handleToggleIgnoreSession = (name: string, talker?: string): void => {
-    applySessionLists(toggleIgnoreSession(watchList, ignoreList, name));
+    const next = toggleIgnoreSessionEntry(watchSessions, ignoreSessions, talker, name);
+    setWatchSessions(next.watch);
+    setIgnoreSessions(next.ignore);
     if (talker) {
       setMentionOnlySessions((current) =>
         current.includes(talker) ? normalizeMentionOnlySessions(current.filter((item) => item !== talker)) : current,
@@ -291,25 +322,23 @@ export function SettingsTab() {
       return;
     }
     setMentionOnlySessions(normalizeMentionOnlySessions([...mentionOnlyList, target]));
-    // Mutual exclusion with ignoreSessions: enabling 仅 @我 clears the
-    // session from the ignore list by both its exact talker and display name.
+    // Mutual exclusion with ignoreSessions: enabling 仅 @我 clears the session
+    // from the ignore list by both its exact talker and display name.
     const displayName = name.trim();
-    const nextIgnore = ignoreList.filter((item) => item !== target && item !== displayName);
-    if (nextIgnore.length !== ignoreList.length) {
-      applySessionLists({ watch: watchList, ignore: nextIgnore });
-    }
+    const nextIgnore = ignoreSessions.filter((item) => item !== target && item !== displayName);
+    if (nextIgnore.length !== ignoreSessions.length) setIgnoreSessions(nextIgnore);
   };
 
   const handleRemoveMentionOnly = (talker: string): void => {
     setMentionOnlySessions((current) => normalizeMentionOnlySessions(current.filter((item) => item !== talker)));
   };
 
-  const handleRemoveWatch = (name: string): void => {
-    applySessionLists({ watch: watchList.filter((item) => item !== name), ignore: ignoreList });
+  const handleRemoveWatch = (entry: string): void => {
+    setWatchSessions((current) => current.filter((item) => item !== entry));
   };
 
-  const handleRemoveIgnore = (name: string): void => {
-    applySessionLists({ watch: watchList, ignore: ignoreList.filter((item) => item !== name) });
+  const handleRemoveIgnore = (entry: string): void => {
+    setIgnoreSessions((current) => current.filter((item) => item !== entry));
   };
 
   const handleBackendChange = (next: string): void => {
@@ -321,8 +350,8 @@ export function SettingsTab() {
     if (!previousModel || DEFAULT_MODELS.has(previousModel)) setModel(nextPreset?.defaultModel ?? '');
   };
 
-  const handleAddNoiseKeyword = (): void => {
-    const value = noiseInput.trim();
+  const handleAddNoiseKeyword = (raw: string): void => {
+    const value = raw.trim();
     if (!value) return;
     setNoiseKeywords((current) => (current.includes(value) ? current : [...current, value]));
     setNoiseInput('');
@@ -332,20 +361,27 @@ export function SettingsTab() {
     setNoiseKeywords((current) => current.filter((item) => item !== keyword));
   };
 
-  const handleNoiseInputKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (noiseComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Enter') {
-      event.preventDefault();
-      handleAddNoiseKeyword();
+  const handleAddSelfAlias = (raw: string): void => {
+    const alias = Array.from(raw).slice(0, SELF_ALIAS_MAX_LENGTH).join('').trim();
+    if (!alias) return;
+    if (selfAliases.includes(alias)) {
+      setSelfAliasInput('');
+      return;
     }
+    if (selfAliases.length >= SELF_ALIASES_MAX) {
+      pushToast('warn', '称呼数量已达上限');
+      return;
+    }
+    setSelfAliases((current) => [...current, alias]);
+    setSelfAliasInput('');
+  };
+
+  const handleRemoveSelfAlias = (alias: string): void => {
+    setSelfAliases((current) => current.filter((item) => item !== alias));
   };
 
   const handleSaveConfig = async (): Promise<void> => {
     setFormError(null);
-    if (!TIME_RE.test(quietStart.trim()) || !TIME_RE.test(quietEnd.trim())) {
-      setFormError('免打扰时间格式应为 HH:MM，例如 23:00 与 08:00');
-      return;
-    }
     if (!Number.isFinite(intervalMinutes) || intervalMinutes < 1) {
       setFormError('同步间隔必须大于等于 1 分钟');
       return;
@@ -354,8 +390,8 @@ export function SettingsTab() {
       setFormError('单次最多扫描会话数必须大于等于 1');
       return;
     }
-    const safeIgnore = ignoreList;
-    const safeWatch = watchList.filter((name) => !safeIgnore.includes(name));
+    const safeIgnore = uniqueSessionNames(ignoreSessions);
+    const safeWatch = uniqueSessionNames(watchSessions).filter((entry) => !safeIgnore.includes(entry));
     const safeRemindersListName = remindersListName.trim().slice(0, 64) || DEFAULT_REMINDERS_LIST_NAME;
     const update: ConfigUpdate = {
       enabled,
@@ -363,16 +399,17 @@ export function SettingsTab() {
       model: model.trim(),
       base_url: baseUrl.trim(),
       interval_minutes: sanitizeNumber(intervalMinutes, 15, 1, 1440),
-      quiet_hours_start: quietStart.trim(),
-      quiet_hours_end: quietEnd.trim(),
+      quiet_hours_start: snapWholeHour(quietStart),
+      quiet_hours_end: snapWholeHour(quietEnd),
       max_sessions: sanitizeNumber(maxSessions, 30, 1, 200),
       watch_sessions: safeWatch,
       ignore_sessions: safeIgnore,
       notifications_enabled: notificationsEnabled,
       extract_strictness: extractStrictness,
       noise_keywords: noiseKeywords,
-      selfAliases: selfAliasList,
+      selfAliases: normalizeSelfAliases(selfAliases),
       mentionOnlySessions: mentionOnlyList,
+      selfRoleProfile: normalizeSelfRoleProfile(selfRoleProfile),
       vision_enabled: visionEnabled,
       vision_model: visionModel.trim(),
       vision_max_images_per_sync: sanitizeNumber(visionMaxImagesPerSync, 6, 1, 20),
@@ -384,6 +421,7 @@ export function SettingsTab() {
     if (key) update.api_key = key;
     const saved = await saveConfig(update);
     if (saved) {
+      applyConfigToForm(saved);
       setApiKeyInput('');
       setFormError(null);
     }
@@ -442,13 +480,18 @@ export function SettingsTab() {
   };
 
   const handleTestLlm = async (): Promise<void> => {
-    if (dirty) pushToast('info', '提示：测试使用已保存的配置，本次修改尚未保存');
+    if (dirty) return;
     await testLlm();
   };
 
   const handleSyncReminders = async (): Promise<void> => {
     const listName = remindersListName.trim().slice(0, 64) || config?.remindersListName || DEFAULT_REMINDERS_LIST_NAME;
     await syncReminders({ force: true, listName });
+  };
+
+  const handleReset = (): void => {
+    if (config) applyConfigToForm(config);
+    setFormError(null);
   };
 
   const sortedRuns = useMemo(() => {
@@ -460,29 +503,24 @@ export function SettingsTab() {
   }, [syncRuns]);
 
   const apiKeyPlaceholder = config?.apiKeySet
-    ? `已保存${config.apiKeyMasked ? ` ${config.apiKeyMasked}` : ''} · 留空表示不修改`
+    ? `已保存${config.apiKeyMasked ? ` ${config.apiKeyMasked}` : ''} · 留空不修改`
     : backend === 'ollama'
-      ? 'Ollama 无需 API Key（可选）'
-      : 'sk-…（仅写入 macOS 钥匙串）';
+      ? 'Ollama 可留空'
+      : 'sk-…';
 
-  const activeSectionMeta = SETTINGS_SECTIONS.find((item) => item.id === settingsSection) ?? SETTINGS_SECTIONS[0]!;
-  const showFooter = settingsSection === 'ai' || settingsSection === 'sync' || dirty;
+  const showFooter = dirty || Boolean(formError) || savingConfig;
 
   return (
     <section className="qq-settings" aria-label="系统设置">
       <header className="qq-paper__subhead">
         <div className="qq-paper__title-wrap">
           <span className="qq-paper__title-icon" aria-hidden="true">
-            <Glyph name={activeSectionMeta.icon} size={17} />
+            <Glyph name="settings" size={17} />
           </span>
-          <h1 className="qq-paper__title">{activeSectionMeta.label}</h1>
-          <span className="qq-paper__title-sep qq-settings__sep" aria-hidden="true">
-            ·
-          </span>
-          <span className="qq-paper__crumb qq-settings__crumb">{activeSectionMeta.subtitle}</span>
+          <h1 className="qq-paper__title">系统设置</h1>
         </div>
         <div className="qq-paper__actions">
-          <button type="button" className="qq-btn qq-btn--ghost qq-btn--sm" onClick={() => void refreshAll()} title="重新读取健康状态、配置与同步记录">
+          <button type="button" className="qq-btn qq-btn--ghost qq-btn--sm" onClick={() => void refreshAll()} title="刷新状态">
             <Glyph name="refresh" size={13} />
             <span>刷新状态</span>
           </button>
@@ -513,7 +551,7 @@ export function SettingsTab() {
         {!connected && providerMode === 'live' ? (
           <div className="qq-banner qq-banner--offline qq-banner--inline" role="alert">
             <span className="qq-banner__badge">离线</span>
-            <span className="qq-banner__text">{connectionError ?? '核心服务未连接，部分设置暂时无法读取。'}</span>
+            <span className="qq-banner__text">{connectionError ?? '核心服务未连接。'}</span>
           </div>
         ) : null}
 
@@ -525,15 +563,8 @@ export function SettingsTab() {
               <span className="qq-card__icon">
                 <Glyph name="database" size={17} />
               </span>
-              <div>
-                <h2 className="qq-card__title">微信本地数据库（只读）</h2>
-                <p className="qq-card__sub">复制到临时快照后只读解密；绝不修改微信文件、绝不发送消息</p>
-              </div>
+              <h2 className="qq-card__title">微信本地数据库</h2>
             </div>
-            <span className="qq-pill-tag qq-pill-tag--safe">
-              <Glyph name="shield" size={12} />
-              安全只读
-            </span>
           </header>
           <div className="qq-card__body">
             <dl className="qq-info-grid">
@@ -544,7 +575,7 @@ export function SettingsTab() {
               <div>
                 <dt>微信状态</dt>
                 <dd className={wechat?.wechatReady || health?.wechatReady ? 'ok' : 'warn'}>
-                  {wechat?.wechatReady || health?.wechatReady ? '就绪 · 可读取' : '未就绪'}
+                  {wechat?.wechatReady || health?.wechatReady ? '就绪' : '未就绪'}
                 </dd>
               </div>
               <div>
@@ -567,8 +598,7 @@ export function SettingsTab() {
               <details className="qq-key-details">
                 <summary className="qq-key-details__summary">
                   <Glyph name="key" size={12} />
-                  <span>查看 {wechat.keys.length} 把数据库密钥掩码明细</span>
-                  <span className="qq-key-details__hint">点击展开 / 收起</span>
+                  <span>数据库密钥（{wechat.keys.length}）</span>
                 </summary>
                 <div className="qq-key-table" role="table" aria-label="已保存的数据库密钥（预览）">
                   <div className="qq-key-table__row qq-key-table__row--head" role="row">
@@ -592,7 +622,7 @@ export function SettingsTab() {
             <details className="qq-key-details">
               <summary className="qq-key-details__summary">
                 <Glyph name="key" size={12} />
-                <span className="qq-image-key-summary__label">微信 4.x V2 图片密钥（可选 · 用于查看原图与识图）</span>
+                <span className="qq-image-key-summary__label">V2 图片密钥</span>
                 <span className={`qq-image-key-status${wechat?.imageKeySet ? ' is-set' : ''}`}>
                   {wechat?.imageKeySet
                     ? `已存钥匙串${wechat.imageKeyMasked ? ` · ${wechat.imageKeyMasked}` : ''}`
@@ -601,7 +631,7 @@ export function SettingsTab() {
               </summary>
               <div className="qq-image-key-panel">
                 <div className="qq-field">
-                  <label htmlFor="wx-image-key">V2 图片密钥（仅写入 macOS 钥匙串，不回显）</label>
+                  <label htmlFor="wx-image-key">V2 图片密钥</label>
                   <input
                     id="wx-image-key"
                     className="qq-input qq-input--mono"
@@ -612,7 +642,7 @@ export function SettingsTab() {
                       setImageKeyError(null);
                       setImageKeyMessage(null);
                     }}
-                    placeholder="粘贴微信 4.x V2 图片 AES 密钥（仅写入钥匙串，不回显）"
+                    placeholder="粘贴 V2 图片密钥"
                     autoComplete="off"
                     spellCheck={false}
                     maxLength={256}
@@ -624,10 +654,10 @@ export function SettingsTab() {
                     className="qq-btn qq-btn--primary qq-btn--sm"
                     disabled={imageKeySaving}
                     onClick={() => void handleAutoDeriveImageKey()}
-                    title="离线只读自动识别 V2 图片密钥，无需 sudo 或 root"
+                    title="自动识别 V2 图片密钥"
                   >
                     <Glyph name="sparkle" size={12} />
-                    <span>{imageKeySaving ? '识别中…' : '自动识别（免 sudo）'}</span>
+                    <span>{imageKeySaving ? '识别中…' : '自动识别'}</span>
                   </button>
                   <button
                     type="button"
@@ -658,12 +688,7 @@ export function SettingsTab() {
                   <p className="qq-form-success" role="status">
                     {imageKeyMessage}
                   </p>
-                ) : (
-                  <p className="qq-form-hint">
-                    密钥会先对照本机 V2 .dat 样本校验，通过后仅保存到 macOS 钥匙串；界面与日志只显示掩码。
-                    {wechat?.attachDirPresent === false ? ' 未检测到本机微信附件目录，将仅保存密钥。' : ''}
-                  </p>
-                )}
+                ) : null}
               </div>
             </details>
 
@@ -704,7 +729,7 @@ export function SettingsTab() {
                     type="password"
                     value={keyHex}
                     onChange={(event) => setKeyHex(event.target.value)}
-                    placeholder="粘贴 64 位 hex 密钥（仅写入 macOS 钥匙串，不回显）"
+                    placeholder="粘贴 64 位十六进制密钥"
                     autoComplete="off"
                     spellCheck={false}
                     maxLength={128}
@@ -744,9 +769,7 @@ export function SettingsTab() {
                   <p className="qq-form-error" role="alert">
                     {keyError}
                   </p>
-                ) : (
-                  <p className="qq-form-hint">密钥会先对照数据库第 1 页做 HMAC 校验，通过后保存到 macOS 钥匙串；界面与日志只显示掩码。</p>
-                )}
+                ) : null}
               </div>
             ) : null}
           </div>
@@ -761,15 +784,12 @@ export function SettingsTab() {
               <span className="qq-card__icon">
                 <Glyph name="bot" size={17} />
               </span>
-              <div>
-                <h2 className="qq-card__title">AI 模型与提取配置</h2>
-                <p className="qq-card__sub">统一支持本地 Ollama、DeepSeek 与任意 OpenAI 兼容接口</p>
-              </div>
+              <h2 className="qq-card__title">AI 模型与提取配置</h2>
             </div>
             {config?.apiKeySet ? (
               <span className="qq-pill-tag qq-pill-tag--ok">
                 <Glyph name="lock" size={11} />
-                API Key 已存钥匙串
+                API Key 已保存
               </span>
             ) : (
               <span className="qq-pill-tag">未保存 API Key</span>
@@ -822,7 +842,7 @@ export function SettingsTab() {
                 />
               </div>
               <div className="qq-field qq-field--full">
-                <label htmlFor="llm-api-key">API Key {backend === 'ollama' ? '（Ollama 可留空）' : ''}</label>
+                <label htmlFor="llm-api-key">API Key{backend === 'ollama' ? '（Ollama 可留空）' : ''}</label>
                 <input
                   id="llm-api-key"
                   className="qq-input qq-input--mono"
@@ -834,16 +854,20 @@ export function SettingsTab() {
                   spellCheck={false}
                   maxLength={256}
                 />
-                <p className="qq-form-hint">API Key 仅通过 PUT /v1/config 写入 macOS 钥匙串；GET 仅返回掩码，不会回显明文。</p>
               </div>
             </div>
 
             <div className="qq-card__actions">
-              <button type="button" className="qq-btn" disabled={testingLlm} onClick={() => void handleTestLlm()}>
+              <button
+                type="button"
+                className="qq-btn"
+                disabled={testingLlm || dirty}
+                title={dirty ? '请先保存配置' : '测试 AI 引擎连接'}
+                onClick={() => void handleTestLlm()}
+              >
                 <Glyph name="sparkle" size={14} />
                 <span>{testingLlm ? '测试中…' : '测试连接'}</span>
               </button>
-              <span className="qq-form-hint qq-form-hint--inline">测试使用已保存的配置；修改后请点击下方「保存配置」。</span>
             </div>
 
             {llmTest ? (
@@ -864,7 +888,6 @@ export function SettingsTab() {
                     <Glyph name="sparkle" size={13} />
                     AI 提取严格度
                   </strong>
-                  <span className="qq-form-hint">控制 AI 从微信群消息中识别待办时的保守程度</span>
                 </div>
                 <div className="qq-seg qq-seg--strictness" role="radiogroup" aria-label="提取严格度">
                   {STRICTNESS_OPTIONS.map((option) => {
@@ -889,70 +912,85 @@ export function SettingsTab() {
               <div className="qq-extract-box__row qq-extract-box__row--stack">
                 <div className="qq-extract-box__label">
                   <strong>自定义降噪关键词</strong>
-                  <span className="qq-form-hint">消息包含这些关键词时不再自动提取为待办；输入后按回车添加</span>
                 </div>
-                <div className="qq-keyword-editor">
-                  <div className="qq-chips qq-chips--keywords" aria-label="自定义降噪关键词">
-                    {noiseKeywords.length > 0 ? (
-                      noiseKeywords.map((keyword) => (
-                        <span key={keyword} className="qq-chip qq-chip--keyword">
-                          <span className="qq-chip__name">{keyword}</span>
-                          <button
-                            type="button"
-                            className="qq-chip__remove"
-                            aria-label={`移除关键词：${keyword}`}
-                            title={`移除关键词：${keyword}`}
-                            onClick={() => handleRemoveNoiseKeyword(keyword)}
-                          >
-                            ×
-                          </button>
-                        </span>
-                      ))
-                    ) : (
-                      <span className="qq-form-hint">尚未设置降噪关键词（如：打卡 / 接龙）。</span>
-                    )}
-                  </div>
-                  <input
-                    className="qq-input qq-keyword-input"
-                    type="text"
-                    value={noiseInput}
-                    onChange={(event) => setNoiseInput(event.target.value)}
-                    onKeyDown={handleNoiseInputKeyDown}
-                    onCompositionStart={() => {
-                      noiseComposingRef.current = true;
-                    }}
-                    onCompositionEnd={() => {
-                      noiseComposingRef.current = false;
-                    }}
-                    placeholder="添加降噪关键词，如：打卡 / 接龙，回车添加"
-                    aria-label="添加降噪关键词"
-                    maxLength={40}
-                    autoComplete="off"
-                    spellCheck={false}
-                  />
-                </div>
+                <TagInput
+                  values={noiseKeywords}
+                  input={noiseInput}
+                  onInputChange={setNoiseInput}
+                  onAdd={handleAddNoiseKeyword}
+                  onRemove={handleRemoveNoiseKeyword}
+                  placeholder="添加降噪关键词，按回车确认"
+                  ariaLabel="添加降噪关键词"
+                  listAriaLabel="自定义降噪关键词"
+                  chipClass="qq-chip--keyword"
+                  removeLabelPrefix="移除关键词："
+                  maxLength={40}
+                />
               </div>
             </div>
 
             <div className="qq-extract-box qq-self-alias-box">
               <div className="qq-extract-box__row qq-extract-box__row--stack">
                 <div className="qq-extract-box__label">
-                  <label className="qq-self-alias-label" htmlFor="llm-self-aliases">
+                  <strong>
                     <Glyph name="chat" size={13} />
                     我的自定义称呼
+                  </strong>
+                </div>
+                <TagInput
+                  values={selfAliases}
+                  input={selfAliasInput}
+                  onInputChange={setSelfAliasInput}
+                  onAdd={handleAddSelfAlias}
+                  onRemove={handleRemoveSelfAlias}
+                  placeholder="例如：蒋工, 小蒋（按回车添加）"
+                  ariaLabel="我的自定义称呼"
+                  listAriaLabel="我的自定义称呼"
+                  chipClass="qq-chip--alias"
+                  removeLabelPrefix="移除称呼："
+                  maxLength={SELF_ALIAS_MAX_LENGTH}
+                  maxCount={SELF_ALIASES_MAX}
+                  capPlaceholder="已达上限"
+                />
+              </div>
+            </div>
+
+            <div className="qq-extract-box qq-role-profile-box">
+              <div className="qq-extract-box__row qq-extract-box__row--stack">
+                <div className="qq-extract-box__label">
+                  <label className="qq-self-alias-label" htmlFor="llm-role-profile">
+                    <Glyph name="manual" size={13} />
+                    我的角色与工作视角
                   </label>
-                  <span className="qq-form-hint">用于群聊识别未 @ 的点名，优先于微信昵称自动合并；仅本地生效。</span>
                 </div>
                 <textarea
-                  id="llm-self-aliases"
-                  className="qq-input qq-textarea qq-self-alias-input"
-                  rows={2}
-                  value={selfAliasesText}
-                  onChange={(event) => setSelfAliasesText(event.target.value)}
-                  placeholder="例如：蒋工, 小蒋（逗号或换行分隔，最多 16 个）"
+                  id="llm-role-profile"
+                  className="qq-input qq-textarea qq-role-profile-input"
+                  rows={3}
+                  value={selfRoleProfile}
+                  onChange={(event) => setSelfRoleProfile(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (
+                      event.key === 'Enter' &&
+                      (event.nativeEvent.isComposing || event.keyCode === 229 || roleComposingRef.current)
+                    ) {
+                      event.preventDefault();
+                    }
+                  }}
+                  onCompositionStart={() => {
+                    roleComposingRef.current = true;
+                  }}
+                  onCompositionEnd={() => {
+                    roleComposingRef.current = false;
+                  }}
+                  placeholder="例如：安全售后工程师，负责客户设备维保续期、告警排查与策略放通"
+                  maxLength={SELF_ROLE_PROFILE_MAX}
                   autoComplete="off"
                   spellCheck={false}
                 />
+                <span className="qq-form-counter" aria-label="字数统计">
+                  {Array.from(selfRoleProfile).length}/{SELF_ROLE_PROFILE_MAX}
+                </span>
               </div>
             </div>
 
@@ -961,9 +999,8 @@ export function SettingsTab() {
                 <div className="qq-extract-box__label">
                   <strong>
                     <Glyph name="sparkle" size={13} />
-                    多模态识图提待办（实验性 · 默认关闭）
+                    多模态识图提待办
                   </strong>
-                  <span className="qq-form-hint">开启后同步时自动识别微信群日程/会议截图（需模型支持多模态视觉）</span>
                 </div>
                 <label className="qq-inline-switch">
                   <span>启用识图提取</span>
@@ -973,19 +1010,19 @@ export function SettingsTab() {
               {visionEnabled ? (
                 <div className="qq-form-grid qq-vision-box__grid">
                   <div className="qq-field">
-                    <label htmlFor="llm-vision-model">识图模型（可选，留空复用主模型）</label>
+                    <label htmlFor="llm-vision-model">识图模型</label>
                     <input
                       id="llm-vision-model"
                       className="qq-input"
                       type="text"
                       value={visionModel}
                       onChange={(event) => setVisionModel(event.target.value)}
-                      placeholder="如 qwen2.5vl:7b / gpt-4o-mini"
+                      placeholder="留空复用主模型"
                       spellCheck={false}
                     />
                   </div>
                   <div className="qq-field">
-                    <label htmlFor="llm-vision-max">单次同步最多识图数（1–20）</label>
+                    <label htmlFor="llm-vision-max">单次同步最多识图数</label>
                     <input
                       id="llm-vision-max"
                       className="qq-input"
@@ -1005,14 +1042,11 @@ export function SettingsTab() {
                 <div className="qq-extract-box__label">
                   <strong>
                     <Glyph name="file" size={13} />
-                    附件正文抽取（DOCX / XLSX / 文本 PDF）
+                    附件正文抽取
                   </strong>
-                  <span className="qq-form-hint">
-                    自动从本机微信已下载的 Word / Excel / 文本 PDF 附件中抽取关键摘要与截止时间（单文件 ≤ 8 MiB，纯本地只读；加密或扫描 PDF 自动跳过）
-                  </span>
                 </div>
                 <label className="qq-inline-switch">
-                  <span>启用附件抽取</span>
+                  <span>启用附件正文抽取</span>
                   <Switch
                     checked={attachmentExtractEnabled}
                     onChange={setAttachmentExtractEnabled}
@@ -1032,12 +1066,9 @@ export function SettingsTab() {
           <header className="qq-card__head">
             <div className="qq-card__title-group">
               <span className="qq-card__icon">
-                <Glyph name="rescan" size={17} />
+                <Glyph name="lookback" size={17} />
               </span>
-              <div>
-                <h2 className="qq-card__title">同步策略</h2>
-                <p className="qq-card__sub">后台按间隔增量同步；免打扰时段静默跳过；仅扫描指定会话白名单</p>
-              </div>
+              <h2 className="qq-card__title">同步策略</h2>
             </div>
             <label className="qq-inline-switch">
               <span>启用自动同步</span>
@@ -1045,7 +1076,7 @@ export function SettingsTab() {
             </label>
           </header>
           <div className="qq-card__body">
-            <div className="qq-form-grid qq-form-grid--3">
+            <div className="qq-form-grid qq-form-grid--2">
               <div className="qq-field">
                 <label htmlFor="sync-interval">同步间隔（分钟）</label>
                 <input
@@ -1060,11 +1091,33 @@ export function SettingsTab() {
               </div>
               <div className="qq-field">
                 <label htmlFor="sync-quiet-start">免打扰开始</label>
-                <input id="sync-quiet-start" className="qq-input" type="time" value={quietStart} onChange={(event) => setQuietStart(event.target.value)} />
+                <select
+                  id="sync-quiet-start"
+                  className="qq-input"
+                  value={quietStart}
+                  onChange={(event) => setQuietStart(event.target.value)}
+                >
+                  {QUIET_HOURS.map((hour) => (
+                    <option key={hour} value={hour}>
+                      {hour}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="qq-field">
                 <label htmlFor="sync-quiet-end">免打扰结束</label>
-                <input id="sync-quiet-end" className="qq-input" type="time" value={quietEnd} onChange={(event) => setQuietEnd(event.target.value)} />
+                <select
+                  id="sync-quiet-end"
+                  className="qq-input"
+                  value={quietEnd}
+                  onChange={(event) => setQuietEnd(event.target.value)}
+                >
+                  {QUIET_HOURS.map((hour) => (
+                    <option key={hour} value={hour}>
+                      {hour}
+                    </option>
+                  ))}
+                </select>
               </div>
               <div className="qq-field">
                 <label htmlFor="sync-max-sessions">单次最多扫描会话数</label>
@@ -1078,96 +1131,78 @@ export function SettingsTab() {
                   onChange={(event) => setMaxSessions(Number(event.target.value))}
                 />
               </div>
-              <div className="qq-field qq-field--span2">
-                <label htmlFor="sync-watch">监听会话白名单（每行一个群名 / 会话名）</label>
-                <textarea
-                  id="sync-watch"
-                  className="qq-input qq-textarea"
-                  rows={3}
-                  value={watchText}
-                  onChange={(event) => setWatchText(event.target.value)}
-                  placeholder="留空表示自动选择最近活跃会话；每行一个群名，如：项目交付群"
-                  spellCheck={false}
-                />
-              </div>
-              <div className="qq-field qq-field--full">
-                <label htmlFor="sync-ignore">忽略会话黑名单（每行一个群名 / 会话名）</label>
-                <textarea
-                  id="sync-ignore"
-                  className="qq-input qq-textarea"
-                  rows={2}
-                  value={ignoreText}
-                  onChange={(event) => setIgnoreText(event.target.value)}
-                  placeholder="黑名单会话不会参与同步与提醒；每行一个群名，如：家庭群"
-                  spellCheck={false}
-                />
-              </div>
             </div>
 
             <div className="qq-chip-row">
-              <div className="qq-chips-label">已关注会话（白名单）· {watchList.length}</div>
-              {watchList.length > 0 ? (
+              <div className="qq-chips-label">已关注会话 · {watchSessions.length}</div>
+              {watchSessions.length > 0 ? (
                 <div className="qq-chips" aria-label="已关注会话">
-                  {watchList.map((name) => (
-                    <span key={name} className="qq-chip qq-chip--watch">
-                      <span className="qq-chip__name">{name}</span>
-                      <button
-                        type="button"
-                        className="qq-chip__remove"
-                        aria-label={`移除关注：${name}`}
-                        title={`移除关注：${name}`}
-                        onClick={() => handleRemoveWatch(name)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
+                  {watchSessions.map((entry) => {
+                    const displayName = resolveSessionLabel(entry, wechatSessionNames);
+                    return (
+                      <span key={entry} className="qq-chip qq-chip--watch" data-watch-talker={entry}>
+                        <span className="qq-chip__name" title={displayName}>
+                          {displayName}
+                        </span>
+                        <button
+                          type="button"
+                          className="qq-chip__remove"
+                          aria-label={`移除关注：${displayName}`}
+                          title={`移除关注：${displayName}`}
+                          onClick={() => handleRemoveWatch(entry)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
-              ) : (
-                <span className="qq-form-hint">尚未关注任何会话；留空表示自动扫描最近活跃会话。</span>
-              )}
+              ) : null}
             </div>
 
             <div className="qq-chip-row">
-              <div className="qq-chips-label">已屏蔽会话（黑名单）· {ignoreList.length}</div>
-              {ignoreList.length > 0 ? (
+              <div className="qq-chips-label">已屏蔽会话 · {ignoreSessions.length}</div>
+              {ignoreSessions.length > 0 ? (
                 <div className="qq-chips" aria-label="已屏蔽会话">
-                  {ignoreList.map((name) => (
-                    <span key={name} className="qq-chip qq-chip--ignore">
-                      <span className="qq-chip__name">{name}</span>
-                      <button
-                        type="button"
-                        className="qq-chip__remove"
-                        aria-label={`取消屏蔽：${name}`}
-                        title={`取消屏蔽：${name}`}
-                        onClick={() => handleRemoveIgnore(name)}
-                      >
-                        ×
-                      </button>
-                    </span>
-                  ))}
+                  {ignoreSessions.map((entry) => {
+                    const displayName = resolveSessionLabel(entry, wechatSessionNames);
+                    return (
+                      <span key={entry} className="qq-chip qq-chip--ignore" data-ignore-talker={entry}>
+                        <span className="qq-chip__name" title={displayName}>
+                          {displayName}
+                        </span>
+                        <button
+                          type="button"
+                          className="qq-chip__remove"
+                          aria-label={`取消屏蔽：${displayName}`}
+                          title={`取消屏蔽：${displayName}`}
+                          onClick={() => handleRemoveIgnore(entry)}
+                        >
+                          ×
+                        </button>
+                      </span>
+                    );
+                  })}
                 </div>
-              ) : (
-                <span className="qq-form-hint">尚未屏蔽任何会话。</span>
-              )}
+              ) : null}
             </div>
 
             <div className="qq-chip-row qq-chip-row--mention">
-              <div className="qq-chips-label">仅响应 @我 / 我参与的群聊（{mentionOnlyList.length}）</div>
+              <div className="qq-chips-label">仅 @我 群聊 · {mentionOnlyList.length}</div>
               {mentionOnlyList.length > 0 ? (
-                <div className="qq-chips" aria-label="仅响应 @我 / 我参与的群聊">
+                <div className="qq-chips" aria-label="仅 @我 群聊">
                   {mentionOnlyList.map((talker) => {
                     const displayName = wechatSessionNames.get(talker) ?? talker;
                     return (
                       <span key={talker} className="qq-chip qq-chip--mention" data-mention-talker={talker}>
-                        <span className="qq-chip__name" title={`${displayName} · ${talker}`}>
+                        <span className="qq-chip__name" title={displayName}>
                           {displayName}
                         </span>
                         <button
                           type="button"
                           className="qq-chip__remove"
                           aria-label={`移除仅 @我：${displayName}`}
-                          title={`移除仅 @我：${displayName}（${talker}）`}
+                          title={`移除仅 @我：${displayName}`}
                           onClick={() => handleRemoveMentionOnly(talker)}
                         >
                           ×
@@ -1176,12 +1211,7 @@ export function SettingsTab() {
                     );
                   })}
                 </div>
-              ) : (
-                <span className="qq-form-hint">尚未设置仅 @我 的群聊；在下方会话列表点击群聊行的「仅 @我」即可开启。</span>
-              )}
-              <p className="qq-form-hint">
-                多厂商大项目群推荐开启：仅当群内 @我、@所有人、我发言或命中自定义称呼时才提炼新待办。
-              </p>
+              ) : null}
             </div>
 
             <div className="qq-session-picker" aria-label="从微信会话选择">
@@ -1189,14 +1219,13 @@ export function SettingsTab() {
                 <div className="qq-session-picker__title">
                   <Glyph name="wechat" size={15} />
                   <strong>从微信会话选择</strong>
-                  <span>一键加入关注白名单或屏蔽黑名单，保存后生效</span>
                 </div>
                 <button
                   type="button"
                   className="qq-btn qq-btn--ghost qq-btn--sm"
                   disabled={sessionsLoading}
                   onClick={() => void refreshWechatSessions({ limit: 80 })}
-                  title="重新读取微信会话列表（GET /v1/wechat/sessions?limit=80）"
+                  title="刷新微信会话列表"
                 >
                   <Glyph name="refresh" size={12} className={sessionsLoading ? 'qq-spin' : undefined} />
                   <span>{sessionsLoading ? '读取中…' : '刷新会话'}</span>
@@ -1210,7 +1239,7 @@ export function SettingsTab() {
                     className="qq-search__input"
                     value={sessionQuery}
                     onChange={(event) => setSessionQuery(event.target.value)}
-                    placeholder="搜索会话 / 群名 / talker…"
+                    placeholder="搜索会话或群名"
                     aria-label="搜索微信会话"
                     spellCheck={false}
                   />
@@ -1234,9 +1263,7 @@ export function SettingsTab() {
                   </button>
                 </div>
               ) : !sessionsAvailable ? (
-                <div className="qq-session-picker__state">
-                  暂不可读取微信会话：请先完成只读解密，或确认微信数据库已就绪。
-                </div>
+                <div className="qq-session-picker__state">暂无可读取的微信会话。</div>
               ) : visibleSessions.length === 0 ? (
                 <div className="qq-session-picker__state">
                   {wechatSessions.length === 0 ? '没有可显示的微信会话' : '当前筛选下没有匹配的会话'}
@@ -1245,8 +1272,8 @@ export function SettingsTab() {
                 <div className="qq-session-list" role="list" aria-label="微信会话列表">
                   {visibleSessions.map((session) => {
                     const name = session.name || session.talker;
-                    const watching = watchList.includes(name);
-                    const ignoring = ignoreList.includes(name);
+                    const watching = sessionListHas(watchSessions, session.talker, name);
+                    const ignoring = sessionListHas(ignoreSessions, session.talker, name);
                     const mentionOnly = session.isGroup && session.talker !== '' && mentionOnlyList.includes(session.talker);
                     return (
                       <div
@@ -1260,7 +1287,7 @@ export function SettingsTab() {
                           {session.isGroup ? '群' : '友'}
                         </span>
                         <span className="qq-session-row__main">
-                          <span className="qq-session-row__name" title={session.name || session.talker}>
+                          <span className="qq-session-row__name" title={name}>
                             {name}
                           </span>
                           <span className="qq-session-row__meta">
@@ -1275,7 +1302,6 @@ export function SettingsTab() {
                             {session.lastTimeIso ? (
                               <span className="qq-session-row__time">{formatRelativeTime(session.lastTimeIso, now)}</span>
                             ) : null}
-                            {session.talker ? <span className="qq-session-row__talker">{session.talker}</span> : null}
                           </span>
                         </span>
                         <span className="qq-session-row__actions">
@@ -1284,9 +1310,9 @@ export function SettingsTab() {
                             className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--watch${watching ? ' is-active' : ''}`}
                             aria-pressed={watching}
                             title={watching ? `取消关注：${name}` : `关注会话：${name}`}
-                            onClick={() => handleToggleWatchSession(name)}
+                            onClick={() => handleToggleWatchSession(name, session.talker)}
                           >
-                            + 关注
+                            {watching ? '已关注' : '+ 关注'}
                           </button>
                           <button
                             type="button"
@@ -1302,11 +1328,7 @@ export function SettingsTab() {
                               type="button"
                               className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--mention${mentionOnly ? ' is-active' : ''}`}
                               aria-pressed={mentionOnly}
-                              title={
-                                mentionOnly
-                                  ? `关闭仅 @我：${name}`
-                                  : `仅 @我：仅在群内 @我 / @所有人 / 我发言或命中自定义称呼时提炼（${name}）`
-                              }
+                              title={mentionOnly ? `关闭仅 @我：${name}` : `仅 @我：${name}`}
                               onClick={() => handleToggleMentionOnlySession(session.talker, name)}
                             >
                               仅 @我
@@ -1324,45 +1346,33 @@ export function SettingsTab() {
               <div className="qq-notify-row__text">
                 <strong>
                   <Glyph name="sparkle" size={13} />
-                  系统通知（macOS 原生）
+                  系统通知
                 </strong>
-                <p className="qq-form-hint">
-                  同步发现高优 / 临期微信待办时只发送 1 条系统通知，同一任务本次会话仅提醒一次。全局快捷键 ⌘⇧T 显示 / 隐藏置顶浮窗。
-                </p>
               </div>
               <div className="qq-notify-row__actions">
-                <label className="qq-inline-switch">
-                  <span>{notificationsEnabled ? '已开启' : '已关闭'}</span>
-                  <Switch checked={notificationsEnabled} onChange={setNotificationsEnabled} label="系统通知" />
-                </label>
+                <Switch checked={notificationsEnabled} onChange={setNotificationsEnabled} label="系统通知" />
                 <button
                   type="button"
                   className="qq-btn qq-btn--sm"
                   disabled={sendingTestNotification}
                   onClick={() => void sendTestNotification()}
-                  title="立即发送一条 macOS 系统通知，验证通知权限"
+                  title="发送测试通知"
                 >
                   <Glyph name="sparkle" size={12} />
-                  <span>{sendingTestNotification ? '发送中…' : '测试系统通知'}</span>
+                  <span>{sendingTestNotification ? '发送中…' : '测试通知'}</span>
                 </button>
               </div>
             </div>
 
-            <div className="qq-notify-row qq-reminders-panel" aria-label="Apple 提醒事项单向同步">
+            <div className="qq-notify-row qq-reminders-panel" aria-label="Apple 提醒事项同步">
               <div className="qq-notify-row__text">
                 <strong>
                   <Glyph name="calendar" size={13} />
-                  Apple 提醒事项单向同步（经 iCloud 同步 iPhone）
+                  Apple 提醒事项同步
                 </strong>
-                <p className="qq-form-hint">
-                  仅单向写入本机 Apple 提醒事项，经 iCloud 自动同步到 iPhone / Apple Watch，不开放任何网络端口。
-                </p>
               </div>
               <div className="qq-notify-row__actions">
-                <label className="qq-inline-switch">
-                  <span>{remindersEnabled ? '已开启' : '已关闭'}</span>
-                  <Switch checked={remindersEnabled} onChange={setRemindersEnabled} label="Apple 提醒事项单向同步" />
-                </label>
+                <Switch checked={remindersEnabled} onChange={setRemindersEnabled} label="Apple 提醒事项单向同步" />
               </div>
               <div className="qq-reminders-row">
                 <div className="qq-field qq-reminders-row__field">
@@ -1384,7 +1394,7 @@ export function SettingsTab() {
                   className="qq-btn qq-btn--sm qq-reminders-row__sync"
                   disabled={syncingReminders}
                   onClick={() => void handleSyncReminders()}
-                  title="立即将当前待办单向同步到本机 Apple 提醒事项"
+                  title="同步到 Apple 提醒事项"
                 >
                   <Glyph name="sync" size={12} className={syncingReminders ? 'qq-spin' : undefined} />
                   <span>{syncingReminders ? '同步中…' : '立即同步到提醒事项'}</span>
@@ -1401,10 +1411,7 @@ export function SettingsTab() {
               <span className="qq-card__icon">
                 <Glyph name="sync" size={17} />
               </span>
-              <div>
-                <h2 className="qq-card__title">同步记录</h2>
-                <p className="qq-card__sub">手动触发增量同步或补扫最近 3 小时消息</p>
-              </div>
+              <h2 className="qq-card__title">同步记录</h2>
             </div>
             <div className="qq-card__actions-right">
               <button type="button" className="qq-btn qq-btn--primary" disabled={syncing} onClick={() => void runSync('incremental')}>
@@ -1412,7 +1419,7 @@ export function SettingsTab() {
                 <span>{syncing ? '同步中…' : '立即同步'}</span>
               </button>
               <button type="button" className="qq-btn" disabled={syncing} onClick={() => void runSync('rescan', 3)}>
-                <Glyph name="rescan" size={14} />
+                <Glyph name="lookback" size={14} />
                 <span>补扫 3h</span>
               </button>
             </div>
@@ -1438,7 +1445,7 @@ export function SettingsTab() {
             </div>
 
             {sortedRuns.length === 0 ? (
-              <p className="qq-empty-line">暂无同步记录，点击右上角「立即同步」开始第一次同步。</p>
+              <p className="qq-empty-line">暂无同步记录</p>
             ) : (
               <ul className="qq-runs">
                 {sortedRuns.slice(0, 12).map((run) => {
@@ -1479,12 +1486,9 @@ export function SettingsTab() {
           <header className="qq-card__head">
             <div className="qq-card__title-group">
               <span className="qq-card__icon">
-                <Glyph name="shield" size={17} />
+                <Glyph name="settings" size={17} />
               </span>
-              <div>
-                <h2 className="qq-card__title">运行环境与数据源</h2>
-                <p className="qq-card__sub">Rust 薄壳通过 0600 Unix Domain Socket 访问本地 Go 核心；不开放任何 TCP 端口</p>
-              </div>
+              <h2 className="qq-card__title">运行环境</h2>
             </div>
             <span className={`qq-pill-tag${providerMode === 'mock' ? ' qq-pill-tag--mock' : connected ? ' qq-pill-tag--ok' : ' qq-pill-tag--warn'}`}>
               {providerMode === 'mock' ? 'Mock 离线预览' : connected ? '实时核心' : '核心离线'}
@@ -1494,31 +1498,30 @@ export function SettingsTab() {
             <dl className="qq-info-grid qq-info-grid--wide">
               <div>
                 <dt>数据源</dt>
-                <dd>{providerMode === 'mock' ? '内置 Mock 适配器（仅演示，不读取微信）' : 'Go 核心守护进程（真实微信本地数据）'}</dd>
+                <dd>{providerMode === 'mock' ? '内置 Mock 预览数据' : '本地核心服务'}</dd>
               </div>
               <div>
-                <dt>UDS 套接字</dt>
-                <dd className="qq-mono">{hostStatus?.socketPath || '~/Library/Application Support/wx-todo-studio/core.sock'}</dd>
-              </div>
-              <div>
-                <dt>Sidecar 状态</dt>
-                <dd>{hostStatus?.sidecarState ?? (providerMode === 'mock' ? 'mock' : '检测中…')}</dd>
+                <dt>核心状态</dt>
+                <dd className={providerMode === 'mock' ? undefined : connected ? 'ok' : 'warn'}>
+                  {providerMode === 'mock' ? '预览模式' : connected ? '在线' : '离线'}
+                </dd>
               </div>
               <div>
                 <dt>版本</dt>
                 <dd>
-                  App v{hostStatus?.appVersion ?? '0.1.0'}
+                  App v{hostStatus?.appVersion ?? '1.7.0'}
                   {hostStatus?.coreVersion ? ` · Core v${hostStatus.coreVersion}` : ''}
                 </dd>
+              </div>
+              <div>
+                <dt>最近同步</dt>
+                <dd>{health?.lastSync ? formatDateTime(health.lastSync) : '尚未同步'}</dd>
               </div>
             </dl>
 
             {previewToggleAllowed ? (
               <div className="qq-preview-row">
-                <div>
-                  <strong>开发预览模式（Mock 数据）</strong>
-                  <p className="qq-form-hint">开启后使用内置模拟数据，便于在核心服务未启动时调试界面；所有改动仅保存在本地浏览器存储。</p>
-                </div>
+                <strong>Mock 预览模式</strong>
                 <label className="qq-inline-switch">
                   <span>{providerMode === 'mock' ? '已开启' : '已关闭'}</span>
                   <Switch
@@ -1528,22 +1531,11 @@ export function SettingsTab() {
                   />
                 </label>
               </div>
-            ) : (
-              <p className="qq-form-hint">
-                {providerMode === 'mock'
-                  ? '当前构建已强制启用 Mock 预览（VITE_MOCK_CORE=1 或浏览器预览环境）。'
-                  : '当前为实时模式：若核心服务未启动，界面会保持离线提示并自动重连，不会崩溃。'}
-              </p>
-            )}
-            {health?.version ? <p className="qq-form-hint">核心版本：{health.version} · 最近同步：{health.lastSync ? formatDateTime(health.lastSync) : '尚未同步'}</p> : null}
+            ) : null}
+            {health?.version ? <p className="qq-form-hint">核心版本：{health.version}</p> : null}
           </div>
         </section>
         ) : null}
-
-        <p className="qq-settings__footnote">
-          <Glyph name="shield" size={12} />
-          所有数据仅在本机处理；不会上传聊天内容，密钥仅保存在 macOS 钥匙串。
-        </p>
       </div>
 
       {showFooter ? (
@@ -1553,52 +1545,17 @@ export function SettingsTab() {
             <p className="qq-form-error qq-settings__footer-error" role="alert">
               {formError}
             </p>
+          ) : dirty ? (
+            <strong className="qq-dirty-flag">● 有未保存的修改</strong>
           ) : (
             <span className="qq-form-hint qq-form-hint--inline">
-              {config ? (
-                dirty ? (
-                  <strong className="qq-dirty-flag">● 有未保存的修改</strong>
-                ) : (
-                  '当前配置已与核心同步'
-                )
-              ) : (
-                '配置尚未加载'
-              )}
+              {config ? '当前配置已同步' : '配置尚未加载'}
             </span>
           )}
         </div>
         <div className="qq-card__actions-right">
           {dirty && config ? (
-            <button
-              type="button"
-              className="qq-btn qq-btn--ghost"
-              onClick={() => {
-                setEnabled(config.enabled);
-                setBackend(config.backend);
-                setModel(config.model);
-                setBaseUrl(config.baseUrl);
-                setIntervalMinutes(config.intervalMinutes);
-                setQuietStart(config.quietHoursStart);
-                setQuietEnd(config.quietHoursEnd);
-                setMaxSessions(config.maxSessions);
-                setWatchText(config.watchSessions.join('\n'));
-                setIgnoreText(config.ignoreSessions.join('\n'));
-                setNotificationsEnabled(config.notificationsEnabled);
-                setExtractStrictness(config.extractStrictness ?? 'balanced');
-                setNoiseKeywords([...(config.noiseKeywords ?? [])]);
-                setNoiseInput('');
-                setSelfAliasesText((config.selfAliases ?? []).join('\n'));
-                setMentionOnlySessions([...(config.mentionOnlySessions ?? [])]);
-                setApiKeyInput('');
-                setVisionEnabled(config.visionEnabled ?? false);
-                setVisionModel(config.visionModel ?? '');
-                setVisionMaxImagesPerSync(config.visionMaxImagesPerSync ?? 6);
-                setRemindersEnabled(config.remindersEnabled ?? false);
-                setRemindersListName(config.remindersListName || DEFAULT_REMINDERS_LIST_NAME);
-                setAttachmentExtractEnabled(config.attachmentExtractEnabled ?? true);
-                setFormError(null);
-              }}
-            >
+            <button type="button" className="qq-btn qq-btn--ghost" onClick={handleReset}>
               还原修改
             </button>
           ) : null}

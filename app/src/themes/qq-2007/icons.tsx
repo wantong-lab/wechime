@@ -5,7 +5,7 @@ export type GlyphName =
   | 'new'
   | 'tasks'
   | 'sync'
-  | 'rescan'
+  | 'lookback'
   | 'settings'
   | 'float'
   | 'pill'
@@ -117,16 +117,16 @@ export function Glyph({ name, size = 18, className }: GlyphProps) {
           <ellipse cx="9.2" cy="6.9" rx="3.4" ry="1.5" fill="#ffffff" opacity="0.32" />
         </svg>
       );
-    case 'rescan':
+    case 'lookback':
       return (
         <svg {...common}>
           <defs>
-            <linearGradient id="qq-g-rescan" x1="0" y1="0" x2="0" y2="1">
+            <linearGradient id="qq-g-lookback" x1="0" y1="0" x2="0" y2="1">
               <stop offset="0" stopColor="#fff7dd" />
               <stop offset="1" stopColor="#ffd371" />
             </linearGradient>
           </defs>
-          <circle cx="12" cy="12" r="9.2" fill="url(#qq-g-rescan)" stroke="#c38a1f" strokeWidth="1.1" />
+          <circle cx="12" cy="12" r="9.2" fill="url(#qq-g-lookback)" stroke="#c38a1f" strokeWidth="1.1" />
           <circle cx="12" cy="12" r="6.6" fill="#fffdf5" stroke="#e2b250" strokeWidth="1" />
           <path d="M12 8.1v4.2l2.8 1.7" fill="none" stroke="#2a72cf" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
           <path d="M18.5 4.6l.4 3.4-3.3-.5" fill="none" stroke="#2a72cf" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />

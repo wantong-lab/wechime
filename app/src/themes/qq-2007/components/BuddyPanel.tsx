@@ -46,9 +46,6 @@ export const RetroBuddyPanel = function RetroBuddyPanel({
           <EmblemIcon size={15} />
         </span>
         <span className="qq-buddy__header-title">小蓝助手</span>
-        <span className="qq-buddy__header-lock" title="安全只读 · 本地运行">
-          <Glyph name="lock" size={13} />
-        </span>
       </div>
 
       <div className="qq-buddy__scroll">
@@ -108,7 +105,7 @@ export const RetroBuddyPanel = function RetroBuddyPanel({
             </div>
             <div className="qq-radar-list__row">
               <dt>微信状态</dt>
-              <dd className={wechatReady ? 'ok' : 'warn'}>{wechatReady ? '只读就绪' : '未就绪'}</dd>
+              <dd className={wechatReady ? 'ok' : 'warn'}>{wechatReady ? '已就绪' : '未就绪'}</dd>
             </div>
             <div className="qq-radar-list__row">
               <dt>AI 引擎</dt>
@@ -140,11 +137,6 @@ export const RetroBuddyPanel = function RetroBuddyPanel({
             </div>
           </div>
         </section>
-
-        <div className="qq-buddy__foot">
-          <Glyph name="shield" size={12} />
-          <span>安全只读 · 本地运行 · 数据不出本机</span>
-        </div>
       </div>
     </aside>
   );

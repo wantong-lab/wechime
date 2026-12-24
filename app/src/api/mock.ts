@@ -5,6 +5,7 @@ import {
   normalizeConfig,
   normalizeMentionOnlySessions,
   normalizeSelfAliases,
+  normalizeSelfRoleProfile,
   normalizeTask,
 } from './normalize';
 import type {
@@ -250,7 +251,7 @@ function defaultConfig(): CoreConfig {
     quietHoursStart: '23:00',
     quietHoursEnd: '08:00',
     maxSessions: 30,
-    watchSessions: ['研究生通知群', '项目交付群', '实验室周会群'],
+    watchSessions: ['123456@chatroom', '234567@chatroom', '345678@chatroom'],
     ignoreSessions: [],
     selfAliases: [],
     mentionOnlySessions: [],
@@ -265,6 +266,7 @@ function defaultConfig(): CoreConfig {
     remindersEnabled: false,
     remindersListName: DEFAULT_REMINDERS_LIST_NAME,
     attachmentExtractEnabled: true,
+    selfRoleProfile: '',
   };
 }
 
@@ -290,6 +292,12 @@ const MOCK_SESSION_SEEDS: Array<{ talker: string; name: string; isGroup: boolean
   { talker: 'wxid_chen', name: '陈经理', isGroup: false, unread: 0, minutesAgo: 420 },
   { talker: '678901@chatroom', name: '开题答辩筹备组', isGroup: true, unread: 0, minutesAgo: 610 },
 ];
+
+function talkerForChatName(name: string | null | undefined): string | null {
+  const target = (name ?? '').trim();
+  if (!target) return null;
+  return MOCK_SESSION_SEEDS.find((session) => session.name === target)?.talker ?? null;
+}
 
 const BEFORE_CONTEXT_LINES = [
   '大家上午好，同步一下本周的安排。',
@@ -1359,12 +1367,13 @@ export class MockCoreClient implements CoreClient {
     await this.simulate();
     return {
       ok: true,
-      version: '0.1.0-mock',
+      version: '1.7.0-mock',
       wechatReady: true,
       accountWxid: 'wxid_dm****mock',
       decryptedDbs: this.decryptedDbs,
       keysCount: this.keyCount,
       lastSync: this.lastSync,
+      syncRunning: this.syncing,
     };
   }
 
@@ -1378,7 +1387,8 @@ export class MockCoreClient implements CoreClient {
       result = filterTasks(result, { ...DEFAULT_TASK_FILTER, q: params.q }, this.now());
     }
     result = sortTasks(result, params.sort ?? 'smart', this.now());
-    return { tasks: clone(result), stats: computeStats(this.tasks) };
+    const doneTotal = this.tasks.filter((task) => task.status === 'done').length;
+    return { tasks: clone(result), stats: computeStats(this.tasks), doneTotal };
   }
 
   async createTask(input: CreateTaskInput): Promise<Task> {
@@ -1481,18 +1491,19 @@ export class MockCoreClient implements CoreClient {
       seen.add(id);
       unique.push(id);
     }
-    if (unique.length === 0) return { ok: true, affected: 0, action };
+    if (unique.length === 0) return { ok: true, affected: 0, action, affectedIds: [] };
     const target = new Set(unique);
     const now = this.now();
-    let affected = 0;
+    const affectedIds: string[] = [];
     if (action === 'delete') {
-      const before = this.tasks.length;
+      for (const task of this.tasks) {
+        if (target.has(task.id)) affectedIds.push(task.id);
+      }
       this.tasks = this.tasks.filter((task) => !target.has(task.id));
-      affected = before - this.tasks.length;
     } else {
       this.tasks = this.tasks.map((task) => {
         if (!target.has(task.id)) return task;
-        affected += 1;
+        affectedIds.push(task.id);
         return {
           ...task,
           status: action,
@@ -1501,11 +1512,12 @@ export class MockCoreClient implements CoreClient {
         };
       });
     }
+    const affected = affectedIds.length;
     if (affected > 0) {
       this.save();
       this.emit('task.changed', { action: 'bulk', bulk: action, ids: unique, affected });
     }
-    return { ok: true, affected, action };
+    return { ok: true, affected, action, affectedIds };
   }
 
   async dismissTask(id: string, input: DismissTaskInput = {}): Promise<DismissTaskResult> {
@@ -1520,12 +1532,16 @@ export class MockCoreClient implements CoreClient {
     const nextConfig: CoreConfig = { ...this.config };
     if (input.mute_chat && task.chatName) {
       mutedChat = task.chatName;
-      if (!nextConfig.ignoreSessions.includes(task.chatName)) {
-        nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, task.chatName]);
+      const talker = talkerForChatName(task.chatName);
+      const ignoreKey = talker ?? task.chatName;
+      if (!nextConfig.ignoreSessions.includes(ignoreKey)) {
+        nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, ignoreKey]);
         configChanged = true;
       }
-      if (nextConfig.watchSessions.includes(task.chatName)) {
-        nextConfig.watchSessions = nextConfig.watchSessions.filter((name) => name !== task.chatName);
+      const watchKeys = new Set([ignoreKey, task.chatName]);
+      const nextWatch = nextConfig.watchSessions.filter((entry) => !watchKeys.has(entry));
+      if (nextWatch.length !== nextConfig.watchSessions.length) {
+        nextConfig.watchSessions = nextWatch;
         configChanged = true;
       }
     }
@@ -1559,7 +1575,8 @@ export class MockCoreClient implements CoreClient {
     const senderName = snapshot.source_sender?.trim() || null;
     const talker =
       snapshot.source_talker?.trim() || (platform === 'wechat' && chatName ? `mock_chat_${chatName}` : null);
-    const createdAt = iso(parseRestoreTime(snapshot.source_time, now));
+    const createdInput = snapshot.created_at ?? snapshot.source_time;
+    const createdAt = iso(parseRestoreTime(createdInput, now));
     const sourceMsgSeq =
       typeof snapshot.source_msg_seq === 'number' && Number.isFinite(snapshot.source_msg_seq)
         ? snapshot.source_msg_seq
@@ -1567,9 +1584,17 @@ export class MockCoreClient implements CoreClient {
     const sourceTime =
       typeof snapshot.source_time === 'number' && Number.isFinite(snapshot.source_time)
         ? snapshot.source_time
-        : typeof snapshot.source_time === 'string' && snapshot.source_time.trim() !== ''
-          ? snapshot.source_time.trim()
-          : null;
+        : null;
+    const completedAt =
+      status === 'done'
+        ? iso(
+            typeof snapshot.completed_at === 'number' && Number.isFinite(snapshot.completed_at) && snapshot.completed_at > 0
+              ? parseRestoreTime(snapshot.completed_at, now)
+              : now,
+          )
+        : null;
+    const sourceAccount = snapshot.source_account?.trim() || null;
+    const deadlineDate = snapshot.deadline_date?.trim() || null;
     const task: Task = {
       id: `tsk_mock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       title,
@@ -1587,9 +1612,11 @@ export class MockCoreClient implements CoreClient {
       urgency: status === 'done' ? 'normal' : fields.urgency,
       sourceMsgSeq,
       sourceTime,
+      sourceAccount,
+      deadlineDate,
       createdAt,
       updatedAt: iso(now),
-      completedAt: status === 'done' ? iso(now) : null,
+      completedAt,
     };
     this.tasks = [task, ...this.tasks];
     this.save();
@@ -1643,6 +1670,11 @@ export class MockCoreClient implements CoreClient {
           runId,
           phase: step.phase,
           message: step.message,
+          sessions_done: Math.round(step.fraction * step.total),
+          sessions_total: step.total,
+          sessions_failed: 0,
+          tasks_created: 0,
+          total_new_messages: 0,
           current: Math.round(step.fraction * step.total),
           total: step.total,
           percent: Math.round(step.fraction * 100),
@@ -1660,7 +1692,17 @@ export class MockCoreClient implements CoreClient {
       const created = this.maybeAddSyncedTask();
       const sessions = request.mode === 'rescan' ? 8 : 5;
       const messages = request.mode === 'rescan' ? 152 : 37;
-      const completed: SyncRun = { ...run, status: 'completed', finishedAt, sessionsScanned: sessions, messagesScanned: messages, tasksCreated: created, tasksUpdated: 0 };
+      const completed: SyncRun = {
+        ...run,
+        status: 'completed',
+        finishedAt,
+        sessionsScanned: sessions,
+        messagesScanned: messages,
+        sessionsFailed: 0,
+        totalNewMessages: messages,
+        tasksCreated: created,
+        tasksUpdated: 0,
+      };
       this.runs = this.runs.map((item) => (item.id === runId ? completed : item));
       this.lastSync = finishedAt;
       this.save();
@@ -1671,6 +1713,8 @@ export class MockCoreClient implements CoreClient {
         status: 'completed',
         mode: request.mode,
         sessions_scanned: sessions,
+        sessions_failed: 0,
+        total_new_messages: messages,
         messages_scanned: messages,
         tasks_created: created,
         tasks_updated: 0,
@@ -1857,6 +1901,9 @@ export class MockCoreClient implements CoreClient {
     }
     if (update.attachment_extract_enabled !== undefined) {
       next.attachmentExtractEnabled = update.attachment_extract_enabled;
+    }
+    if (update.selfRoleProfile !== undefined) {
+      next.selfRoleProfile = normalizeSelfRoleProfile(update.selfRoleProfile);
     }
     if (typeof update.api_key === 'string' && update.api_key.trim() !== '') {
       // Never persist or echo the raw key — only the masked preview is retained.

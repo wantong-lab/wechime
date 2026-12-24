@@ -60,7 +60,7 @@ export function DismissNoiseModal({ task, onClose }: DismissNoiseModalProps) {
       >
         <header className="qq-dialog__titlebar">
           <span className="qq-dialog__title-icon" aria-hidden="true">
-            <Glyph name="shield" size={14} />
+            <Glyph name="todo" size={14} />
           </span>
           <span className="qq-dialog__title">标记为非待办</span>
           <button type="button" className="qq-dialog__close" aria-label="关闭非待办窗口" title="关闭 (Esc)" onClick={onClose}>
@@ -79,10 +79,6 @@ export function DismissNoiseModal({ task, onClose }: DismissNoiseModalProps) {
             </p>
           </div>
 
-          <p className="qq-form-hint">
-            这条待办会被移出清单；可选同时屏蔽该会话或添加降噪关键词，让 AI 以后少提这类消息。
-          </p>
-
           <label className={`qq-dismiss-check${task.chatName ? '' : ' is-disabled'}`}>
             <input
               type="checkbox"
@@ -90,11 +86,11 @@ export function DismissNoiseModal({ task, onClose }: DismissNoiseModalProps) {
               disabled={!task.chatName}
               onChange={(event) => setMuteChat(event.target.checked)}
             />
-            <span>同时屏蔽会话「{chatName}」（不再自动提取）</span>
+            <span>同时屏蔽会话「{chatName}」</span>
           </label>
 
           <div className="qq-field">
-            <label htmlFor="dismiss-noise-keyword">添加降噪关键词（可选，如：打卡 / 接龙）</label>
+            <label htmlFor="dismiss-noise-keyword">降噪关键词（可选）</label>
             <input
               id="dismiss-noise-keyword"
               className="qq-input"
@@ -127,10 +123,7 @@ export function DismissNoiseModal({ task, onClose }: DismissNoiseModalProps) {
         </div>
 
         <footer className="qq-dialog__foot">
-          <span className="qq-dialog__foot-hint">
-            <Glyph name="shield" size={11} />
-            只读规则仅作用于本地提取，不会改动微信数据
-          </span>
+          <span className="qq-dialog__foot-hint" />
           <div className="qq-dialog__actions">
             <button type="button" className="qq-btn qq-btn--sm" onClick={onClose} disabled={submitting}>
               取消

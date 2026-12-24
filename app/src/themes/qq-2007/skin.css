@@ -727,7 +727,7 @@
   align-items: center;
   gap: 5px;
   padding: 3px 6px 1px;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   letter-spacing: 0.4px;
   color: #6a89ac;
@@ -748,7 +748,7 @@
 .qq-group__row--more {
   height: 20px;
   justify-content: center;
-  font-size: 10px;
+  font-size: 11px;
   color: #4a76ab;
   font-weight: 600;
 }
@@ -765,7 +765,7 @@
 
 .qq-mini-tag {
   flex-shrink: 0;
-  font-size: 9px;
+  font-size: 11px;
   line-height: 14px;
   padding: 0 4px;
   border-radius: 3px;
@@ -861,7 +861,7 @@
 }
 
 .qq-presence__status {
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   color: #21844a;
   background: #e7f8ec;
@@ -1108,7 +1108,7 @@
 
 .qq-banner__badge {
   flex-shrink: 0;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 800;
   letter-spacing: 0.5px;
   padding: 1px 5px;
@@ -1145,7 +1145,7 @@
   border: 1px solid rgba(90, 60, 0, 0.32);
   background: rgba(255, 255, 255, 0.68);
   color: inherit;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   cursor: pointer;
 }
@@ -1293,7 +1293,7 @@
 }
 
 .qq-kpi__ring-sub {
-  font-size: 9px;
+  font-size: 11px;
   color: #7b97b5;
   white-space: nowrap;
 }
@@ -1612,7 +1612,7 @@
 .qq-deadline__rel {
   font-style: normal;
   font-weight: 500;
-  font-size: 10px;
+  font-size: 11px;
   color: #5b7da2;
   margin-left: 2px;
 }
@@ -1670,7 +1670,7 @@
   align-items: center;
   padding: 1px 6px;
   border-radius: 9px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 14px;
   white-space: nowrap;
@@ -2191,7 +2191,7 @@
   border: 1px solid #bfd4ea;
   background: #f2f7fd;
   color: #5a7ca1;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -2231,7 +2231,7 @@
 }
 
 .qq-info-grid dt {
-  font-size: 9.5px;
+  font-size: 11px;
   color: #6685a6;
   font-weight: 600;
   line-height: 1.3;
@@ -2290,7 +2290,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--qq-font-mono);
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .qq-key-table {
@@ -2314,12 +2314,12 @@
   background: #eaf4ff;
   font-weight: 700;
   color: #2c5c96;
-  font-size: 10px;
+  font-size: 11px;
 }
 
 .qq-key-table__db {
   font-family: var(--qq-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: #234d80;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -2328,7 +2328,7 @@
 
 .qq-key-table__mask {
   font-family: var(--qq-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   color: #56789c;
   letter-spacing: 0.4px;
 }
@@ -2396,7 +2396,7 @@
 .qq-input--mono {
   font-family: var(--qq-font-mono);
   letter-spacing: 0.2px;
-  font-size: 10.5px;
+  font-size: 11px;
 }
 
 .qq-textarea {
@@ -2412,6 +2412,10 @@
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px 9px;
+}
+
+.qq-form-grid--2 {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
 }
 
 .qq-form-grid--3 {
@@ -2502,7 +2506,7 @@
 }
 
 .qq-backend__desc {
-  font-size: 9.5px;
+  font-size: 11px;
   color: #6485a8;
   line-height: 1.35;
 }
@@ -2636,7 +2640,7 @@
   border-radius: 3px;
   border: 1px solid #c5d7ea;
   background: #f1f6fc;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 14px;
 }
@@ -2688,7 +2692,7 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-family: var(--qq-font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: #7e9ab9;
 }
 
@@ -2698,7 +2702,7 @@
   border-radius: 3px;
   background: #fff1f3;
   color: #b3263a;
-  font-size: 10px;
+  font-size: 11px;
   white-space: normal;
   overflow-wrap: anywhere;
 }
@@ -2737,7 +2741,7 @@
   justify-content: center;
   gap: 4px;
   margin: 2px 0 0;
-  font-size: 10px;
+  font-size: 11px;
   color: #7391b1;
 }
 
@@ -2787,7 +2791,7 @@
   border: 1px solid #b5790f;
   background: linear-gradient(180deg, #ffd46a, #e8a41d);
   color: #ffffff;
-  font-size: 8.5px;
+  font-size: 10px;
   font-weight: 800;
   text-shadow: 0 1px 1px rgba(120, 70, 0, 0.5);
 }
@@ -2906,7 +2910,7 @@
   border: 1px solid #e0b44c;
   background: rgba(255, 255, 255, 0.88);
   color: #8a5a08;
-  font-size: 8.5px;
+  font-size: 10px;
   font-weight: 800;
   letter-spacing: 0.3px;
   line-height: 13px;
@@ -2944,7 +2948,7 @@
   border: 1px solid #b97a12;
   background: linear-gradient(180deg, #ffe28a, #f0b530);
   color: #5c3a00;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 800;
   text-shadow: 0 1px 0 rgba(255, 255, 255, 0.5);
   box-shadow: 0 1px 1px rgba(120, 75, 0, 0.22);
@@ -3002,7 +3006,7 @@
   background: linear-gradient(180deg, #ffffff, #e6f2ff);
   box-shadow: inset 0 1px 0 #ffffff, 0 1px 1px rgba(20, 60, 110, 0.08);
   color: #1b4a82;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
   transition: background var(--qq-t-fast) ease, border-color var(--qq-t-fast) ease;
@@ -3097,7 +3101,7 @@
   border: 1px solid #b3d1f2;
   background: #e5f1ff;
   color: #235a9f;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 14px;
 }
@@ -3168,7 +3172,7 @@
   align-items: center;
   justify-content: space-between;
   margin-top: 4px;
-  font-size: 9.5px;
+  font-size: 11px;
   color: #6b88a8;
   white-space: nowrap;
 }
@@ -3179,7 +3183,7 @@
   justify-content: center;
   gap: 3px;
   padding: 1px 0 2px;
-  font-size: 9.5px;
+  font-size: 11px;
   color: #6c8bab;
 }
 
@@ -3473,7 +3477,7 @@
   border: 1px solid #b5790f;
   background: linear-gradient(180deg, #ffe28a, #f0b530);
   color: #5c3a00;
-  font-size: 8.5px;
+  font-size: 10px;
   font-weight: 800;
 }
 
@@ -3484,7 +3488,7 @@
   border: 1px solid #e0b44c;
   background: #fff6dd;
   color: #8a5a08;
-  font-size: 8.5px;
+  font-size: 10px;
   font-weight: 800;
 }
 
@@ -3509,7 +3513,7 @@
   align-items: center;
   gap: 2px 7px;
   margin-top: 3px;
-  font-size: 10px;
+  font-size: 11px;
   color: #5c7ea3;
 }
 
@@ -3585,7 +3589,7 @@
   border-radius: 7px;
   background: #e6f2ff;
   color: #37679f;
-  font-size: 9px;
+  font-size: 11px;
   line-height: 13px;
   font-weight: 700;
 }
@@ -3685,7 +3689,7 @@
   flex-wrap: wrap;
   align-items: center;
   gap: 2px 4px;
-  font-size: 9.5px;
+  font-size: 11px;
 }
 
 .qq-fb-tag {
@@ -3838,7 +3842,7 @@
   border: 1px solid #b6d0ee;
   background: linear-gradient(180deg, #ffffff, #e8f3ff);
   color: #375f90;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   cursor: pointer;
 }
@@ -3872,7 +3876,7 @@
 
 .qq-fb-input--deadline {
   height: 22px;
-  font-size: 10.5px;
+  font-size: 11px;
   padding: 0 6px;
 }
 
@@ -3886,7 +3890,7 @@
   background: var(--qq-grad-statusbar);
   border-top: 1px solid #8fb6e4;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.75);
-  font-size: 9.5px;
+  font-size: 11px;
   color: #355d8a;
 }
 
@@ -4173,7 +4177,7 @@
   border: 1px solid #a56a05;
   background: linear-gradient(180deg, #ffe184, #f2a91f);
   color: #4f2f00;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 800;
   line-height: 1;
   display: inline-flex;
@@ -4354,7 +4358,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: #ffffff;
   box-shadow: inset 0 -1px 0 #dceaf8;
   font-family: var(--qq-font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: #5b7ca1;
 }
 
@@ -4416,7 +4420,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: 11px;
   color: #d8ecff;
 }
 
@@ -4486,7 +4490,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: #ffffff;
   box-shadow: inset 0 -1px 0 #dceaf8;
   font-family: var(--qq-font-mono);
-  font-size: 9.5px;
+  font-size: 11px;
   color: #55799f;
 }
 
@@ -4510,7 +4514,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   align-items: center;
   justify-content: space-between;
   padding: 3px 7px 3px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #5b7ea3;
   letter-spacing: 0.3px;
@@ -4583,7 +4587,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-cmdk__item-hint {
-  font-size: 10px;
+  font-size: 11px;
   color: #5d7d9f;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -4606,7 +4610,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #bfd4ea;
   background: #f2f7fd;
   color: #55799f;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
 }
@@ -4636,7 +4640,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-cmdk__time {
-  font-size: 10px;
+  font-size: 11px;
   color: #6d8cad;
   white-space: nowrap;
 }
@@ -4664,7 +4668,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   padding: 5px 9px;
   border-top: 1px solid #cfe2f7;
   background: linear-gradient(180deg, #eef6ff 0%, #dcebff 100%);
-  font-size: 10px;
+  font-size: 11px;
   color: #4f7096;
 }
 
@@ -4692,7 +4696,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #ffffff, #e7f3ff);
   box-shadow: inset 0 1px 0 #ffffff;
   color: #1d5aa8;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -4716,7 +4720,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #a9c9ec;
   background: #f2f9ff;
   color: #1d5aa8;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -4822,7 +4826,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   flex-wrap: wrap;
   align-items: center;
   gap: 3px 6px;
-  font-size: 10px;
+  font-size: 11px;
   color: #587a9e;
 }
 
@@ -4892,7 +4896,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-chat-msg__time {
   font-family: var(--qq-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: #4b78b4;
 }
@@ -4923,7 +4927,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #d9a63a;
   background: linear-gradient(180deg, #fff6d8 0%, #ffe9a8 100%);
   color: #8a5a08;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 16px;
   white-space: nowrap;
@@ -4967,7 +4971,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 .qq-chat-msg__system-pill .qq-chat-msg__time {
   flex-shrink: 0;
   margin-left: 0;
-  font-size: 10px;
+  font-size: 11px;
   color: #7c93ad;
 }
 
@@ -5044,7 +5048,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   padding: 5px 9px;
   border-top: 1px solid #cfe2f7;
   background: linear-gradient(180deg, #eef6ff 0%, #dcebff 100%);
-  font-size: 10px;
+  font-size: 11px;
   color: #4f7096;
 }
 
@@ -5072,7 +5076,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-chips-label {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #456a94;
 }
@@ -5093,7 +5097,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #a9c9ec;
   background: linear-gradient(180deg, #ffffff, #eaf5ff);
   color: #1c4a80;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
 }
 
@@ -5165,7 +5169,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-session-picker__title span {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 500;
   color: #6685a6;
 }
@@ -5247,7 +5251,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #e9f5ff, #cfe6ff);
   display: grid;
   place-items: center;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #2c5c96;
 }
@@ -5280,7 +5284,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   flex-wrap: wrap;
   align-items: center;
   gap: 2px 4px;
-  font-size: 9.5px;
+  font-size: 11px;
   color: #6685a6;
 }
 
@@ -5312,7 +5316,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border-radius: 8px;
   background: #ef5f52;
   color: #ffffff;
-  font-size: 9px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
 }
@@ -5323,7 +5327,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-session-row__talker {
   font-family: var(--qq-font-mono);
-  font-size: 9px;
+  font-size: 11px;
   color: #8aa4c2;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5759,7 +5763,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-chat-msg.is-system .qq-chat-msg__system-pill .qq-chat-msg__time {
   color: #7c93ad;
-  font-size: 10px;
+  font-size: 11px;
   margin-left: 0;
 }
 
@@ -5966,7 +5970,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #fffdf5 0%, #fff0cc 100%);
   box-shadow: inset 0 1px 0 #ffffff;
   color: #7a5206;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   white-space: nowrap;
@@ -5996,7 +6000,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #ffffff, #eef6ff);
   box-shadow: inset 0 1px 0 #ffffff;
   color: #1d5aa8;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1;
   white-space: nowrap;
@@ -6125,7 +6129,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #a9c8e8;
   background: #ffffff;
   color: #1b56a1;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1;
   display: inline-flex;
@@ -6269,7 +6273,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid rgba(255, 255, 255, 0.7);
   background: rgba(255, 255, 255, 0.94);
   color: #154a92;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   white-space: nowrap;
   cursor: pointer;
@@ -6369,7 +6373,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-size: 10px;
+  font-size: 11px;
   color: #d8ecff;
 }
 
@@ -6421,7 +6425,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   align-items: center;
   gap: 4px;
   min-width: 0;
-  font-size: 10px;
+  font-size: 11px;
   color: #55779c;
 }
 
@@ -6453,7 +6457,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid transparent;
   background: transparent;
   color: #3a608e;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
@@ -6487,7 +6491,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #c2d7ee;
   background: linear-gradient(180deg, #ffffff 0%, #eef6ff 100%);
   color: #1f559a;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
   cursor: pointer;
@@ -6532,7 +6536,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   align-items: center;
   gap: 4px;
   margin: 4px 0 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: #2c6a4f;
 }
 
@@ -6728,7 +6732,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   justify-content: space-between;
   gap: 2px 8px;
   padding: 3px 2px 1px;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.35;
   color: #5b7899;
 }
@@ -6793,7 +6797,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid rgba(255, 255, 255, 0.55);
   background: #eaf8ef;
   color: #1c7a42;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.45;
   text-shadow: none;
@@ -6802,7 +6806,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-image-lightbox__size {
   flex-shrink: 0;
-  font-size: 10.5px;
+  font-size: 11px;
   color: #e8f3ff;
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -6841,7 +6845,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   padding: 6px 10px;
   border-top: 1px solid #cfe2f7;
   background: linear-gradient(180deg, #eef6ff 0%, #dcebff 100%);
-  font-size: 10px;
+  font-size: 11px;
   color: #4f7096;
 }
 
@@ -6886,7 +6890,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #c3d7ee;
   background: #ffffff;
   color: #5b7899;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 1.5;
   white-space: nowrap;
@@ -6946,7 +6950,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-chat-quote__head {
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.35;
   color: #2a6ab8;
@@ -7019,7 +7023,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-chat-file__meta {
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.3;
   color: #5b7899;
   font-variant-numeric: tabular-nums;
@@ -7058,7 +7062,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #a9c8ea;
   background: linear-gradient(180deg, #eef7ff 0%, #d9ebff 100%);
   color: #1d5aa8;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 15px;
   white-space: nowrap;
@@ -7078,7 +7082,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-chat-card__app {
   min-width: 0;
-  font-size: 10px;
+  font-size: 11px;
   line-height: 1.3;
   color: #5b7899;
   overflow-wrap: anywhere;
@@ -7292,7 +7296,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid rgba(134, 222, 160, 0.65);
   background: rgba(24, 104, 58, 0.55);
   color: #eafff1;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 16px;
   white-space: nowrap;
@@ -7330,7 +7334,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 }
 
 .qq-chatsearch__field-label {
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 1.2;
   color: #3e6594;
@@ -7359,7 +7363,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-chatsearch__range-label {
   margin-right: 1px;
-  font-size: 10px;
+  font-size: 11px;
   font-weight: 700;
   color: #55789f;
   white-space: nowrap;
@@ -7373,7 +7377,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #ffffff 0%, #eaf3ff 100%);
   box-shadow: inset 0 1px 0 #ffffff;
   color: #245a9a;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   line-height: 20px;
   white-space: nowrap;
@@ -7455,7 +7459,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   flex-wrap: wrap;
   gap: 2px 8px;
   margin: 0 1px 6px;
-  font-size: 10.5px;
+  font-size: 11px;
   font-weight: 600;
   color: #55789f;
 }
@@ -7505,7 +7509,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #a9c8e8;
   background: #eef6ff;
   color: #1d5ba8;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 15px;
   white-space: nowrap;
@@ -7532,7 +7536,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-chatsearch-item__time {
   font-family: var(--qq-font-mono);
-  font-size: 10px;
+  font-size: 11px;
   font-variant-numeric: tabular-nums;
   color: #4b78b4;
   white-space: nowrap;
@@ -7581,7 +7585,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   border: 1px solid #c4dcf4;
   background: #f4f9ff;
   color: #2c5c96;
-  font-size: 9.5px;
+  font-size: 11px;
   font-weight: 700;
   line-height: 16px;
 }
@@ -7619,7 +7623,7 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   padding: 5px 9px;
   border-top: 1px solid #cfe2f7;
   background: linear-gradient(180deg, #eef6ff 0%, #dcebff 100%);
-  font-size: 10px;
+  font-size: 11px;
   color: #4f7096;
 }
 
@@ -7697,4 +7701,183 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   background: linear-gradient(180deg, #e4e2ff 0%, #c9c5f5 100%);
   border-color: #8f89d6;
   color: #34307a;
+}
+
+/* ==========================================================================
+   v1.7 — App UI & Reliability alignment
+   ========================================================================== */
+
+/* Compact mock preview notice — stays slim so urgent tasks keep focus */
+.qq-banner--compact {
+  min-height: 20px;
+  padding: 1px 8px;
+  background: linear-gradient(180deg, #fffdf5, #fbf4e0);
+  border-bottom-color: #e6d09a;
+}
+
+/* Workspace subhead: the active filter title never truncates */
+.qq-paper__title-wrap {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.qq-paper__title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.qq-paper__actions {
+  flex-shrink: 0;
+}
+
+.qq-paper__more {
+  position: relative;
+  flex-shrink: 0;
+}
+
+.qq-paper__more-btn {
+  width: 24px;
+  padding: 0;
+  justify-content: center;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.qq-paper__menu {
+  position: absolute;
+  top: calc(100% + 4px);
+  right: 0;
+  z-index: 40;
+  min-width: 152px;
+  padding: 4px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  border-radius: 5px;
+  border: 1px solid #8fb6e4;
+  background: linear-gradient(180deg, #ffffff, #f2f8ff);
+  box-shadow: 0 6px 16px rgba(16, 52, 104, 0.22);
+}
+
+.qq-paper__menu-item {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  height: 24px;
+  padding: 0 7px;
+  border: none;
+  border-radius: 3px;
+  background: transparent;
+  color: #17477f;
+  font-size: 11.5px;
+  font-weight: 600;
+  text-align: left;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.qq-paper__menu-item:hover:not(:disabled) {
+  background: #e3f1ff;
+}
+
+.qq-paper__menu-item:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.qq-clear-modal__text {
+  margin: 0;
+  font-size: 12.5px;
+  color: #1c3f6b;
+}
+
+/* Task cards keep checkbox/title/source/deadline/查看原话 visible; secondary actions reveal on hover or focus */
+.qq-card-quick-snooze,
+.qq-card-action {
+  opacity: 0;
+  transition:
+    opacity var(--qq-t-fast) ease,
+    background var(--qq-t-fast) ease,
+    border-color var(--qq-t-fast) ease,
+    color var(--qq-t-fast) ease;
+}
+
+.qq-task-card:hover .qq-card-quick-snooze,
+.qq-task-card:focus-within .qq-card-quick-snooze,
+.qq-task-card:hover .qq-card-action,
+.qq-task-card:focus-within .qq-card-action {
+  opacity: 1;
+}
+
+.qq-task-card__del {
+  opacity: 0;
+}
+
+.qq-task-card:hover .qq-task-card__del,
+.qq-task-card:focus-within .qq-task-card__del,
+.qq-task-card__del:focus-visible {
+  opacity: 1;
+}
+
+/* Sidebar single settings entry */
+.qq-group--settings {
+  margin-top: 4px;
+  padding-top: 3px;
+  border-top: 1px solid #c7ddf5;
+}
+
+.qq-sidebar__settings-entry {
+  font-weight: 600;
+}
+
+/* Settings: alias chips, role profile textarea and counter */
+.qq-chip--alias {
+  border-color: #a9c9ec;
+  background: linear-gradient(180deg, #ffffff, #eaf4ff);
+  color: #164478;
+}
+
+.qq-form-counter {
+  align-self: flex-end;
+  font-size: 11px;
+  color: #6f8bab;
+  font-variant-numeric: tabular-nums;
+}
+
+.qq-role-profile-input {
+  min-height: 58px;
+  max-height: 130px;
+  font-size: 11px;
+  line-height: 1.5;
+  resize: vertical;
+}
+
+.qq-field select.qq-input {
+  height: 26px;
+  padding-right: 8px;
+  cursor: pointer;
+}
+
+/* Notification row: toggle + test action on one balanced row */
+.qq-notify-row__text {
+  min-width: 0;
+}
+
+.qq-dialog__foot-hint:empty {
+  display: none;
+}
+
+.qq-context-modal__foot,
+.qq-chatsearch__foot,
+.qq-image-lightbox__foot {
+  justify-content: flex-end;
+}
+
+/* Floating window undo bar sits above the quick-add form */
+.qq-float-content .qq-undo-bar {
+  bottom: 96px;
+  left: 8px;
+  right: 8px;
+  max-width: calc(100% - 16px);
 }

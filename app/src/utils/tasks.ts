@@ -302,6 +302,38 @@ export function groupTasksByBucket(tasks: readonly Task[], now: Date = new Date(
   return BUCKET_ORDER.map(({ key, label }) => ({ key, label, tasks: buckets[key] })).filter((bucket) => bucket.tasks.length > 0);
 }
 
+/** Convert an epoch seconds/millis value or ISO timestamp to integer Unix seconds. */
+export function toUnixSeconds(value: string | number | null | undefined): number | null {
+  if (value === null || value === undefined || value === '') return null;
+  if (typeof value === 'number') {
+    if (!Number.isFinite(value) || value <= 0) return null;
+    return Math.floor(value > 1e12 ? value / 1000 : value);
+  }
+  const trimmed = value.trim();
+  if (/^\d{10}$/.test(trimmed)) return Number(trimmed);
+  if (/^\d{13}$/.test(trimmed)) return Math.floor(Number(trimmed) / 1000);
+  if (trimmed.startsWith('0001-01-01') || trimmed.startsWith('0000-00-00')) return null;
+  const parsed = Date.parse(trimmed);
+  if (Number.isNaN(parsed) || parsed <= 0) return null;
+  return Math.floor(parsed / 1000);
+}
+
+/**
+ * Source anchor times must already be numeric Unix timestamps. ISO strings are
+ * never forwarded into `source_time` (which is an int64 seconds field).
+ */
+function sourceTimeUnixSeconds(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value > 1e12 ? value / 1000 : value);
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d{10}$/.test(trimmed)) return Number(trimmed);
+    if (/^\d{13}$/.test(trimmed)) return Math.floor(Number(trimmed) / 1000);
+  }
+  return null;
+}
+
 /** Build the frozen `POST /v1/tasks/restore` snapshot for Undo. */
 export function taskToRestoreInput(task: Task): TaskRestoreInput {
   const snapshot: TaskRestoreInput = {
@@ -316,11 +348,16 @@ export function taskToRestoreInput(task: Task): TaskRestoreInput {
   if (task.chatName) snapshot.source_chat_name = task.chatName;
   if (task.senderName) snapshot.source_sender = task.senderName;
   if (task.chatId) snapshot.source_talker = task.chatId;
+  if (task.sourceAccount) snapshot.source_account = task.sourceAccount;
+  if (task.deadlineDate) snapshot.deadline_date = task.deadlineDate;
   if (typeof task.sourceMsgSeq === 'number' && Number.isFinite(task.sourceMsgSeq)) {
     snapshot.source_msg_seq = task.sourceMsgSeq;
   }
-  const hasSourceTime = task.sourceTime !== undefined && task.sourceTime !== null && task.sourceTime !== '';
-  if (hasSourceTime) snapshot.source_time = task.sourceTime as string | number;
-  else if (task.createdAt) snapshot.source_time = task.createdAt;
+  const sourceTime = sourceTimeUnixSeconds(task.sourceTime);
+  if (sourceTime !== null) snapshot.source_time = sourceTime;
+  const createdAt = toUnixSeconds(task.createdAt);
+  if (createdAt !== null) snapshot.created_at = createdAt;
+  const completedAt = toUnixSeconds(task.completedAt);
+  if (completedAt !== null) snapshot.completed_at = completedAt;
   return snapshot;
 }

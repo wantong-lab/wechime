@@ -36,6 +36,10 @@ export interface Task {
   /** WeChat source message anchor (preserved so delete-undo keeps 查看原话). */
   sourceMsgSeq?: number | null;
   sourceTime?: string | number | null;
+  /** WeChat account that produced the source message (preserved for Undo). */
+  sourceAccount?: string | null;
+  /** Original calendar deadline date (`YYYY-MM-DD`) before relative re-parsing. */
+  deadlineDate?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   completedAt: string | null;
@@ -49,6 +53,8 @@ export interface HealthResponse {
   decryptedDbs: number;
   keysCount: number;
   lastSync: string | null;
+  /** True while the core reports an active sync run (`GET /v1/health`). */
+  syncRunning?: boolean;
 }
 
 export interface TaskStats {
@@ -61,6 +67,8 @@ export interface TaskStats {
 export interface TaskListResponse {
   tasks: Task[];
   stats: TaskStats;
+  /** Full-DB count of done tasks, independent of the page limit. */
+  doneTotal?: number;
 }
 
 export interface CreateTaskInput {
@@ -87,6 +95,8 @@ export interface BulkTaskResult {
   ok: boolean;
   affected: number;
   action: string;
+  /** IDs actually modified/deleted by the server, when provided. */
+  affectedIds?: string[];
 }
 
 export interface DismissTaskInput {
@@ -114,8 +124,16 @@ export interface TaskRestoreInput {
   source_chat_name?: string;
   source_sender?: string;
   source_talker?: string;
+  source_account?: string;
   source_msg_seq?: number;
-  source_time?: string | number;
+  /** Epoch seconds only (never an ISO string). */
+  source_time?: number;
+  /** Epoch seconds. */
+  created_at?: number;
+  /** Epoch seconds. */
+  completed_at?: number;
+  /** Original `YYYY-MM-DD` deadline date. */
+  deadline_date?: string;
 }
 
 export interface DailyDigestCounts {
@@ -148,6 +166,8 @@ export interface SyncRun {
   lookbackHours: number | null;
   sessionsScanned: number;
   messagesScanned: number;
+  sessionsFailed?: number;
+  totalNewMessages?: number;
   tasksCreated: number;
   tasksUpdated: number;
   error: string | null;
@@ -185,6 +205,8 @@ export interface CoreConfig {
   remindersListName: string;
   /** Extract excerpts from local DOCX / XLSX / text-PDF attachments (default on). */
   attachmentExtractEnabled: boolean;
+  /** User role / work-perspective profile used as prompt background data (<= 300 runes). */
+  selfRoleProfile: string;
 }
 
 export interface ConfigUpdate {
@@ -213,6 +235,8 @@ export interface ConfigUpdate {
   selfAliases?: string[];
   /** Serialized as `mention_only_sessions` on the `PUT /v1/config` wire contract. */
   mentionOnlySessions?: string[];
+  /** Serialized as `self_role_profile` on the `PUT /v1/config` wire contract. */
+  selfRoleProfile?: string;
 }
 
 export interface ContextQuote {

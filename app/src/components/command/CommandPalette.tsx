@@ -102,7 +102,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:sync',
         label: '立即同步微信',
-        hint: syncing ? '同步进行中，点击查看进度' : '增量扫描微信本地数据库并提取新待办',
+        hint: syncing ? '同步进行中' : '增量扫描微信本地数据库并提取新待办',
         icon: 'sync',
         keywords: 'sync 同步 微信 incremental 立即',
         run: () => {
@@ -111,11 +111,11 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
         },
       },
       {
-        key: 'act:rescan',
+        key: 'act:lookback',
         label: '补扫 3h',
-        hint: '补扫最近 3 小时的微信群消息（rescan）',
-        icon: 'rescan',
-        keywords: 'rescan 补扫 3h 三小时',
+        hint: '补扫最近 3 小时的微信群消息',
+        icon: 'lookback',
+        keywords: 'lookback 补扫 3h 三小时',
         run: () => {
           onClose();
           void runSync('rescan', 3);
@@ -124,7 +124,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:new',
         label: '新建待办',
-        hint: '聚焦底部快速添加输入框',
+        hint: '聚焦快速添加输入框',
         icon: 'new',
         keywords: 'new 新建 添加 聚焦 composer',
         run: () => {
@@ -157,7 +157,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:digest',
         label: '复制今日待办简报',
-        hint: '生成过期 / 今日 / 临期待办 Markdown 简报并复制到剪贴板',
+        hint: '复制今日待办简报到剪贴板',
         icon: 'mail',
         keywords: 'digest 简报 今日待办 复制 总结 daily markdown',
         run: () => {
@@ -168,7 +168,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:settings',
         label: '打开同步与 AI 设置',
-        hint: '数据库解密、AI 引擎、同步策略与会话白名单',
+        hint: '数据库、AI 引擎与同步设置',
         icon: 'settings',
         keywords: 'settings 设置 同步 ai 配置',
         run: () => {
@@ -179,7 +179,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:quick',
         label: '快速新建',
-        hint: '输入标题后选择本项，或输入 > 标题 直接回车创建',
+        hint: '输入 > 标题 回车创建',
         icon: 'new',
         keywords: 'quick create 快速新建 直接创建',
         run: () => {
@@ -190,7 +190,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       {
         key: 'act:chatsearch',
         label: '检索微信聊天记录（查聊天）',
-        hint: '只读检索本地已解密的微信聊天记录并查看上下文',
+        hint: '检索本地微信聊天记录并查看上下文',
         icon: 'search',
         keywords: 'chatsearch 查聊天 检索 搜索 聊天记录 上下文 历史 wechat chat',
         run: () => {
@@ -283,8 +283,8 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   const parsedQuery = parseQuickCreateQuery(query);
   const emptyHint =
     parsedQuery.isQuickCreate && !parsedQuery.title
-      ? '在 > 后输入待办标题，按 Enter 直接新建'
-      : '没有匹配的命令或待办；输入标题后选择「快速新建」可创建待办';
+      ? '在 > 后输入待办标题，按 Enter 新建'
+      : '没有匹配的命令或待办';
 
   const renderItem = (entry: { item: PaletteItem; index: number }) => {
     const { item, index } = entry;
@@ -370,7 +370,6 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
             <EmblemIcon size={17} />
           </span>
           <span className="qq-cmdk__titlebar-title">命令面板</span>
-          <span className="qq-cmdk__titlebar-sub">QQ 2007 · ⌘K / Ctrl+K</span>
           <button type="button" className="qq-cmdk__close" aria-label="关闭命令面板" onClick={onClose}>
             <Glyph name="close" size={11} />
           </button>
@@ -437,7 +436,6 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
             <kbd>↑</kbd>
             <kbd>↓</kbd> 选择 · <kbd>Enter</kbd> 确认 · <kbd>Esc</kbd> 关闭
           </span>
-          <span className="qq-cmdk__foot-tip">输入 &gt; 标题 回车直接新建待办</span>
         </footer>
       </div>
     </div>

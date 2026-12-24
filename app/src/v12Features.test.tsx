@@ -541,13 +541,13 @@ describe('v1.2 False-positive noise dismissal', () => {
     expect(dialog.textContent).toContain('研究生通知群');
 
     const muteCheckbox = within(dialog).getByRole('checkbox', {
-      name: '同时屏蔽会话「研究生通知群」（不再自动提取）',
+      name: '同时屏蔽会话「研究生通知群」',
     }) as HTMLInputElement;
     expect(muteCheckbox.checked).toBe(false);
     fireEvent.click(muteCheckbox);
     expect(muteCheckbox.checked).toBe(true);
 
-    const keywordInput = within(dialog).getByLabelText(/添加降噪关键词/) as HTMLInputElement;
+    const keywordInput = within(dialog).getByLabelText(/降噪关键词/) as HTMLInputElement;
     fireEvent.change(keywordInput, { target: { value: '打卡' } });
     fireEvent.click(within(dialog).getByRole('button', { name: '确认非待办' }));
 
@@ -555,15 +555,15 @@ describe('v1.2 False-positive noise dismissal', () => {
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.id === 'tsk_mock_001')).toBe(false));
     await waitFor(() => expect(useAppStore.getState().config?.noiseKeywords).toEqual(['打卡']));
     const config = useAppStore.getState().config!;
-    expect(config.ignoreSessions).toContain('研究生通知群');
-    expect(config.watchSessions).not.toContain('研究生通知群');
+    expect(config.ignoreSessions).toContain('123456@chatroom');
+    expect(config.watchSessions).not.toContain('123456@chatroom');
     expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已标记为非待办'))).toBe(true);
     expect(container.querySelector('.qq-undo-bar')).toBeTruthy();
     expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已标记为非待办（撤销仅恢复待办）');
 
     const persisted = await client.getConfig();
     expect(persisted.noiseKeywords).toEqual(['打卡']);
-    expect(persisted.ignoreSessions).toContain('研究生通知群');
+    expect(persisted.ignoreSessions).toContain('123456@chatroom');
 
     fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('开题报告终稿'))).toBe(true));
@@ -597,8 +597,9 @@ describe('v1.2 Settings extraction strictness & noise keywords', () => {
     const client = installFastMock();
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
-    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="ai-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy());
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
     const strict = screen.getByRole('radio', { name: '严格（少误报）' });
     const balanced = screen.getByRole('radio', { name: '标准（推荐）' });
@@ -722,7 +723,7 @@ describe('v1.2 Daily digest copy', () => {
     expect(digest.markdown).toContain('## 已过期');
 
     const bulkDone = await client.bulkTasks(['tsk_mock_001', 'tsk_mock_002'], 'done');
-    expect(bulkDone).toEqual({ ok: true, affected: 2, action: 'done' });
+    expect(bulkDone).toEqual({ ok: true, affected: 2, action: 'done', affectedIds: ['tsk_mock_001', 'tsk_mock_002'] });
     const afterDone = await client.listTasks();
     expect(afterDone.tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('done');
     expect(afterDone.tasks.find((task) => task.id === 'tsk_mock_002')?.status).toBe('done');
@@ -770,12 +771,12 @@ describe('v1.2 Daily digest copy', () => {
     const after = await client.listTasks();
     expect(after.tasks.some((task) => task.id === 'tsk_mock_003')).toBe(false);
     const config = await client.getConfig();
-    expect(config.ignoreSessions).toContain('实验室周会群');
-    expect(config.watchSessions).not.toContain('实验室周会群');
+    expect(config.ignoreSessions).toContain('345678@chatroom');
+    expect(config.watchSessions).not.toContain('345678@chatroom');
     expect(config.noiseKeywords).toEqual(['打卡']);
 
     const bulkDeleted = await client.bulkTasks(['tsk_mock_004', 'tsk_mock_005'], 'delete');
-    expect(bulkDeleted).toEqual({ ok: true, affected: 2, action: 'delete' });
+    expect(bulkDeleted).toEqual({ ok: true, affected: 2, action: 'delete', affectedIds: ['tsk_mock_004', 'tsk_mock_005'] });
     // 10 seeded - 1 dismissed + 1 restored - 2 bulk-deleted = 8.
     expect((await client.listTasks()).tasks).toHaveLength(8);
   });

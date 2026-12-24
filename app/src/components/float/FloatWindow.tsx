@@ -1,12 +1,14 @@
-import { useMemo, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import type { TaskPriority } from '../../api/types';
 import { useAppStore } from '../../stores/appStore';
 import { useThemeSlots } from '../../themes/ThemeContext';
 import { Glyph, Mascot } from '../../themes/qq-2007/icons';
+import { isEditableTarget } from '../../utils/clipboard';
 import { formatDeadline, formatClock, formatRelativeTime } from '../../utils/format';
 import { completionPercent, computeStats, countUrgent, filterAndSortTasks, pickNextUrgentTask, resolveUrgency, type TaskFilter } from '../../utils/tasks';
 import { useClock } from '../common/useClock';
 import { ToastStack } from '../common/ToastStack';
+import { UndoBar } from '../common/UndoBar';
 import { TaskContextModal } from '../context/TaskContextModal';
 
 type FloatChip = 'all' | 'todo' | 'high' | 'wechat' | 'manual' | 'done';
@@ -80,6 +82,22 @@ export function FloatWindow() {
   const [priority, setPriority] = useState<TaskPriority>('normal');
   const [adding, setAdding] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  useEffect(() => {
+    const onGlobalKey = (event: KeyboardEvent): void => {
+      const undoCombo = (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z';
+      if (!undoCombo) return;
+      // IME composition uses Ctrl/Cmd+Z internally — never hijack it.
+      if (event.isComposing || event.keyCode === 229) return;
+      if (isEditableTarget(event.target)) return;
+      const state = useAppStore.getState();
+      if (!state.undoEntry) return;
+      event.preventDefault();
+      void state.undoLast();
+    };
+    window.addEventListener('keydown', onGlobalKey);
+    return () => window.removeEventListener('keydown', onGlobalKey);
+  }, []);
 
   const stats = useMemo(() => computeStats(tasks), [tasks]);
   const urgent = useMemo(() => countUrgent(tasks, now), [tasks, now]);
@@ -286,7 +304,7 @@ export function FloatWindow() {
                           <button
                             type="button"
                             className="qq-fb-task__context"
-                            title={`查看这条待办对应的微信原话（只读）：${task.title}`}
+                            title={`查看原话：${task.title}`}
                             onClick={() => openTaskContext(task)}
                           >
                             <Glyph name="chat" size={10} />
@@ -360,11 +378,6 @@ export function FloatWindow() {
         </form>
 
         <footer className="qq-fb-status">
-          <span className="qq-fb-status__safe" title="安全只读：绝不修改微信数据或发送消息">
-            <Glyph name="shield" size={12} />
-            安全只读
-          </span>
-          <span className="qq-fb-status__sep" aria-hidden="true" />
           <span className="qq-fb-status__sync" title={syncText}>
             {syncText}
           </span>
@@ -442,6 +455,7 @@ export function FloatWindow() {
           </div>
         ) : null}
 
+        <UndoBar />
         <ToastStack />
         <TaskContextModal />
       </div>

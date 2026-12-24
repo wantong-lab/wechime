@@ -4,9 +4,10 @@ import { Glyph, type GlyphName } from '../icons';
 
 const ICON_FOR_ACTION: Record<string, GlyphName> = {
   sync: 'sync',
-  rescan: 'rescan',
+  lookback: 'lookback',
   new: 'new',
   tasks: 'tasks',
+  chatsearch: 'search',
   settings: 'settings',
   database: 'database',
   bot: 'bot',
@@ -16,7 +17,7 @@ const ICON_FOR_ACTION: Record<string, GlyphName> = {
   pill: 'pill',
 };
 
-const SEPARATOR_BEFORE = new Set(['new', 'float', 'tasks']);
+const SEPARATOR_BEFORE = new Set(['new', 'tasks', 'float']);
 
 export const RetroTopToolbar = QQ2007Toolbar;
 

@@ -172,12 +172,12 @@ export function ChatSearchModal() {
     return () => window.removeEventListener('keydown', onKey);
   }, [open, closeChatSearch]);
 
-  const runSearch = useCallback(async (): Promise<void> => {
+  const runSearch = useCallback(async (targetRange: ChatSearchRange = range): Promise<void> => {
     requestSeqRef.current += 1;
     const requestId = requestSeqRef.current;
     const q = keyword.trim();
     const talker = talkerInput.trim();
-    const start = chatSearchRangeStart(range);
+    const start = chatSearchRangeStart(targetRange);
     const params: ChatSearchParams = { limit: 50 };
     if (q) params.q = q;
     if (talker) params.talker = talker;
@@ -192,6 +192,11 @@ export function ChatSearchModal() {
       setState({ status: 'error', message: parseCoreError(error).message });
     }
   }, [keyword, talkerInput, range]);
+
+  const handleRangeChange = (next: ChatSearchRange): void => {
+    setRange(next);
+    if (keyword.trim() || talkerInput.trim()) void runSearch(next);
+  };
 
   const handleKeywordKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
     if (keywordComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -240,11 +245,7 @@ export function ChatSearchModal() {
           <span className="qq-chatsearch__title-icon" aria-hidden="true">
             <Glyph name="search" size={14} />
           </span>
-          <span className="qq-chatsearch__title">查聊天 · 微信本地记录</span>
-          <span className="qq-chatsearch__safe-pill" title="只读检索：不修改微信数据库，也不会发送任何消息">
-            <Glyph name="shield" size={10} />
-            安全只读
-          </span>
+          <span className="qq-chatsearch__title">查聊天</span>
           <button
             type="button"
             className="qq-context-modal__close"
@@ -327,7 +328,7 @@ export function ChatSearchModal() {
                   type="button"
                   className={`qq-chatsearch__pill${active ? ' is-active' : ''}`}
                   aria-pressed={active}
-                  onClick={() => setRange(option.id)}
+                  onClick={() => handleRangeChange(option.id)}
                 >
                   {option.label}
                 </button>
@@ -340,18 +341,14 @@ export function ChatSearchModal() {
           {state.status === 'idle' ? (
             <div className="qq-chatsearch-state" role="status">
               <Glyph name="search" size={24} />
-              <p className="qq-chatsearch-state__title">输入关键词、群聊或联系人，选择时间范围后开始只读检索</p>
-              <p className="qq-chatsearch-state__hint">
-                支持按关键词、群聊 / 联系人（可选）和今天 / 近 7 天 / 近 30 天筛选；所有内容仅在本机只读解密，不会发送或修改任何消息。
-              </p>
+              <p className="qq-chatsearch-state__title">输入关键词或会话开始搜索</p>
             </div>
           ) : null}
 
           {state.status === 'loading' ? (
             <div className="qq-chatsearch-state" role="status" aria-live="polite">
               <Glyph name="sync" size={22} className="qq-spin" />
-              <p className="qq-chatsearch-state__title">正在本地检索微信聊天记录…</p>
-              <p className="qq-chatsearch-state__hint">仅读取已解密的本地快照，不会修改微信数据库</p>
+              <p className="qq-chatsearch-state__title">正在检索聊天记录…</p>
             </div>
           ) : null}
 
@@ -372,7 +369,7 @@ export function ChatSearchModal() {
               <Glyph name="lock" size={24} />
               <p className="qq-chatsearch-state__title">暂不可检索聊天记录</p>
               <p className="qq-chatsearch-state__hint">
-                {state.response.reason || '本地微信数据库尚未解密，请先在「设置 → 微信数据」完成只读解密。'}
+                {state.response.reason || '请先在「设置 → 微信数据」完成解密。'}
               </p>
             </div>
           ) : null}
@@ -381,7 +378,7 @@ export function ChatSearchModal() {
             <div className="qq-chatsearch-state" role="status">
               <Glyph name="chat" size={24} />
               <p className="qq-chatsearch-state__title">没有找到匹配的聊天记录</p>
-              <p className="qq-chatsearch-state__hint">试试更换关键词、放宽时间范围，或检查是否限定了群聊 / 联系人。</p>
+              <p className="qq-chatsearch-state__hint">换个关键词或放宽时间范围试试。</p>
             </div>
           ) : null}
 
@@ -468,10 +465,6 @@ export function ChatSearchModal() {
         </div>
 
         <footer className="qq-chatsearch__foot">
-          <span className="qq-chatsearch__foot-safe">
-            <Glyph name="shield" size={11} />
-            安全只读 · 仅检索本地已解密微信记录 · 零发送
-          </span>
           <button type="button" className="qq-btn qq-btn--sm" onClick={closeChatSearch}>
             关闭
           </button>

@@ -137,10 +137,7 @@ export function QuickAddComposer({ creating, focusSignal, onCreate }: QuickAddCo
       </div>
 
       <div className="qq-composer__footer">
-        <span className="qq-composer__hint">
-          <Glyph name="shield" size={12} />
-          仅创建本地手动待办，不会向微信发送任何消息
-        </span>
+        <span className="qq-composer__hint" />
         <div className="qq-composer__footer-right">
           <span className={`qq-composer__count${title.length > 180 ? ' is-warn' : ''}`}>{title.trim().length}/200</span>
           <button type="submit" className="qq-btn qq-btn--primary qq-composer__submit" disabled={creating || !title.trim()}>

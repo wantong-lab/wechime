@@ -21,7 +21,17 @@ export interface TitleBarProps {
   onCollapse?: () => void;
 }
 
-export type ToolbarActionId = 'sync' | 'rescan' | 'new' | 'tasks' | 'settings' | 'sync-settings' | 'ai-settings' | 'float' | 'pill';
+export type ToolbarActionId =
+  | 'sync'
+  | 'lookback'
+  | 'new'
+  | 'tasks'
+  | 'chatsearch'
+  | 'settings'
+  | 'sync-settings'
+  | 'ai-settings'
+  | 'float'
+  | 'pill';
 
 export interface ToolbarAction {
   id: ToolbarActionId;
@@ -74,16 +84,12 @@ export interface SidebarProps {
   mode: 'live' | 'mock';
   syncing: boolean;
   lastSyncLabel: string;
-  floatVisible: boolean;
-  pillVisible: boolean;
   onQuickView: (id: QuickView) => void;
   onPlatform: (id: 'all' | TaskPlatform) => void;
   onChat: (name: string | null) => void;
   onOpenSettings: (section?: SettingsSection) => void;
   onOpenTasks: () => void;
   onNewTask: () => void;
-  onOpenFloat: () => void;
-  onOpenPill: () => void;
   onSearch: (q: string) => void;
 }
 

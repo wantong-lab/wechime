@@ -55,6 +55,8 @@ describe('normalizeTask', () => {
       urgency: 'advance_pin',
       sourceMsgSeq: null,
       sourceTime: null,
+      sourceAccount: null,
+      deadlineDate: null,
       createdAt: '2026-12-20T02:00:00.000Z',
       updatedAt: '2026-12-21T02:00:00.000Z',
       completedAt: null,
@@ -215,6 +217,7 @@ describe('normalizeConfig', () => {
       remindersEnabled: false,
       remindersListName: '微信待办',
       attachmentExtractEnabled: true,
+      selfRoleProfile: '',
     });
     expect('apiKey' in config).toBe(false);
   });
@@ -641,6 +644,7 @@ describe('other normalizers', () => {
       remindersEnabled: false,
       remindersListName: '微信待办',
       attachmentExtractEnabled: true,
+      selfRoleProfile: '',
     });
 
     const ws = normalizeWechatStatus({

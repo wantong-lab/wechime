@@ -117,7 +117,8 @@ describe('Retro QQ 2007 Cmd+K command palette', () => {
 
     await waitFor(() => expect(document.querySelector('#RetroCommandPalette')).toBeNull());
     expect(useAppStore.getState().activeView).toBe('settings');
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    expect(screen.getByRole('tab', { name: '微信数据' }).getAttribute('aria-selected')).toBe('true');
   });
 
   it('navigates Enter on a task to the Todos tab, filters it and opens its chat context', async () => {
@@ -127,7 +128,7 @@ describe('Retro QQ 2007 Cmd+K command palette', () => {
     act(() => {
       useAppStore.getState().setActiveView('settings');
     });
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
 
     openPaletteFromToolbar();
     const input = paletteInput();
@@ -251,7 +252,7 @@ describe('TaskContextModal (查看原话)', () => {
     const dialog = await screen.findByRole('dialog', { name: '查看微信原话' });
     await waitFor(() => expect(dialog.querySelector('.qq-chat-log')).toBeTruthy());
     expect(dialog.textContent).toContain('查看原话 · 研究生通知群');
-    expect(dialog.textContent).toContain('安全只读');
+    expect(dialog.textContent).not.toContain('安全只读');
 
     const anchors = dialog.querySelectorAll('.qq-chat-msg.is-anchor');
     expect(anchors).toHaveLength(1);
@@ -274,7 +275,6 @@ describe('TaskContextModal (查看原话)', () => {
     expect(dialog.querySelectorAll('input, textarea, select, form')).toHaveLength(0);
     const buttons = within(dialog).getAllByRole('button');
     expect(buttons.some((button) => /发送|回复|提交|发送消息/.test(button.textContent ?? ''))).toBe(false);
-    expect(dialog.textContent).toContain('仅查看本地聊天记录');
 
     // Escape closes the modal.
     fireEvent.keyDown(window, { key: 'Escape' });
@@ -350,9 +350,9 @@ describe('Settings visual session picker & notifications', () => {
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
     fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: '微信数据' })).toBeTruthy());
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
     fireEvent.click(screen.getByRole('tab', { name: '同步与提醒' }));
-    await waitFor(() => expect(screen.getByRole('heading', { name: '同步与提醒' })).toBeTruthy());
+    expect(screen.getByRole('tab', { name: '同步与提醒' }).getAttribute('aria-selected')).toBe('true');
 
     const picker = container.querySelector('.qq-session-picker') as HTMLElement;
     expect(picker).toBeTruthy();
@@ -363,7 +363,7 @@ describe('Settings visual session picker & notifications', () => {
 
     const row = (name: string): HTMLElement => picker.querySelector(`[data-session-name="${name}"]`) as HTMLElement;
     // Seed config watches three groups.
-    expect(within(row('研究生通知群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row('研究生通知群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe('true');
     expect(within(row('家庭群')).getByRole('button', { name: '屏蔽' }).getAttribute('aria-pressed')).toBe('false');
     expect(container.querySelectorAll('.qq-chip--watch').length).toBe(3);
 
@@ -389,7 +389,7 @@ describe('Settings visual session picker & notifications', () => {
     fireEvent.click(within(row('家庭群')).getByRole('button', { name: '+ 关注' }));
     expect(row('家庭群').className).toContain('is-watching');
     expect(row('家庭群').className).not.toContain('is-ignored');
-    expect(within(row('家庭群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row('家庭群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe('true');
     expect(within(row('家庭群')).getByRole('button', { name: '屏蔽' }).getAttribute('aria-pressed')).toBe('false');
     expect(screen.queryByRole('button', { name: '取消屏蔽：家庭群' })).toBeNull();
     expect(screen.getByRole('button', { name: '移除关注：家庭群' })).toBeTruthy();
@@ -407,20 +407,22 @@ describe('Settings visual session picker & notifications', () => {
 
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
-    await waitFor(() => expect(useAppStore.getState().config?.watchSessions).toEqual(['研究生通知群', '实验室周会群']));
-    expect(useAppStore.getState().config?.ignoreSessions).toEqual(['项目交付群']);
+    await waitFor(() =>
+      expect(useAppStore.getState().config?.watchSessions).toEqual(['123456@chatroom', '345678@chatroom']),
+    );
+    expect(useAppStore.getState().config?.ignoreSessions).toEqual(['234567@chatroom']);
     expect(useAppStore.getState().config?.notificationsEnabled).toBe(true);
-    expect((await client.getConfig()).ignoreSessions).toEqual(['项目交付群']);
+    expect((await client.getConfig()).ignoreSessions).toEqual(['234567@chatroom']);
 
     // Remove the ignore chip and persist the cleared blacklist.
     fireEvent.click(screen.getByRole('button', { name: '取消屏蔽：项目交付群' }));
     expect(screen.queryByRole('button', { name: '取消屏蔽：项目交付群' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.ignoreSessions).toEqual([]));
-    expect(useAppStore.getState().config?.watchSessions).toEqual(['研究生通知群', '实验室周会群']);
+    expect(useAppStore.getState().config?.watchSessions).toEqual(['123456@chatroom', '345678@chatroom']);
 
     // Test notification button invokes the native transport.
-    fireEvent.click(screen.getByRole('button', { name: '测试系统通知' }));
+    fireEvent.click(screen.getByRole('button', { name: '测试通知' }));
     await waitFor(() => expect(sent).toHaveLength(1));
     expect(sent[0]?.title).toContain('系统通知测试');
     await waitFor(() => expect(useAppStore.getState().toasts.at(-1)?.text).toContain('已发送测试系统通知'));

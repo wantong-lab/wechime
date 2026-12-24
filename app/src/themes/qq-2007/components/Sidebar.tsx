@@ -31,10 +31,9 @@ function CollapsibleGroup({ title, icon, badge, defaultOpen = true, children }: 
   );
 }
 
-/** QQ 2007 collapsible group drawer: quick views, source groups, system settings. */
+/** QQ 2007 collapsible group drawer: quick views, source groups, system settings entry. */
 export function QQ2007Sidebar({
   activeView,
-  settingsSection = 'wechat',
   filter,
   quickViews,
   platforms,
@@ -44,16 +43,12 @@ export function QQ2007Sidebar({
   mode,
   syncing,
   lastSyncLabel,
-  floatVisible,
-  pillVisible,
   onQuickView,
   onPlatform,
   onChat,
   onOpenSettings,
   onOpenTasks,
   onNewTask: _onNewTask,
-  onOpenFloat,
-  onOpenPill,
   onSearch,
 }: SidebarProps) {
   const [open, setOpen] = useState(true);
@@ -62,7 +57,7 @@ export function QQ2007Sidebar({
 
   const presenceLabel = mode === 'mock' ? '预览' : connected ? '在线' : '离线';
   const presenceText =
-    mode === 'mock' ? '离线预览 · Mock 数据' : connected ? '在线 · 微信 4.x 本地 db' : '离线 · 等待核心服务';
+    mode === 'mock' ? '离线预览 · Mock 数据' : connected ? '在线 · 本地微信' : '离线 · 等待核心服务';
   const presenceClass = connected && mode === 'live' ? 'is-online' : mode === 'mock' ? 'is-mock' : 'is-offline';
 
   if (!open) {
@@ -78,13 +73,7 @@ export function QQ2007Sidebar({
         <button type="button" className="qq-sidebar__rail-btn" title="待办工作台" onClick={onOpenTasks}>
           <Glyph name="tasks" size={16} />
         </button>
-        <button type="button" className="qq-sidebar__rail-btn" title="微信数据" onClick={() => onOpenSettings('wechat')}>
-          <Glyph name="database" size={16} />
-        </button>
-        <button type="button" className="qq-sidebar__rail-btn" title="AI 引擎" onClick={() => onOpenSettings('ai')}>
-          <Glyph name="bot" size={16} />
-        </button>
-        <button type="button" className="qq-sidebar__rail-btn" title="同步与提醒" onClick={() => onOpenSettings('sync')}>
+        <button type="button" className="qq-sidebar__rail-btn" title="系统设置" onClick={() => onOpenSettings()}>
           <Glyph name="settings" size={16} />
         </button>
       </aside>
@@ -181,58 +170,19 @@ export function QQ2007Sidebar({
           ) : null}
         </CollapsibleGroup>
 
-        <CollapsibleGroup title="系统设置" icon="settings">
+        <section className="qq-group qq-group--settings">
           <button
             type="button"
-            className={`qq-group__row${activeView === 'settings' && settingsSection === 'wechat' ? ' is-active' : ''}`}
-            onClick={() => onOpenSettings('wechat')}
-            data-settings-nav="wechat"
+            className={`qq-group__row qq-sidebar__settings-entry${activeView === 'settings' ? ' is-active' : ''}`}
+            onClick={() => onOpenSettings()}
+            data-settings-nav="settings"
+            aria-current={activeView === 'settings' ? 'true' : undefined}
           >
-            <Glyph name="database" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">微信数据</span>
+            <Glyph name="settings" size={14} className="qq-group__row-icon" />
+            <span className="qq-group__label">系统设置</span>
             <Glyph name="chevron-right" size={10} className="qq-group__row-tail" />
           </button>
-          <button
-            type="button"
-            className={`qq-group__row${activeView === 'settings' && settingsSection === 'ai' ? ' is-active' : ''}`}
-            onClick={() => onOpenSettings('ai')}
-            data-settings-nav="ai"
-          >
-            <Glyph name="bot" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">AI 引擎</span>
-            <Glyph name="chevron-right" size={10} className="qq-group__row-tail" />
-          </button>
-          <button
-            type="button"
-            className={`qq-group__row${activeView === 'settings' && settingsSection === 'sync' ? ' is-active' : ''}`}
-            onClick={() => onOpenSettings('sync')}
-            data-settings-nav="sync"
-          >
-            <Glyph name="sync" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">同步与提醒</span>
-            <Glyph name="chevron-right" size={10} className="qq-group__row-tail" />
-          </button>
-          <button
-            type="button"
-            className={`qq-group__row${activeView === 'settings' && settingsSection === 'system' ? ' is-active' : ''}`}
-            onClick={() => onOpenSettings('system')}
-            data-settings-nav="system"
-          >
-            <Glyph name="shield" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">系统与环境</span>
-            <Glyph name="chevron-right" size={10} className="qq-group__row-tail" />
-          </button>
-          <button type="button" className={`qq-group__row${floatVisible ? ' is-on' : ''}`} onClick={onOpenFloat}>
-            <Glyph name="float" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">置顶浮窗</span>
-            <span className={`qq-mini-tag${floatVisible ? ' is-on' : ''}`}>{floatVisible ? '已显示' : '打开'}</span>
-          </button>
-          <button type="button" className={`qq-group__row${pillVisible ? ' is-on' : ''}`} onClick={onOpenPill}>
-            <Glyph name="pill" size={14} className="qq-group__row-icon" />
-            <span className="qq-group__label">边缘悬浮球</span>
-            <span className={`qq-mini-tag${pillVisible ? ' is-on' : ''}`}>{pillVisible ? '已显示' : '打开'}</span>
-          </button>
-        </CollapsibleGroup>
+        </section>
       </div>
 
       <div className="qq-sidebar__bottom">

@@ -1,7 +1,7 @@
 import { create } from 'zustand';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { TauriCoreClient, isTauriRuntime, parseCoreError } from '../api/client';
-import { isRecord, normalizeAlertTasks } from '../api/normalize';
+import { isRecord, normalizeSyncCompleted, normalizeSyncProgress } from '../api/normalize';
 import {
   activateProvider,
   canTogglePreview,
@@ -57,14 +57,23 @@ export interface SyncProgressState {
   current: number;
   total: number;
   percent: number;
+  sessionsDone: number;
+  sessionsTotal: number;
+  sessionsFailed: number;
+  tasksCreated: number;
+  totalNewMessages: number;
 }
 
 export interface LastSyncSummary {
   runId: string;
   mode: string;
   tasksCreated: number;
+  tasksUpdated: number;
   sessionsScanned: number;
   messagesScanned: number;
+  sessionsFailed: number;
+  totalNewMessages: number;
+  error: string | null;
   at: string;
 }
 
@@ -77,6 +86,7 @@ export interface FloatPrefs {
 export type UndoEntry =
   | {
       id: string;
+      opId: string;
       label: string;
       kind: 'patch';
       taskId: string;
@@ -85,6 +95,7 @@ export type UndoEntry =
     }
   | {
       id: string;
+      opId: string;
       label: string;
       kind: 'restore';
       snapshots: TaskRestoreInput[];
@@ -92,6 +103,7 @@ export type UndoEntry =
     }
   | {
       id: string;
+      opId: string;
       label: string;
       kind: 'bulk-status';
       previous: Array<{ id: string; status: TaskStatus }>;
@@ -130,6 +142,8 @@ export interface AppStoreData {
   config: CoreConfig | null;
   wechat: WechatStatus | null;
   tasks: Task[];
+  /** Full-DB done count from `GET /v1/tasks` (`done_total`), or null when unavailable. */
+  doneTotal: number | null;
   sort: SortMode;
   activeView: ActiveView;
   settingsSection: SettingsSection;
@@ -319,6 +333,7 @@ function createInitialData(): AppStoreData {
     config: null,
     wechat: null,
     tasks: [],
+    doneTotal: null,
     sort: 'smart',
     activeView: 'tasks',
     settingsSection: 'wechat',
@@ -383,6 +398,29 @@ let undoSeq = 0;
 let undoTimer: ReturnType<typeof setTimeout> | null = null;
 const UNDO_TTL_MS = 8_000;
 
+/** Per-resource request versions: stale responses never overwrite newer state. */
+const resourceVersions = { tasks: 0, config: 0, health: 0, wechat: 0, runs: 0 };
+/** Terminal run IDs already toasted/recorded (SSE + polling reconciliation dedupe). */
+const completedRunIds = new Set<string>();
+let pollingRunId: string | null = null;
+
+function bumpResourceVersion(resource: keyof typeof resourceVersions): number {
+  resourceVersions[resource] += 1;
+  return resourceVersions[resource];
+}
+
+function isLatestResourceVersion(resource: keyof typeof resourceVersions, version: number): boolean {
+  return resourceVersions[resource] === version;
+}
+
+function bumpAllResourceVersions(): void {
+  resourceVersions.tasks += 1;
+  resourceVersions.config += 1;
+  resourceVersions.health += 1;
+  resourceVersions.wechat += 1;
+  resourceVersions.runs += 1;
+}
+
 function clearUndoTimer(): void {
   if (undoTimer !== null) {
     clearTimeout(undoTimer);
@@ -395,6 +433,7 @@ function stopPolling(): void {
     clearTimeout(pollTimer);
     pollTimer = null;
   }
+  pollingRunId = null;
 }
 
 function stopEventSubscription(): void {
@@ -412,28 +451,84 @@ function strOf(value: unknown, fallback = ''): string {
   return typeof value === 'string' ? value : fallback;
 }
 
-function numOf(value: unknown, fallback = 0): number {
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  if (typeof value === 'string' && value.trim() !== '' && Number.isFinite(Number(value))) return Number(value);
-  return fallback;
+function normalizeProgressPayload(payload: unknown): SyncProgressState {
+  const info = normalizeSyncProgress(payload);
+  return {
+    runId: info.runId,
+    phase: info.phase,
+    message: info.message || progressMessageForPhase(info.phase),
+    current: info.current,
+    total: info.total,
+    percent: info.percent,
+    sessionsDone: info.sessionsDone,
+    sessionsTotal: info.sessionsTotal,
+    sessionsFailed: info.sessionsFailed,
+    tasksCreated: info.tasksCreated,
+    totalNewMessages: info.totalNewMessages,
+  };
 }
 
-function normalizeProgressPayload(payload: unknown): SyncProgressState {
-  const raw = isRecord(payload) ? payload : {};
-  const current = numOf(raw.current ?? raw.done, 0);
-  const total = numOf(raw.total, 0);
-  let percent = numOf(raw.percent ?? raw.progress ?? raw.pct, Number.NaN);
-  if (!Number.isFinite(percent)) percent = total > 0 ? Math.round((current / total) * 100) : 0;
-  const phase = strOf(raw.phase ?? raw.stage, 'working');
-  const message = strOf(raw.message ?? raw.detail, '') || progressMessageForPhase(phase);
+function makeProgress(
+  runId: string,
+  phase: string,
+  message: string,
+  percent = 0,
+): SyncProgressState {
   return {
-    runId: strOf(raw.run_id ?? raw.runId),
+    runId,
     phase,
     message,
-    current,
-    total,
-    percent: Math.max(0, Math.min(100, Math.round(percent))),
+    current: 0,
+    total: 0,
+    percent,
+    sessionsDone: 0,
+    sessionsTotal: 0,
+    sessionsFailed: 0,
+    tasksCreated: 0,
+    totalNewMessages: 0,
   };
+}
+
+function summaryFromRun(run: SyncRun): LastSyncSummary {
+  return {
+    runId: run.id,
+    mode: run.mode,
+    tasksCreated: run.tasksCreated,
+    tasksUpdated: run.tasksUpdated,
+    sessionsScanned: run.sessionsScanned,
+    messagesScanned: run.messagesScanned,
+    sessionsFailed: run.sessionsFailed ?? 0,
+    totalNewMessages: run.totalNewMessages ?? run.messagesScanned,
+    error: run.error,
+    at: run.finishedAt ?? run.startedAt ?? new Date().toISOString(),
+  };
+}
+
+function isFailedSyncStatus(status: string, error: string | null): boolean {
+  const normalized = status.trim().toLowerCase();
+  return normalized === 'failed' || normalized === 'error' || (error !== null && error.trim() !== '');
+}
+
+function syncToastFor(summary: LastSyncSummary, status = 'completed'): { kind: ToastKind; text: string } {
+  if (isFailedSyncStatus(status, summary.error)) {
+    const detail =
+      summary.error?.trim() ||
+      (summary.sessionsFailed > 0 ? `${summary.sessionsFailed} 个会话处理失败` : '未知错误');
+    return { kind: 'error', text: `同步失败：${detail}` };
+  }
+  if (summary.sessionsFailed > 0) {
+    return {
+      kind: 'warn',
+      text: `同步完成 · 新增 ${summary.tasksCreated} 条待办 · ${summary.sessionsFailed} 个会话失败`,
+    };
+  }
+  return { kind: 'success', text: `同步完成 · 新增 ${summary.tasksCreated} 条待办` };
+}
+
+/** Adjust the known full-DB done count for local single-task mutations, clamped >= 0. */
+function adjustDoneTotal(doneTotal: number | null, delta: number): number | null {
+  if (typeof doneTotal !== 'number' || !Number.isFinite(doneTotal) || delta === 0) return doneTotal;
+  return Math.max(0, doneTotal + delta);
 }
 
 function progressMessageForPhase(phase: string): string {
@@ -482,20 +577,50 @@ export const useAppStore = create<AppStore>()((set, get) => {
   function armUndo(input: UndoEntryInput): void {
     clearUndoTimer();
     undoSeq += 1;
+    const opId = `undo_${Date.now()}_${undoSeq}`;
     const entry = {
       ...input,
-      id: `undo_${Date.now()}_${undoSeq}`,
+      id: opId,
+      opId,
       expiresAt: Date.now() + UNDO_TTL_MS,
     } as UndoEntry;
     set({ undoEntry: entry });
     undoTimer = setTimeout(() => {
       undoTimer = null;
       const current = get().undoEntry;
-      if (current && current.id === entry.id) set({ undoEntry: null });
+      if (current && current.opId === opId) set({ undoEntry: null });
     }, UNDO_TTL_MS);
     if (typeof undoTimer === 'object' && undoTimer !== null && 'unref' in undoTimer && typeof undoTimer.unref === 'function') {
       undoTimer.unref();
     }
+  }
+
+  /**
+   * Reconcile `syncing` with `GET /v1/health` `sync_running`:
+   * - false clears stuck "同步中…" state (e.g., after SSE reconnect / window re-show);
+   * - true enters reconciling state when another window/scheduler/MCP owns the run.
+   */
+  function reconcileSyncWithHealth(health: HealthResponse): void {
+    const running = health.syncRunning === true;
+    const current = get();
+    if (!running) {
+      if (current.syncing) {
+        stopPolling();
+        set({ syncing: false, syncProgress: null });
+        void get().refreshTasks();
+        void get().refreshSyncRuns();
+      }
+      return;
+    }
+    if (!current.syncing) {
+      set({ syncing: true, syncProgress: makeProgress('', 'working', '正在同步微信群消息…') });
+      scheduleSyncPolling('');
+    }
+  }
+
+  /** Start run reconciliation when a sync was started by another window/scheduler/MCP. */
+  function startSyncReconciliation(runId: string): void {
+    scheduleSyncPolling(runId);
   }
 
   function attachProviderSubscription(): void {
@@ -511,6 +636,8 @@ export const useAppStore = create<AppStore>()((set, get) => {
     stopEventSubscription();
     clearUndoTimer();
     setActiveProvider(null);
+    bumpAllResourceVersions();
+    completedRunIds.clear();
     activateProvider(mode);
     set({
       providerMode: mode,
@@ -522,6 +649,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       config: null,
       wechat: null,
       tasks: [],
+      doneTotal: null,
       syncRuns: [],
       syncProgress: null,
       lastSyncSummary: null,
@@ -609,6 +737,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async refreshAll(): Promise<void> {
       const client = getActiveProvider().client;
       const state = get();
+      const tokens = {
+        tasks: bumpResourceVersion('tasks'),
+        config: bumpResourceVersion('config'),
+        health: bumpResourceVersion('health'),
+        wechat: bumpResourceVersion('wechat'),
+        runs: bumpResourceVersion('runs'),
+      };
       set({ loading: state.bootstrapped ? state.loading : true });
       const [healthR, configR, tasksR, wechatR, runsR] = await Promise.allSettled([
         client.health(),
@@ -618,73 +753,100 @@ export const useAppStore = create<AppStore>()((set, get) => {
         client.listSyncRuns(),
       ]);
       const patch: Partial<AppStoreData> = {};
-      if (healthR.status === 'fulfilled') patch.health = healthR.value;
-      if (configR.status === 'fulfilled') patch.config = configR.value;
-      if (tasksR.status === 'fulfilled') patch.tasks = tasksR.value.tasks;
-      if (wechatR.status === 'fulfilled') patch.wechat = wechatR.value;
-      if (runsR.status === 'fulfilled') {
+      let appliedHealth: HealthResponse | null = null;
+      const healthFresh = healthR.status === 'fulfilled' && isLatestResourceVersion('health', tokens.health);
+      if (healthFresh) {
+        patch.health = healthR.value;
+        appliedHealth = healthR.value;
+      }
+      if (configR.status === 'fulfilled' && isLatestResourceVersion('config', tokens.config)) {
+        patch.config = configR.value;
+      }
+      if (tasksR.status === 'fulfilled' && isLatestResourceVersion('tasks', tokens.tasks)) {
+        patch.tasks = tasksR.value.tasks;
+        patch.doneTotal = tasksR.value.doneTotal ?? null;
+      }
+      if (wechatR.status === 'fulfilled' && isLatestResourceVersion('wechat', tokens.wechat)) {
+        patch.wechat = wechatR.value;
+      }
+      if (runsR.status === 'fulfilled' && isLatestResourceVersion('runs', tokens.runs)) {
         patch.syncRuns = runsR.value;
-        if (!patch.lastSyncSummary && runsR.value.length > 0) {
+        if (runsR.value.length > 0) {
           const latest = pickLatestFinishedRun(runsR.value);
-          if (latest) {
-            patch.lastSyncSummary = {
-              runId: latest.id,
-              mode: latest.mode,
-              tasksCreated: latest.tasksCreated,
-              sessionsScanned: latest.sessionsScanned,
-              messagesScanned: latest.messagesScanned,
-              at: latest.finishedAt ?? latest.startedAt ?? new Date().toISOString(),
-            };
-          }
+          if (latest) patch.lastSyncSummary = summaryFromRun(latest);
         }
       }
       if (get().providerMode === 'mock') {
         patch.connected = true;
         patch.connectionError = null;
-      } else if (healthR.status === 'fulfilled') {
+      } else if (healthFresh) {
         patch.connected = true;
         patch.connectionError = null;
-      } else {
+      } else if (healthR.status === 'rejected' && isLatestResourceVersion('health', tokens.health)) {
         patch.connected = false;
-        if (healthR.status === 'rejected') patch.connectionError = parseCoreError(healthR.reason).message;
+        patch.connectionError = parseCoreError(healthR.reason).message;
       }
       set({ ...patch, loading: false });
+      if (appliedHealth) reconcileSyncWithHealth(appliedHealth);
     },
 
     async refreshTasks(): Promise<void> {
+      const token = bumpResourceVersion('tasks');
       const ok = await safeRefresh(
         () => getActiveProvider().client.listTasks({ sort: 'smart' }),
-        (value) => set({ tasks: value.tasks }),
+        (value) => {
+          if (!isLatestResourceVersion('tasks', token)) return;
+          set({ tasks: value.tasks, doneTotal: value.doneTotal ?? null });
+        },
       );
       if (ok && get().providerMode === 'live' && get().connected) set({ connectionError: null });
     },
 
     async refreshHealth(): Promise<void> {
+      const token = bumpResourceVersion('health');
+      let applied: HealthResponse | null = null;
       const ok = await safeRefresh(
         () => getActiveProvider().client.health(),
-        (value) => set({ health: value }),
+        (value) => {
+          if (!isLatestResourceVersion('health', token)) return;
+          applied = value;
+          set({ health: value });
+        },
       );
       if (ok && get().providerMode === 'live') set({ connected: true, connectionError: null });
+      if (applied) reconcileSyncWithHealth(applied);
     },
 
     async refreshConfig(): Promise<void> {
+      const token = bumpResourceVersion('config');
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
-        (value) => set({ config: value }),
+        (value) => {
+          if (!isLatestResourceVersion('config', token)) return;
+          set({ config: value });
+        },
       );
     },
 
     async refreshWechat(): Promise<void> {
+      const token = bumpResourceVersion('wechat');
       await safeRefresh(
         () => getActiveProvider().client.wechatStatus(),
-        (value) => set({ wechat: value }),
+        (value) => {
+          if (!isLatestResourceVersion('wechat', token)) return;
+          set({ wechat: value });
+        },
       );
     },
 
     async refreshSyncRuns(): Promise<void> {
+      const token = bumpResourceVersion('runs');
       await safeRefresh(
         () => getActiveProvider().client.listSyncRuns(),
-        (value) => set({ syncRuns: value }),
+        (value) => {
+          if (!isLatestResourceVersion('runs', token)) return;
+          set({ syncRuns: value });
+        },
       );
     },
 
@@ -699,6 +861,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             set({ connected: true, connectionError: null, offlineBannerDismissed: false });
             if (state.hostStatus) set({ hostStatus: { ...state.hostStatus, socketReachable: true } });
             if (wasDisconnected || !state.bootstrapped) void refreshTrayFriendly();
+            else void get().refreshHealth();
           } else {
             const reason = strOf(raw.reason, '与核心服务的连接已断开，正在自动重连…');
             set({ connected: false, connectionError: reason });
@@ -706,26 +869,41 @@ export const useAppStore = create<AppStore>()((set, get) => {
           break;
         }
         case 'sync.progress': {
-          set({ syncing: true, syncProgress: normalizeProgressPayload(event.payload) });
+          const progress = normalizeProgressPayload(event.payload);
+          const wasSyncing = state.syncing;
+          set({ syncing: true, syncProgress: progress });
+          if (!wasSyncing) {
+            // Another window / scheduler / MCP started this run: reconcile to completion.
+            startSyncReconciliation(progress.runId);
+          }
           break;
         }
         case 'sync.completed': {
-          const raw = isRecord(event.payload) ? event.payload : {};
+          const completed = normalizeSyncCompleted(event.payload);
           const summary: LastSyncSummary = {
-            runId: strOf(raw.run_id ?? raw.runId),
-            mode: strOf(raw.mode, 'incremental'),
-            tasksCreated: numOf(raw.tasks_created ?? raw.tasksCreated ?? raw.created, 0),
-            sessionsScanned: numOf(raw.sessions_scanned ?? raw.sessionsScanned, 0),
-            messagesScanned: numOf(raw.messages_scanned ?? raw.messagesScanned, 0),
+            runId: completed.runId,
+            mode: completed.mode,
+            tasksCreated: completed.tasksCreated,
+            tasksUpdated: completed.tasksUpdated,
+            sessionsScanned: completed.sessionsScanned,
+            messagesScanned: completed.totalNewMessages,
+            sessionsFailed: completed.sessionsFailed,
+            totalNewMessages: completed.totalNewMessages,
+            error: completed.error,
             at: new Date().toISOString(),
           };
           stopPolling();
           set({ syncing: false, syncProgress: null, lastSyncSummary: summary });
-          get().pushToast('success', `同步完成 · 新增 ${summary.tasksCreated} 条待办`);
+          const alreadyHandled = completed.runId !== '' && completedRunIds.has(completed.runId);
+          if (!alreadyHandled) {
+            if (completed.runId !== '') completedRunIds.add(completed.runId);
+            const toast = syncToastFor(summary, completed.status);
+            get().pushToast(toast.kind, toast.text);
+          }
           // Main owns native alerts: all three windows receive the SSE event,
           // so gating here prevents duplicate notifications per sync burst.
           if (get().route === 'main' && get().config?.notificationsEnabled === true) {
-            dispatchSyncAlerts(normalizeAlertTasks(raw.alert_tasks ?? raw.alertTasks));
+            dispatchSyncAlerts(completed.alertTasks);
           }
           void get().refreshTasks();
           void get().refreshSyncRuns();
@@ -837,6 +1015,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           priority: input.priority,
           deadline_raw: input.deadlineRaw?.trim() ? input.deadlineRaw.trim() : undefined,
         });
+        bumpResourceVersion('tasks');
         set((state) => ({
           tasks: [created, ...state.tasks.filter((task) => task.id !== created.id)],
           creatingTask: false,
@@ -860,9 +1039,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         const updated = await getActiveProvider().client.updateTask(id, patch);
+        let doneDelta = 0;
+        if (previous?.status === 'todo' && updated.status === 'done') doneDelta = 1;
+        else if (previous?.status === 'done' && updated.status === 'todo') doneDelta = -1;
+        bumpResourceVersion('tasks');
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === id ? updated : task)),
           updatingIds: { ...state.updatingIds, [id]: false },
+          ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
         }));
         if (previous) {
           if (statusOnly && patch.status !== undefined) {
@@ -911,10 +1095,16 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         await getActiveProvider().client.deleteTask(id);
+        const doneDelta = previous?.status === 'done' ? -1 : 0;
+        bumpResourceVersion('tasks');
         set((state) => {
           const nextUpdating = { ...state.updatingIds };
           delete nextUpdating[id];
-          return { tasks: state.tasks.filter((task) => task.id !== id), updatingIds: nextUpdating };
+          return {
+            tasks: state.tasks.filter((task) => task.id !== id),
+            updatingIds: nextUpdating,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+          };
         });
         if (previous) {
           armUndo({ kind: 'restore', label: '已删除待办', snapshots: [taskToRestoreInput(previous)] });
@@ -931,17 +1121,28 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async clearDone(): Promise<number> {
       if (get().clearingDone) return 0;
-      const doneCount = get().tasks.filter((task) => task.status === 'done').length;
-      if (doneCount === 0) {
+      const localDoneCount = get().tasks.filter((task) => task.status === 'done').length;
+      const knownDoneCount = get().doneTotal ?? localDoneCount;
+      if (knownDoneCount === 0) {
         get().pushToast('info', '没有已完成的待办');
         return 0;
       }
       set({ clearingDone: true });
       try {
         const result = await getActiveProvider().client.clearDone();
-        set((state) => ({ tasks: state.tasks.filter((task) => task.status !== 'done'), clearingDone: false }));
-        const cleared = result.cleared || doneCount;
-        get().pushToast('success', `已清除 ${cleared} 条已完成待办`);
+        const cleared = Math.max(0, Math.round(result.cleared));
+        if (cleared > 0) {
+          bumpResourceVersion('tasks');
+          set((state) => ({
+            tasks: state.tasks.filter((task) => task.status !== 'done'),
+            doneTotal: 0,
+            clearingDone: false,
+          }));
+          get().pushToast('success', `已清除 ${cleared} 条已完成待办`);
+        } else {
+          set({ clearingDone: false });
+          get().pushToast('info', '没有已完成的待办');
+        }
         return cleared;
       } catch (error) {
         const parsed = parseCoreError(error);
@@ -968,34 +1169,57 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const selected = uniqueIds
         .map((id) => current.find((task) => task.id === id))
         .filter((task): task is Task => Boolean(task));
-      const snapshots = action === 'delete' ? selected.map(taskToRestoreInput) : [];
-      const previous = selected.map((task) => ({ id: task.id, status: task.status }));
-      const idSet = new Set(uniqueIds);
 
       set({ bulkBusy: true });
       try {
         const result = await getActiveProvider().client.bulkTasks(uniqueIds, action);
-        const affected = result.affected || uniqueIds.length;
+        // Respect the server's exact affected count; never substitute the requested count.
+        const affected = Math.max(0, Math.round(result.affected));
+        const hasAffectedIds = Array.isArray(result.affectedIds);
+        const affectedIdList = hasAffectedIds ? result.affectedIds! : affected === 0 ? [] : uniqueIds;
+        const affectedSet = new Set(affectedIdList);
+        const affectedSelected = selected.filter((task) => affectedSet.has(task.id));
+        const previous = affectedSelected.map((task) => ({ id: task.id, status: task.status }));
+
+        bumpResourceVersion('tasks');
+        if (affected === 0) {
+          set({ bulkBusy: false });
+          get().pushToast('info', '没有可操作的待办');
+          await get().refreshTasks();
+          return true;
+        }
+
         if (action === 'delete') {
-          set((state) => ({ tasks: state.tasks.filter((task) => !idSet.has(task.id)), bulkBusy: false }));
+          const doneDelta = -affectedSelected.filter((task) => task.status === 'done').length;
+          set((state) => ({
+            tasks: state.tasks.filter((task) => !affectedSet.has(task.id)),
+            bulkBusy: false,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+          }));
+          const snapshots = affectedSelected.map(taskToRestoreInput);
           if (snapshots.length > 0) {
             armUndo({ kind: 'restore', label: `已批量删除 ${snapshots.length} 项`, snapshots });
           }
           get().pushToast('info', `已批量删除 ${affected} 项待办`);
         } else {
           const nextStatus: TaskStatus = action === 'done' ? 'done' : 'todo';
+          const doneDelta =
+            nextStatus === 'done'
+              ? affectedSelected.filter((task) => task.status === 'todo').length
+              : -affectedSelected.filter((task) => task.status === 'done').length;
           set((state) => ({
             tasks: state.tasks.map((task) =>
-              idSet.has(task.id)
+              affectedSet.has(task.id)
                 ? { ...task, status: nextStatus, completedAt: nextStatus === 'done' ? new Date().toISOString() : null }
                 : task,
             ),
             bulkBusy: false,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
           }));
           if (previous.length > 0) {
             armUndo({
               kind: 'bulk-status',
-              label: action === 'done' ? `已批量完成 ${previous.length} 项` : `已批量设为待办 ${previous.length} 项`,
+              label: action === 'done' ? `已批量完成 ${affected} 项` : `已批量设为待办 ${affected} 项`,
               previous,
             });
           }
@@ -1019,7 +1243,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
           mute_chat: muteChat,
           noise_keyword: noiseKeyword || undefined,
         });
-        set((state) => ({ tasks: state.tasks.filter((item) => item.id !== id) }));
+        const doneDelta = task?.status === 'done' ? -1 : 0;
+        bumpResourceVersion('tasks');
+        set((state) => ({
+          tasks: state.tasks.filter((item) => item.id !== id),
+          ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+        }));
         const mutedChat = result.mutedChat ?? (muteChat && task?.chatName ? task.chatName : null);
         const addedKeyword = result.addedKeyword ?? (noiseKeyword || null);
         if (task) {
@@ -1068,42 +1297,71 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().clearUndo();
         return false;
       }
+      const opId = entry.opId;
+      const isCurrentEntry = (): boolean => get().undoEntry?.opId === opId;
       set({ undoing: true });
       const client = getActiveProvider().client;
       try {
         if (entry.kind === 'patch') {
+          const beforeStatus = get().tasks.find((task) => task.id === entry.taskId)?.status;
           const updated = await client.updateTask(entry.taskId, entry.patch);
+          let doneDelta = 0;
+          if (beforeStatus === 'todo' && updated.status === 'done') doneDelta = 1;
+          else if (beforeStatus === 'done' && updated.status === 'todo') doneDelta = -1;
+          bumpResourceVersion('tasks');
           set((state) => ({
             tasks: state.tasks.map((task) => (task.id === entry.taskId ? updated : task)),
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
           }));
         } else if (entry.kind === 'bulk-status') {
           const todoIds = entry.previous.filter((item) => item.status === 'todo').map((item) => item.id);
           const doneIds = entry.previous.filter((item) => item.status === 'done').map((item) => item.id);
           if (todoIds.length > 0) {
             await client.bulkTasks(todoIds, 'todo');
+            bumpResourceVersion('tasks');
             const todoIdSet = new Set(todoIds);
-            set((state) => ({
-              tasks: state.tasks.map((task) =>
-                todoIdSet.has(task.id) ? { ...task, status: 'todo', completedAt: null } : task,
-              ),
-            }));
+            set((state) => {
+              let doneDelta = 0;
+              const tasks = state.tasks.map((task) => {
+                if (!todoIdSet.has(task.id)) return task;
+                if (task.status === 'done') doneDelta -= 1;
+                return { ...task, status: 'todo' as const, completedAt: null };
+              });
+              return {
+                tasks,
+                ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+              };
+            });
             if (doneIds.length > 0) {
               // Todo items are restored now; shrink the pending Undo entry to
               // the remaining done items so a retry never replays finished work.
               const remaining = entry.previous.filter((item) => item.status === 'done');
-              set({ undoEntry: { ...entry, previous: remaining } });
+              set((state) => {
+                if (state.undoEntry?.opId !== opId) return {};
+                return { undoEntry: { ...entry, previous: remaining } };
+              });
             }
           }
           if (doneIds.length > 0) {
             await client.bulkTasks(doneIds, 'done');
+            bumpResourceVersion('tasks');
             const doneIdSet = new Set(doneIds);
-            set((state) => ({
-              tasks: state.tasks.map((task) =>
-                doneIdSet.has(task.id)
-                  ? { ...task, status: 'done', completedAt: task.completedAt ?? new Date().toISOString() }
-                  : task,
-              ),
-            }));
+            set((state) => {
+              let doneDelta = 0;
+              const tasks = state.tasks.map((task) => {
+                if (!doneIdSet.has(task.id)) return task;
+                if (task.status !== 'done') doneDelta += 1;
+                return {
+                  ...task,
+                  status: 'done' as const,
+                  completedAt: task.completedAt ?? new Date().toISOString(),
+                };
+              });
+              return {
+                tasks,
+                ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+              };
+            });
           }
           await get().refreshTasks();
         } else if (entry.kind === 'restore') {
@@ -1117,22 +1375,37 @@ export const useAppStore = create<AppStore>()((set, get) => {
                 // Merge the tasks already restored and shrink the pending
                 // entry so retrying Undo never duplicates them.
                 const restoredIds = new Set(restored.map((task) => task.id));
+                const doneDelta = restored.filter((task) => task.status === 'done').length;
                 set((state) => ({
                   tasks: [...restored, ...state.tasks.filter((task) => !restoredIds.has(task.id))],
-                  undoEntry: { ...entry, snapshots: entry.snapshots.slice(index) },
+                  ...(state.undoEntry?.opId === opId
+                    ? { undoEntry: { ...entry, snapshots: entry.snapshots.slice(index) } }
+                    : {}),
+                  ...(doneDelta > 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
                 }));
               }
               throw error;
             }
           }
+          bumpResourceVersion('tasks');
+          const doneDelta = restored.filter((task) => task.status === 'done').length;
           set((state) => {
             const restoredIds = new Set(restored.map((task) => task.id));
             const remaining = state.tasks.filter((task) => !restoredIds.has(task.id));
-            return { tasks: [...restored, ...remaining] };
+            return {
+              tasks: [...restored, ...remaining],
+              ...(doneDelta > 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+            };
           });
         }
-        clearUndoTimer();
-        set({ undoEntry: null, undoing: false });
+        if (isCurrentEntry()) {
+          clearUndoTimer();
+          set({ undoEntry: null, undoing: false });
+        } else {
+          // A newer Undo entry (opId) was armed while this undo was in flight;
+          // never clear or overwrite it with this operation's fallback.
+          set({ undoing: false });
+        }
         get().pushToast('info', '已撤销上一步操作');
         return true;
       } catch (error) {
@@ -1155,7 +1428,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const initialMessage = mode === 'rescan' ? `正在补扫最近 ${lookbackHours ?? 3} 小时的消息…` : '正在启动增量同步…';
       set({
         syncing: true,
-        syncProgress: { runId: '', phase: 'start', message: initialMessage, current: 0, total: 0, percent: 4 },
+        syncProgress: makeProgress('', 'start', initialMessage, 4),
       });
       try {
         const request = mode === 'rescan' ? { mode, lookback_hours: lookbackHours ?? 3 } : { mode };
@@ -1163,7 +1436,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         set((state) => ({
           syncProgress: state.syncProgress
             ? { ...state.syncProgress, runId: started.runId, message: '同步任务已启动，正在读取本地数据库…', percent: 10 }
-            : { runId: started.runId, phase: 'start', message: '同步任务已启动…', current: 0, total: 0, percent: 10 },
+            : makeProgress(started.runId, 'start', '同步任务已启动…', 10),
         }));
         if (get().providerMode === 'live') scheduleSyncPolling(started.runId);
         return true;
@@ -1268,6 +1541,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set({ savingConfig: true });
       try {
         const saved = await getActiveProvider().client.updateConfig(update);
+        bumpResourceVersion('config');
         set({ config: saved, savingConfig: false });
         get().pushToast('success', '配置已保存');
         return saved;
@@ -1496,10 +1770,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
   function scheduleSyncPolling(runId: string): void {
     stopPolling();
+    pollingRunId = runId;
     const startedAt = Date.now();
     const poll = async (): Promise<void> => {
       const state = get();
-      if (!state.syncing || state.providerMode !== 'live') {
+      if (!state.syncing) {
         stopPolling();
         return;
       }
@@ -1512,22 +1787,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
       }
       try {
         const runs = await getActiveProvider().client.listSyncRuns();
-        const run = runs.find((item) => item.id === runId) ?? runs[0];
+        const run = (runId ? runs.find((item) => item.id === runId) : undefined) ?? runs[0];
         if (run && (run.status === 'completed' || run.status === 'failed' || run.status === 'error')) {
           stopPolling();
-          const summary: LastSyncSummary = {
-            runId: run.id,
-            mode: run.mode,
-            tasksCreated: run.tasksCreated,
-            sessionsScanned: run.sessionsScanned,
-            messagesScanned: run.messagesScanned,
-            at: run.finishedAt ?? new Date().toISOString(),
-          };
+          const summary = summaryFromRun(run);
           set({ syncing: false, syncProgress: null, syncRuns: runs, lastSyncSummary: summary });
-          if (run.status === 'failed' || run.status === 'error') {
-            get().pushToast('error', `同步失败：${run.error ?? '未知错误'}`);
-          } else {
-            get().pushToast('success', `同步完成 · 新增 ${run.tasksCreated} 条待办`);
+          if (!completedRunIds.has(run.id)) {
+            completedRunIds.add(run.id);
+            const toast = syncToastFor(summary, run.status);
+            get().pushToast(toast.kind, toast.text);
           }
           void get().refreshTasks();
           void get().refreshHealth();
@@ -1537,6 +1805,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       } catch {
         // transient errors — keep polling until timeout
       }
+      if (pollingRunId !== runId) return;
       pollTimer = setTimeout(() => {
         void poll();
       }, 1500);
@@ -1552,6 +1821,8 @@ export function resetAppStore(): void {
   stopPolling();
   stopEventSubscription();
   clearUndoTimer();
+  bumpAllResourceVersions();
+  completedRunIds.clear();
   setActiveProvider(null);
   bootstrapPromise = null;
   toastSeq = 0;

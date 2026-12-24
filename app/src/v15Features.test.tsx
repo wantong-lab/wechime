@@ -214,15 +214,11 @@ describe('v1.5 attachmentExtractEnabled config, mock persistence & SettingsTab t
 
   it('AI 引擎 tab wires 附件正文抽取 through dirty tracking, reset and save', async () => {
     const { client, container } = await bootMain();
-    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="ai-settings"]') as HTMLButtonElement);
-    await waitFor(() => expect(screen.getByRole('heading', { name: 'AI 引擎' })).toBeTruthy());
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
-    expect(screen.getByText('附件正文抽取（DOCX / XLSX / 文本 PDF）')).toBeTruthy();
-    expect(
-      screen.getByText(
-        '自动从本机微信已下载的 Word / Excel / 文本 PDF 附件中抽取关键摘要与截止时间（单文件 ≤ 8 MiB，纯本地只读；加密或扫描 PDF 自动跳过）',
-      ),
-    ).toBeTruthy();
+    expect(screen.getByText('附件正文抽取')).toBeTruthy();
     const initialToggle = screen.getByRole('switch', { name: '启用附件正文抽取' });
     expect(initialToggle.getAttribute('aria-checked')).toBe('true');
     expect(screen.queryByText('● 有未保存的修改')).toBeNull();
@@ -543,16 +539,15 @@ describe('v1.5 ChatSearchModal entry points, IME guards & search', () => {
     fireEvent.click(screen.getByRole('button', { name: '查聊天' }));
     const dialog = await screen.findByRole('dialog', { name: '查聊天' });
     expect(dialog.getAttribute('aria-modal')).toBe('true');
-    expect(dialog.textContent).toContain('安全只读');
-    expect(dialog.textContent).toContain('仅检索本地已解密微信记录 · 零发送');
+    expect(dialog.textContent).not.toContain('安全只读');
+    expect(dialog.textContent).not.toContain('零发送');
     expect(screen.getByLabelText('搜索聊天关键词')).toBeTruthy();
     expect(screen.getByLabelText('限定群聊或联系人')).toBeTruthy();
     for (const label of ['全部', '今天', '近 7 天', '近 30 天']) {
       expect(within(dialog).getByRole('button', { name: label })).toBeTruthy();
     }
     expect(within(dialog).getByRole('button', { name: '全部' }).getAttribute('aria-pressed')).toBe('true');
-    expect(dialog.textContent).toContain('输入关键词、群聊或联系人，选择时间范围后开始只读检索');
-    expect(dialog.textContent).toContain('支持按关键词、群聊 / 联系人（可选）和今天 / 近 7 天 / 近 30 天筛选');
+    expect(dialog.textContent).toContain('输入关键词或会话开始搜索');
     expect(dialog.textContent).not.toContain('发送人');
 
     // Escape must not close while a Chinese IME composition is active.
@@ -814,7 +809,6 @@ describe('v1.5 ChatSearchModal entry points, IME guards & search', () => {
 
     await waitFor(() => expect(contextDialog.querySelector('.qq-chat-msg.is-anchor')).toBeTruthy());
     expect(contextDialog.textContent).toContain('聊天记录上下文 · 项目交付群');
-    expect(contextDialog.textContent).toContain('只读记录');
     expect(contextDialog.textContent).toContain(`定位消息 #${seq}`);
     const anchors = contextDialog.querySelectorAll('.qq-chat-msg.is-anchor');
     expect(anchors).toHaveLength(1);
