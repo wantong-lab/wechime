@@ -599,3 +599,186 @@ func TestQueryMessagesSQLRejectsInvalidTableName(t *testing.T) {
 		t.Fatalf("invalid table error = %v", err)
 	}
 }
+
+func TestEpochMillisSortSeqSearchAndContext(t *testing.T) {
+	base := int64(1798020000)
+	mkSeq := func(sec, sub int64) int64 { return sec*1000 + sub }
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testFriend, Remark: "小明"}},
+		Sessions: []testutil.SessionRow{{Username: testFriend, LastTimestamp: base + 1}},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: mkSeq(base, 999), Time: base, Content: "边界测试前"},
+			{Talker: testFriend, Seq: mkSeq(base+1, 0), Time: base + 1, Content: "边界测试起点"},
+			{Talker: testFriend, Seq: mkSeq(base+1, 999), Time: base + 1, Content: "边界测试终点"},
+			{Talker: testFriend, Seq: mkSeq(base+2, 0), Time: base + 2, Content: "边界测试后"},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, decRoot, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+
+	table := "Msg_" + md5Hex(testFriend)
+	db, err := openReadOnly(filepath.Join(decRoot, acc.Wxid, "message", "message_4.db"))
+	if err != nil {
+		t.Fatalf("open plaintext shard: %v", err)
+	}
+	epoch := usesEpochMillisSortSeq(ctx, db, table)
+	_ = db.Close()
+	if !epoch {
+		t.Fatal("usesEpochMillisSortSeq = false for epoch-ms sort_seq table")
+	}
+
+	// Exact boundary seconds: start*1000 .. end*1000+999.
+	res, err := r.SearchMessages(ctx, ChatSearchQuery{
+		Q: "边界测试", Talkers: []string{testFriend}, StartTime: base + 1, EndTime: base + 1, Limit: 10,
+	})
+	if err != nil {
+		t.Fatalf("SearchMessages epoch boundary: %v", err)
+	}
+	if res.TotalMatched != 2 || len(res.Results) != 2 {
+		t.Fatalf("epoch boundary search = %+v", res)
+	}
+	if res.Results[0].Seq != mkSeq(base+1, 999) || res.Results[1].Seq != mkSeq(base+1, 0) {
+		t.Fatalf("epoch boundary seqs = %+v", res.Results)
+	}
+
+	// Broad (no explicit talkers) path uses the same epoch-ms boundary SQL.
+	broad, err := r.SearchMessages(ctx, ChatSearchQuery{
+		Q: "边界测试", StartTime: base + 1, EndTime: base + 1, Limit: 10,
+	})
+	if err != nil || broad.TotalMatched != 2 || len(broad.Results) != 2 {
+		t.Fatalf("epoch broad search = %+v %v", broad, err)
+	}
+
+	// Anchored context uses sort_seq < / > when anchor.Seq is epoch-ms.
+	anchorSeq := mkSeq(base+1, 0)
+	around, err := r.GetContextAround(ctx, testFriend, anchorSeq, 0, 1, 1)
+	if err != nil {
+		t.Fatalf("epoch anchored context: %v", err)
+	}
+	if len(around.Messages) != 3 {
+		t.Fatalf("epoch anchored messages = %+v", around.Messages)
+	}
+	if around.Messages[0].Seq != mkSeq(base, 999) ||
+		around.Messages[1].Seq != anchorSeq || !around.Messages[1].IsAnchor ||
+		around.Messages[2].Seq != mkSeq(base+1, 999) {
+		t.Fatalf("epoch anchored context = %+v", around.Messages)
+	}
+
+	// Source-time fallback uses sort_seq <= sourceTime*1000+999.
+	fallback, err := r.GetContextAround(ctx, testFriend, 0, base+1, 1, 1)
+	if err != nil {
+		t.Fatalf("epoch sourceTime context: %v", err)
+	}
+	if len(fallback.Messages) != 3 {
+		t.Fatalf("epoch fallback messages = %+v", fallback.Messages)
+	}
+	if fallback.Messages[0].Seq != mkSeq(base+1, 0) ||
+		fallback.Messages[1].Seq != mkSeq(base+1, 999) || !fallback.Messages[1].IsAnchor ||
+		fallback.Messages[2].Seq != mkSeq(base+2, 0) {
+		t.Fatalf("epoch sourceTime context = %+v", fallback.Messages)
+	}
+}
+
+func TestSmallSortSeqCreateTimePathRegression(t *testing.T) {
+	base := int64(1798020000)
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testFriend, Remark: "小明"}},
+		Sessions: []testutil.SessionRow{{Username: testFriend, LastTimestamp: base + 20}},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: base, Content: "小序号一"},
+			{Talker: testFriend, Seq: 2, Time: base + 10, Content: "小序号二"},
+			{Talker: testFriend, Seq: 3, Time: base + 20, Content: "小序号三"},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, decRoot, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+
+	table := "Msg_" + md5Hex(testFriend)
+	db, err := openReadOnly(filepath.Join(decRoot, acc.Wxid, "message", "message_4.db"))
+	if err != nil {
+		t.Fatalf("open plaintext shard: %v", err)
+	}
+	epoch := usesEpochMillisSortSeq(ctx, db, table)
+	_ = db.Close()
+	if epoch {
+		t.Fatal("usesEpochMillisSortSeq = true for small sort_seq table")
+	}
+
+	res, err := r.SearchMessages(ctx, ChatSearchQuery{
+		Q: "小序号", Talkers: []string{testFriend}, StartTime: base + 10, EndTime: base + 10, Limit: 10,
+	})
+	if err != nil || res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 2 {
+		t.Fatalf("small-seq search = %+v %v", res, err)
+	}
+	broad, err := r.SearchMessages(ctx, ChatSearchQuery{
+		Q: "小序号", StartTime: base + 10, EndTime: base + 10, Limit: 10,
+	})
+	if err != nil || broad.TotalMatched != 1 || len(broad.Results) != 1 || broad.Results[0].Seq != 2 {
+		t.Fatalf("small-seq broad search = %+v %v", broad, err)
+	}
+
+	around, err := r.GetContextAround(ctx, testFriend, 2, 0, 1, 1)
+	if err != nil || len(around.Messages) != 3 {
+		t.Fatalf("small-seq anchored context = %+v %v", around, err)
+	}
+	if around.Messages[0].Seq != 1 || around.Messages[1].Seq != 2 || !around.Messages[1].IsAnchor || around.Messages[2].Seq != 3 {
+		t.Fatalf("small-seq anchored messages = %+v", around.Messages)
+	}
+	fallback, err := r.GetContextAround(ctx, testFriend, 0, base+10, 1, 1)
+	if err != nil || len(fallback.Messages) != 3 {
+		t.Fatalf("small-seq fallback context = %+v %v", fallback, err)
+	}
+	if fallback.Messages[0].Seq != 1 || fallback.Messages[1].Seq != 2 || !fallback.Messages[1].IsAnchor || fallback.Messages[2].Seq != 3 {
+		t.Fatalf("small-seq fallback messages = %+v", fallback.Messages)
+	}
+}
+
+func TestSearchMessagesBroadShardFirstEarlyStop(t *testing.T) {
+	base := int64(1798020000)
+	newer := make([]testutil.MessageRow, 0, 65)
+	for i := 0; i < 65; i++ {
+		newer = append(newer, testutil.MessageRow{
+			Talker: testFriend, Seq: int64(i + 1), Time: base + int64(100+i), Type: 1,
+			Content: "早停测试新分片",
+		})
+	}
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testFriend, Remark: "小明"}},
+		Sessions: []testutil.SessionRow{{Username: testFriend, LastTimestamp: base + 200}},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: base, Type: 1, Content: "早停测试旧分片"},
+		},
+		ExtraMessageShards: map[int][]testutil.MessageRow{5: newer},
+		Shard:              4,
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+
+	res, err := r.SearchMessages(ctx, ChatSearchQuery{Q: "早停测试", EndTime: base + 500, Limit: 1})
+	if err != nil {
+		t.Fatalf("broad early-stop search: %v", err)
+	}
+	if res.TotalMatched != 65 || !res.Truncated || len(res.Results) != 1 {
+		t.Fatalf("broad early-stop result = %+v", res)
+	}
+	if res.Results[0].Seq != 65 || res.Results[0].Time != base+164 {
+		t.Fatalf("broad early-stop newest hit = %+v", res.Results[0])
+	}
+}

@@ -435,6 +435,7 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 		db             *sql.DB
 		existingTables map[string]bool
 		idMap          map[int64]string
+		epochSort      map[string]bool
 	}
 	shards := make([]searchShard, 0, len(shardList))
 	defer func() {
@@ -471,101 +472,189 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 			db:             db,
 			existingTables: tables,
 			idMap:          idMap,
+			epochSort:      make(map[string]bool),
 		})
 	}
 
 	// Push time-range and keyword filters into SQLite. Rows with any
 	// compress_content always pass so zstd decoding stays lossless; the Go
-	// haystack check below still verifies every returned row.
-	where := make([]string, 0, 3)
-	whereArgs := make([]any, 0, 3)
-	if q.StartTime > 0 {
-		where = append(where, "create_time >= ?")
-		whereArgs = append(whereArgs, q.StartTime)
-	}
-	if q.EndTime > 0 {
-		where = append(where, "create_time <= ?")
-		whereArgs = append(whereArgs, q.EndTime)
-	}
+	// haystack check below still verifies every returned row. Epoch-ms tables
+	// filter and order by indexed sort_seq so SQLite avoids a full scan/sort.
+	keywordClause := ""
 	if lowerKeyword != "" {
-		where = append(where, "((compress_content IS NOT NULL AND length(compress_content) > 0) OR substr(CAST(message_content AS BLOB), 1, 4) = X'28B52FFD' OR instr(lower(CAST(message_content AS TEXT)), ?) > 0)")
-		whereArgs = append(whereArgs, lowerKeyword)
+		keywordClause = "((compress_content IS NOT NULL AND length(compress_content) > 0) OR substr(CAST(message_content AS BLOB), 1, 4) = X'28B52FFD' OR instr(lower(CAST(message_content AS TEXT)), ?) > 0)"
 	}
-	clause := ""
-	if len(where) > 0 {
-		clause = " WHERE " + strings.Join(where, " AND ")
+	buildSearchClause := func(epochSort bool) (string, []any) {
+		where := make([]string, 0, 3)
+		args := make([]any, 0, 3)
+		if epochSort {
+			if q.StartTime > 0 {
+				where = append(where, "sort_seq >= ?")
+				args = append(args, q.StartTime*1000)
+			}
+			if q.EndTime > 0 {
+				where = append(where, "sort_seq <= ?")
+				args = append(args, q.EndTime*1000+999)
+			}
+		} else {
+			if q.StartTime > 0 {
+				where = append(where, "create_time >= ?")
+				args = append(args, q.StartTime)
+			}
+			if q.EndTime > 0 {
+				where = append(where, "create_time <= ?")
+				args = append(args, q.EndTime)
+			}
+		}
+		if keywordClause != "" {
+			where = append(where, keywordClause)
+			args = append(args, lowerKeyword)
+		}
+		if len(where) == 0 {
+			return "", args
+		}
+		return " WHERE " + strings.Join(where, " AND "), args
+	}
+
+	queryShard := func(sh *searchShard, table, talkerID string, isChatroom bool, order string, limit int) ([]Message, error) {
+		if !sh.existingTables[table] {
+			return nil, nil
+		}
+		epochSort, ok := sh.epochSort[table]
+		if !ok {
+			epochSort = usesEpochMillisSortSeq(ctx, sh.db, table)
+			sh.epochSort[table] = epochSort
+		}
+		clause, args := buildSearchClause(epochSort)
+		return r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+			clause, args, order, limit, messageSQLMeta{
+				skipTableCheck: true,
+				idMap:          sh.idMap,
+				idMapLoaded:    true,
+				orderBySortSeq: epochSort,
+			})
 	}
 
 	var matches []Message
 	names := map[string]string{}
-	for _, cand := range candidates {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+	appendMatch := func(talker string, m Message) bool {
+		if q.StartTime > 0 && m.Time < q.StartTime {
+			return false
 		}
+		if q.EndTime > 0 && m.Time > q.EndTime {
+			return false
+		}
+		if lowerKeyword != "" && !strings.Contains(chatMessageHaystack(m), lowerKeyword) {
+			return false
+		}
+		if senderToken != "" && !messageMatchesSender(talker, m, senderToken, aliases) {
+			return false
+		}
+		matches = append(matches, m)
 		if len(matches) >= maxSearchTotalMatches {
-			break
+			truncated = true
+			return true
 		}
-		table := "Msg_" + md5Hex(cand.talker)
-		isChatroom := strings.HasSuffix(cand.talker, "@chatroom")
-		var msgs []Message
-		hitScanCap := false
-		for _, sh := range shards {
+		return false
+	}
+
+	if len(q.Talkers) == 0 {
+		// Broad search: scan shards newest -> oldest. Once enough matches are
+		// found in newer shards, older shards (strictly earlier by TimeStamp)
+		// cannot contribute newer results, so stop early.
+		earlyStopAfter := limit * 3
+		if earlyStopAfter < 60 {
+			earlyStopAfter = 60
+		}
+		for si := range shards {
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if !sh.existingTables[table] {
-				continue
-			}
-			part, err := r.queryMessagesSQLWithMeta(ctx, sh.db, table, cand.talker, isChatroom, sh.rel,
-				clause, whereArgs, "DESC", scanCap, messageSQLMeta{
-					skipTableCheck: true,
-					idMap:          sh.idMap,
-					idMapLoaded:    true,
-				})
-			if err != nil {
-				if ctxErr := ctx.Err(); ctxErr != nil {
-					return nil, ctxErr
+			sh := &shards[si]
+			for _, cand := range candidates {
+				if err := ctx.Err(); err != nil {
+					return nil, err
 				}
-				return nil, err
+				if len(matches) >= maxSearchTotalMatches {
+					break
+				}
+				table := "Msg_" + md5Hex(cand.talker)
+				isChatroom := strings.HasSuffix(cand.talker, "@chatroom")
+				part, err := queryShard(sh, table, cand.talker, isChatroom, "DESC", scanCap)
+				if err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, ctxErr
+					}
+					return nil, err
+				}
+				if len(part) >= scanCap {
+					truncated = true
+				}
+				names[cand.talker] = cand.name
+				for _, m := range part {
+					if appendMatch(cand.talker, m) {
+						break
+					}
+				}
 			}
-			if len(part) >= scanCap {
-				hitScanCap = true
-			}
-			msgs = append(msgs, part...)
-		}
-		sort.SliceStable(msgs, func(i, j int) bool {
-			if msgs[i].Time != msgs[j].Time {
-				return msgs[i].Time < msgs[j].Time
-			}
-			if msgs[i].Seq != msgs[j].Seq {
-				return msgs[i].Seq < msgs[j].Seq
-			}
-			return msgs[i].DB < msgs[j].DB
-		})
-		if len(msgs) > scanCap {
-			msgs = msgs[len(msgs)-scanCap:]
-		}
-		if hitScanCap || len(msgs) >= scanCap {
-			truncated = true
-		}
-		names[cand.talker] = cand.name
-		for _, m := range msgs {
-			if q.StartTime > 0 && m.Time < q.StartTime {
-				continue
-			}
-			if q.EndTime > 0 && m.Time > q.EndTime {
-				continue
-			}
-			if lowerKeyword != "" && !strings.Contains(chatMessageHaystack(m), lowerKeyword) {
-				continue
-			}
-			if senderToken != "" && !messageMatchesSender(cand.talker, m, senderToken, aliases) {
-				continue
-			}
-			matches = append(matches, m)
 			if len(matches) >= maxSearchTotalMatches {
 				truncated = true
 				break
+			}
+			if si < len(shards)-1 && len(matches) >= earlyStopAfter {
+				truncated = true
+				break
+			}
+		}
+	} else {
+		for _, cand := range candidates {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if len(matches) >= maxSearchTotalMatches {
+				break
+			}
+			table := "Msg_" + md5Hex(cand.talker)
+			isChatroom := strings.HasSuffix(cand.talker, "@chatroom")
+			var msgs []Message
+			hitScanCap := false
+			for si := range shards {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
+				sh := &shards[si]
+				part, err := queryShard(sh, table, cand.talker, isChatroom, "DESC", scanCap)
+				if err != nil {
+					if ctxErr := ctx.Err(); ctxErr != nil {
+						return nil, ctxErr
+					}
+					return nil, err
+				}
+				if len(part) >= scanCap {
+					hitScanCap = true
+				}
+				msgs = append(msgs, part...)
+			}
+			sort.SliceStable(msgs, func(i, j int) bool {
+				if msgs[i].Time != msgs[j].Time {
+					return msgs[i].Time < msgs[j].Time
+				}
+				if msgs[i].Seq != msgs[j].Seq {
+					return msgs[i].Seq < msgs[j].Seq
+				}
+				return msgs[i].DB < msgs[j].DB
+			})
+			if len(msgs) > scanCap {
+				msgs = msgs[len(msgs)-scanCap:]
+			}
+			if hitScanCap || len(msgs) >= scanCap {
+				truncated = true
+			}
+			names[cand.talker] = cand.name
+			for _, m := range msgs {
+				if appendMatch(cand.talker, m) {
+					break
+				}
 			}
 		}
 	}

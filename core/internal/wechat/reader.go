@@ -1112,6 +1112,22 @@ func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID 
 
 var msgTableNameRe = regexp.MustCompile(`^Msg_[0-9a-f]{32}$`)
 
+const epochMillisSortSeqMin int64 = 1_000_000_000_000
+
+// usesEpochMillisSortSeq reports whether table stores WeChat 4.x epoch-ms
+// sort_seq values (create_time*1000 + subsecond, >= 1e12). MAX(sort_seq) is a
+// single leaf lookup on the SORTSEQ index, so this check is O(1).
+func usesEpochMillisSortSeq(ctx context.Context, db *sql.DB, table string) bool {
+	if db == nil || !msgTableNameRe.MatchString(table) {
+		return false
+	}
+	var maxSeq any
+	if err := db.QueryRowContext(ctx, fmt.Sprintf(`SELECT MAX(sort_seq) FROM "%s"`, table)).Scan(&maxSeq); err != nil {
+		return false
+	}
+	return asInt64(maxSeq) >= epochMillisSortSeqMin
+}
+
 // hasColumn reports whether table contains col, using PRAGMA table_info.
 // table must be a validated Msg_<32hex> table name. Any inspection error
 // degrades safely to false.
@@ -1245,6 +1261,7 @@ type messageSQLMeta struct {
 	skipTableCheck bool
 	idMap          map[int64]string
 	idMapLoaded    bool
+	orderBySortSeq bool
 }
 
 // queryMessagesSQL executes one bounded message query against an already-open
@@ -1285,9 +1302,13 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 	if hasPackedInfo {
 		cols += ", packed_info_data"
 	}
+	orderClause := fmt.Sprintf("ORDER BY create_time %s, sort_seq %s", order, order)
+	if meta.orderBySortSeq {
+		orderClause = fmt.Sprintf("ORDER BY sort_seq %s", order)
+	}
 	sqlStr := fmt.Sprintf(
-		`SELECT %s FROM "%s"%s ORDER BY create_time %s, sort_seq %s`,
-		cols, table, clause, order, order,
+		`SELECT %s FROM "%s"%s %s`,
+		cols, table, clause, orderClause,
 	)
 	queryArgs := append([]any(nil), args...)
 	if limit > 0 {
