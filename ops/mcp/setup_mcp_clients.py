@@ -42,6 +42,12 @@ SENSITIVE_KEY_RE = re.compile(
     r"(?i)(token|secret|password|passwd|pwd|api[_-]?key|apikey|auth|"
     r"credential|bearer|cookie|private|session|key)"
 )
+SENSITIVE_ARG_FLAG_RE = re.compile(
+    r"(?i)^(--?[A-Za-z0-9_-]*(?:token|secret|password|passwd|pwd|api[-_]?key|apikey|auth|bearer|cookie|key))=(.*)$"
+)
+SENSITIVE_ARG_FLAG_ONLY_RE = re.compile(
+    r"(?i)^--?[A-Za-z0-9_-]*(?:token|secret|password|passwd|pwd|api[-_]?key|apikey|auth|bearer|cookie|key)$"
+)
 SECRET_VALUE_PATTERNS = (
     (re.compile(r"(?i)\b(bearer)\s+[A-Za-z0-9._~+/-]+=*"), r"\1 [REDACTED]"),
     (re.compile(r"\bsk-[A-Za-z0-9_-]{4,}"), "sk-[REDACTED]"),
@@ -171,16 +177,59 @@ def redact_env(env: dict) -> dict:
     return safe
 
 
-def format_safe_entry(label: str, server_name: str, command: str, env: dict):
+def redact_arg_value(value):
+    if isinstance(value, str):
+        return redact_value_text(value)
+    if isinstance(value, list):
+        return [redact_arg_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            key: (
+                "[REDACTED]"
+                if SENSITIVE_KEY_RE.search(str(key))
+                else redact_arg_value(item)
+            )
+            for key, item in value.items()
+        }
+    return value
+
+
+def redact_args(args):
+    if not isinstance(args, list):
+        return []
+    safe = []
+    redact_next = False
+    for item in args:
+        if redact_next:
+            safe.append("[REDACTED]")
+            redact_next = False
+            continue
+        if isinstance(item, str):
+            match = SENSITIVE_ARG_FLAG_RE.match(item)
+            if match:
+                safe.append(f"{match.group(1)}=[REDACTED]")
+                continue
+            if SENSITIVE_ARG_FLAG_ONLY_RE.match(item):
+                safe.append(item)
+                redact_next = True
+                continue
+        safe.append(redact_arg_value(item))
+    return safe
+
+
+def format_safe_entry(
+    label: str, server_name: str, command: str, env: dict, args=None
+):
     """Return (managed_path, lines) for the managed wx-todo-studio entry only."""
     safe_command = redact_value_text(command)
     safe_env = redact_env(env)
+    safe_args = redact_args(args if args is not None else [])
     if label == "codex":
         header = f"mcp_servers.{server_name}"
         lines = [
             f"[{header}]",
             f"command = {toml_quote(safe_command)}",
-            "args = []",
+            f"args = {_toml_value(safe_args)}",
         ]
         if safe_env:
             lines.append("")
@@ -189,7 +238,7 @@ def format_safe_entry(label: str, server_name: str, command: str, env: dict):
                 lines.append(f"{key} = {toml_quote(value)}")
         return header, lines
     header = f"mcpServers.{server_name}"
-    entry = {"command": safe_command, "args": []}
+    entry = {"command": safe_command, "args": safe_args}
     if label == "claude":
         entry = {"type": "stdio", **entry}
     if safe_env:
@@ -198,9 +247,9 @@ def format_safe_entry(label: str, server_name: str, command: str, env: dict):
 
 
 def print_managed_summary(
-    label: str, server_name: str, action: str, command: str, env: dict
+    label: str, server_name: str, action: str, command: str, env: dict, args=None
 ):
-    header, lines = format_safe_entry(label, server_name, command, env)
+    header, lines = format_safe_entry(label, server_name, command, env, args)
     if action == "remove":
         print(f"  managed entry: {header} (remove)")
         return
@@ -311,7 +360,7 @@ def transform_json_text(existing_text, server_name, entry, remove):
 
     if remove:
         if server_name not in servers:
-            return existing_text, False
+            return existing_text, False, None
         del servers[server_name]
         data["mcpServers"] = servers
         expected_entry = None
@@ -336,25 +385,33 @@ def transform_json_text(existing_text, server_name, entry, remove):
         if reparsed.get("mcpServers", {}).get(server_name) != expected_entry:
             raise ConfigError("internal error: server entry differs after render")
     changed = new_text != existing_text
-    return new_text, changed
+    return new_text, changed, expected_entry
 
 
 def process_json_client(label, path, server_name, entry, remove, dry_run):
     path = resolve_config_path(path)
     try:
         existing_text = read_existing_text(path)
-        new_text, changed = transform_json_text(
+        new_text, changed, effective_entry = transform_json_text(
             existing_text, server_name, entry, remove
         )
     except ConfigError as exc:
         print(f"[{label}] error: {path}: {exc}", file=sys.stderr)
         return False
 
+    effective_source = effective_entry if isinstance(effective_entry, dict) else entry
+    effective_args = effective_source.get("args", [])
+
     if not changed:
         report_change(label, path, "unchanged", dry_run)
         if dry_run:
             print_managed_summary(
-                label, server_name, "unchanged", entry["command"], entry.get("env", {})
+                label,
+                server_name,
+                "unchanged",
+                entry["command"],
+                entry.get("env", {}),
+                effective_args,
             )
         return True
 
@@ -362,7 +419,12 @@ def process_json_client(label, path, server_name, entry, remove, dry_run):
     if dry_run:
         report_change(label, path, action, dry_run=True)
         print_managed_summary(
-            label, server_name, action, entry["command"], entry.get("env", {})
+            label,
+            server_name,
+            action,
+            entry["command"],
+            entry.get("env", {}),
+            effective_args,
         )
         return True
 
@@ -688,6 +750,13 @@ def _toml_value(value) -> str:
         return str(value)
     if isinstance(value, (list, tuple)):
         return "[" + ", ".join(_toml_value(item) for item in value) + "]"
+    if isinstance(value, dict):
+        if not value:
+            return "{}"
+        items = ", ".join(
+            f"{_toml_key(key)} = {_toml_value(item)}" for key, item in value.items()
+        )
+        return "{ " + items + " }"
     return toml_quote(str(value))
 
 
@@ -887,6 +956,43 @@ def _parse_existing_codex_env(existing_text, server_name, inline_line=None):
     return dict(env_value)
 
 
+def _effective_codex_args(existing_text, server_name, lines, main_block):
+    main_lines = lines[main_block["start"] : main_block["end"]]
+    if _tomllib is not None:
+        try:
+            parsed = _tomllib.loads(existing_text)
+        except Exception as exc:
+            raise ConfigError(f"invalid TOML: {exc}") from exc
+        servers = parsed.get("mcp_servers")
+        if not isinstance(servers, dict):
+            return []
+        entry = servers.get(server_name)
+        if not isinstance(entry, dict):
+            return []
+        args = entry.get("args")
+        if args is None:
+            return []
+        if isinstance(args, list):
+            return args
+        raise ConfigError(
+            f"mcp_servers.{server_name}.args is not an array; edit manually"
+        )
+    idx = _find_key_line_in_block(main_lines, "args")
+    if idx < 0:
+        return []
+    eq = _find_assignment(main_lines[idx])
+    if eq < 0:
+        raise ConfigError(
+            f"malformed args line for mcp_servers.{server_name}; edit manually"
+        )
+    value = _parse_toml_scalar(main_lines[idx][eq + 1 :].strip())
+    if not isinstance(value, list):
+        raise ConfigError(
+            f"mcp_servers.{server_name}.args is not an array; edit manually"
+        )
+    return value
+
+
 def transform_codex_text(existing_text, server_name, command, env, remove):
     if existing_text is None or existing_text.strip() == "":
         existing_text = ""
@@ -900,7 +1006,7 @@ def transform_codex_text(existing_text, server_name, command, env, remove):
 
     if remove:
         if not managed_blocks:
-            return existing_text, False
+            return existing_text, False, []
         kept_lines = []
         for block in blocks:
             if is_managed(block["header"]):
@@ -910,7 +1016,7 @@ def transform_codex_text(existing_text, server_name, command, env, remove):
             kept_lines.pop()
         new_text = "\n".join(kept_lines) + ("\n" if kept_lines else "")
         _validate_codex_rendered(new_text, server_name, command, env, remove)
-        return new_text, new_text != existing_text
+        return new_text, new_text != existing_text, []
 
     if not managed_blocks:
         block_text = render_codex_block(server_name, command, env)
@@ -922,7 +1028,7 @@ def transform_codex_text(existing_text, server_name, command, env, remove):
         result_lines.extend(block_text.rstrip("\n").splitlines())
         new_text = "\n".join(result_lines) + ("\n" if result_lines else "")
         _validate_codex_rendered(new_text, server_name, command, env, remove)
-        return new_text, new_text != existing_text
+        return new_text, new_text != existing_text, []
 
     if len(main_blocks) > 1:
         raise ConfigError(f"duplicate [mcp_servers.{server_name}] tables; edit manually")
@@ -942,6 +1048,9 @@ def transform_codex_text(existing_text, server_name, command, env, remove):
                 f"duplicate env definitions for mcp_servers.{server_name}; edit manually"
             )
 
+    effective_args = _effective_codex_args(
+        existing_text, server_name, lines, main_blocks[0]
+    )
     out_lines = []
     main_written = False
     for block in blocks:
@@ -990,7 +1099,7 @@ def transform_codex_text(existing_text, server_name, command, env, remove):
 
     new_text = "\n".join(out_lines) + ("\n" if out_lines else "")
     _validate_codex_rendered(new_text, server_name, command, env, remove)
-    return new_text, new_text != existing_text
+    return new_text, new_text != existing_text, effective_args
 
 
 def _validate_codex_rendered(new_text, server_name, command, env, remove):
@@ -1032,7 +1141,7 @@ def process_codex_client(path, server_name, command, env, remove, dry_run):
     path = resolve_config_path(path)
     try:
         existing_text = read_existing_text(path)
-        new_text, changed = transform_codex_text(
+        new_text, changed, effective_args = transform_codex_text(
             existing_text, server_name, command, env, remove
         )
     except ConfigError as exc:
@@ -1042,13 +1151,17 @@ def process_codex_client(path, server_name, command, env, remove, dry_run):
     if not changed:
         report_change("codex", path, "unchanged", dry_run)
         if dry_run:
-            print_managed_summary("codex", server_name, "unchanged", command, env)
+            print_managed_summary(
+                "codex", server_name, "unchanged", command, env, effective_args
+            )
         return True
 
     action = "remove" if remove else ("add" if existing_text is None else "update")
     if dry_run:
         report_change("codex", path, action, dry_run=True)
-        print_managed_summary("codex", server_name, action, command, env)
+        print_managed_summary(
+            "codex", server_name, action, command, env, effective_args
+        )
         return True
 
     backup = None

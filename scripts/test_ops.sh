@@ -645,15 +645,18 @@ SECRET_HOME="$TMP_ROOT/secret home"
 mkdir -p "$SECRET_HOME/.codex"
 SECRET_TOKEN="sk-secret-token-other-server-123456"
 cat > "$SECRET_HOME/.claude.json" <<JSON_EOF
-{"mcpServers":{"other-server":{"command":"/bin/echo","args":["hi"],"env":{"API_TOKEN":"$SECRET_TOKEN"}},"wx-todo-studio":{"type":"stdio","command":"/old/wx-todo-mcp","args":[]}},"theme":"dark"}
+{"mcpServers":{"other-server":{"command":"/bin/echo","args":["hi"],"env":{"API_TOKEN":"$SECRET_TOKEN"}},"wx-todo-studio":{"type":"stdio","command":"/old/wx-todo-mcp","args":["--custom-flag","--api-token=sk-arg-secret-777777"]}},"theme":"dark"}
 JSON_EOF
 SECRET_DRY="$(python3 "$SETUP" --user-home "$SECRET_HOME" --clients claude --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --dry-run 2>&1)" \
 	|| fail "secret dry-run failed: $SECRET_DRY"
 assert_not_contains "$SECRET_DRY" "$SECRET_TOKEN" "dry-run JSON secret leak"
 assert_not_contains "$SECRET_DRY" "other-server" "dry-run JSON non-managed entry leak"
+assert_not_contains "$SECRET_DRY" "sk-arg-secret-777777" "dry-run JSON arg secret leak"
 assert_contains "$SECRET_DRY" "[dry-run] [claude] $SECRET_HOME/.claude.json: would_update" "secret dry-run summary header"
 assert_contains "$SECRET_DRY" "managed entry: mcpServers.wx-todo-studio" "secret dry-run managed entry"
 assert_contains "$SECRET_DRY" "$TMP_ROOT/New Tools/wx-todo-mcp" "secret dry-run managed command"
+assert_contains "$SECRET_DRY" '"--custom-flag"' "dry-run JSON shows preserved custom args"
+assert_contains "$SECRET_DRY" '"--api-token=[REDACTED]"' "dry-run JSON redacts secret-looking arg value"
 assert_contains "$(cat "$SECRET_HOME/.claude.json")" "$SECRET_TOKEN" "secret dry-run mutated config"
 
 # A secret passed via --env must also be redacted in the managed-entry summary.
@@ -674,14 +677,17 @@ env = { API_TOKEN = "$TOML_SECRET" }
 
 [mcp_servers.wx-todo-studio]
 command = "/old/wx-todo-mcp"
-args = []
+args = ["--custom-flag", "--api-token=sk-toml-arg-secret-888888"]
 TOML_EOF
 TOML_SECRET_DRY="$(python3 "$SETUP" --user-home "$TOML_SECRET_HOME" --clients codex --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --dry-run 2>&1)" \
 	|| fail "toml secret dry-run failed: $TOML_SECRET_DRY"
 assert_not_contains "$TOML_SECRET_DRY" "$TOML_SECRET" "dry-run TOML secret leak"
 assert_not_contains "$TOML_SECRET_DRY" "mcp_servers.other" "dry-run TOML non-managed entry leak"
+assert_not_contains "$TOML_SECRET_DRY" "sk-toml-arg-secret-888888" "dry-run TOML arg secret leak"
 assert_contains "$TOML_SECRET_DRY" "[dry-run] [codex] $TOML_SECRET_HOME/.codex/config.toml: would_update" "toml secret dry-run header"
 assert_contains "$TOML_SECRET_DRY" "managed entry: mcp_servers.wx-todo-studio" "toml secret dry-run managed entry"
+assert_contains "$TOML_SECRET_DRY" '"--custom-flag"' "dry-run TOML shows preserved custom args"
+assert_contains "$TOML_SECRET_DRY" '"--api-token=[REDACTED]"' "dry-run TOML redacts secret-looking arg value"
 assert_not_contains "$(cat "$TOML_SECRET_HOME/.codex/config.toml")" "New Tools" "toml dry-run mutated config"
 pass "setup_mcp_clients.py --dry-run never leaks non-managed config lines or secret-looking values"
 
