@@ -89,7 +89,7 @@ flowchart LR
 
     WX -->|"复制快照 · 只读解密"| CORE
     CORE -->|"HTTP + SSE over UDS"| APP
-    CORE -->|"0600 UDS 只读 API"| MCP
+    CORE -->|"0600 UDS 本地 API（本地待办管理 · 微信只读）"| MCP
     CORE -.->|"固定 AppleScript · 单向同步"| REM
     CORE <-->|"stdin 写入 · 掩码读取"| KEY
     CORE -->|"待办提取（仅显式配置）"| LLM
