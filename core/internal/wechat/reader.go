@@ -1257,6 +1257,9 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if !msgTableNameRe.MatchString(table) {
+		return nil, fmt.Errorf("invalid message table: %q", table)
+	}
 	if !meta.skipTableCheck {
 		var exists int
 		err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists)

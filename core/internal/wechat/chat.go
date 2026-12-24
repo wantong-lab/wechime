@@ -488,7 +488,7 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 		whereArgs = append(whereArgs, q.EndTime)
 	}
 	if lowerKeyword != "" {
-		where = append(where, "((compress_content IS NOT NULL AND length(compress_content) > 0) OR instr(lower(CAST(message_content AS TEXT)), ?) > 0)")
+		where = append(where, "((compress_content IS NOT NULL AND length(compress_content) > 0) OR substr(CAST(message_content AS BLOB), 1, 4) = X'28B52FFD' OR instr(lower(CAST(message_content AS TEXT)), ?) > 0)")
 		whereArgs = append(whereArgs, lowerKeyword)
 	}
 	clause := ""

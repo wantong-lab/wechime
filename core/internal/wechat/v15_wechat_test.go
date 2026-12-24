@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
+
 	"wx-todo-studio/core/internal/testutil"
 )
 
@@ -542,5 +544,58 @@ func TestSearchMessagesSQLPushdownAndCancellation(t *testing.T) {
 	cancel()
 	if _, err := r.SearchMessages(cctx, ChatSearchQuery{Q: "waf"}); !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled search error = %v", err)
+	}
+}
+
+func TestSearchMessagesInlineZstdMessageContent(t *testing.T) {
+	const inlineText = "直存压缩消息：inline zstd 内容"
+	enc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	if err != nil {
+		t.Fatalf("zstd writer: %v", err)
+	}
+	payload := enc.EncodeAll([]byte(inlineText), nil)
+	_ = enc.Close()
+	if len(payload) < 4 || payload[0] != 0x28 || payload[1] != 0xb5 || payload[2] != 0x2f || payload[3] != 0xfd {
+		t.Fatalf("zstd payload missing magic: %x", payload[:min(len(payload), 4)])
+	}
+
+	base := int64(1798020000)
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testFriend, Remark: "小明"}},
+		Sessions: []testutil.SessionRow{{Username: testFriend, LastTimestamp: base + 20}},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: base, Type: 1, Content: "普通文本消息"},
+			// zstd frame stored directly in message_content (compress_content NULL).
+			{Talker: testFriend, Seq: 2, Time: base + 10, Type: 1, RawMessageContent: payload},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	res, err := svc.SearchMessages(ctx, acc.Wxid, ChatSearchQuery{Q: "直存压缩", Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchMessages inline zstd: %v", err)
+	}
+	if res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 2 {
+		t.Fatalf("inline zstd search = %+v", res)
+	}
+	if res.Results[0].Content != inlineText {
+		t.Fatalf("inline zstd content = %q, want %q", res.Results[0].Content, inlineText)
+	}
+}
+
+func TestQueryMessagesSQLRejectsInvalidTableName(t *testing.T) {
+	r := &Reader{}
+	_, err := r.queryMessagesSQLWithMeta(
+		context.Background(), nil, `Msg_bad" OR 1=1`, testFriend, false,
+		"message/message_4.db", "", nil, "ASC", 0,
+		messageSQLMeta{skipTableCheck: true},
+	)
+	if err == nil || !strings.Contains(err.Error(), "invalid message table") {
+		t.Fatalf("invalid table error = %v", err)
 	}
 }
