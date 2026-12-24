@@ -370,8 +370,13 @@ try:
     assert init.get("protocolVersion") == "2025-06-18", f"protocolVersion: {init}"
     server_info = init.get("serverInfo")
     assert isinstance(server_info, dict) and server_info.get("name") == "wx-todo-studio", init
-    assert server_info.get("version") == "1.8.0", f"unexpected MCP serverInfo.version: {init}"
-    print("e2e: OK MCP initialize handshake (serverInfo 1.8.0)")
+    with open(direct_health_path, encoding="utf-8") as fh:
+        core_version = json.load(fh).get("version")
+    assert isinstance(core_version, str) and core_version, f"missing core version: {core_version}"
+    assert server_info.get("version") == core_version, (
+        f"MCP serverInfo.version {server_info.get('version')!r} != core version {core_version!r}"
+    )
+    print(f"e2e: OK MCP initialize handshake (serverInfo {core_version})")
 
     # notifications/initialized (no response expected)
     send({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_response=False)

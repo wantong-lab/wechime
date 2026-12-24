@@ -168,6 +168,7 @@ export function SettingsTab() {
   const [visionModel, setVisionModel] = useState('');
   const [visionMaxImagesPerSync, setVisionMaxImagesPerSync] = useState(6);
   const [attachmentExtractEnabled, setAttachmentExtractEnabled] = useState(true);
+  const visionComposingRef = useRef(false);
   const [remindersEnabled, setRemindersEnabled] = useState(false);
   const [remindersListName, setRemindersListName] = useState(DEFAULT_REMINDERS_LIST_NAME);
   const [formError, setFormError] = useState<string | null>(null);
@@ -994,31 +995,57 @@ export function SettingsTab() {
               </div>
             </div>
 
-            <div className="qq-extract-box qq-vision-box" aria-label="多模态识图提待办">
+            <div className="qq-extract-box qq-media-box" aria-label="媒体内容识别">
               <div className="qq-extract-box__row">
                 <div className="qq-extract-box__label">
                   <strong>
-                    <Glyph name="sparkle" size={13} />
-                    多模态识图提待办
+                    <Glyph name="file" size={13} />
+                    媒体内容识别
                   </strong>
                 </div>
-                <label className="qq-inline-switch">
-                  <span>启用识图提取</span>
-                  <Switch checked={visionEnabled} onChange={setVisionEnabled} label="启用识图提取" />
-                </label>
+                <div className="qq-media-box__toggles">
+                  <label className="qq-inline-switch">
+                    <span>解析文档附件</span>
+                    <Switch
+                      checked={attachmentExtractEnabled}
+                      onChange={setAttachmentExtractEnabled}
+                      label="解析文档附件"
+                    />
+                  </label>
+                  <label className="qq-inline-switch">
+                    <span>识别聊天图片</span>
+                    <Switch checked={visionEnabled} onChange={setVisionEnabled} label="识别聊天图片" />
+                  </label>
+                </div>
               </div>
               {visionEnabled ? (
-                <div className="qq-form-grid qq-vision-box__grid">
+                <div className="qq-form-grid qq-media-box__grid">
                   <div className="qq-field">
-                    <label htmlFor="llm-vision-model">识图模型</label>
+                    <label htmlFor="llm-vision-model">独立识图模型</label>
                     <input
                       id="llm-vision-model"
                       className="qq-input"
                       type="text"
                       value={visionModel}
                       onChange={(event) => setVisionModel(event.target.value)}
+                      onKeyDown={(event) => {
+                        if (
+                          event.key === 'Enter' &&
+                          (event.nativeEvent.isComposing || event.keyCode === 229 || visionComposingRef.current)
+                        ) {
+                          event.preventDefault();
+                        }
+                      }}
+                      onCompositionStart={() => {
+                        visionComposingRef.current = true;
+                      }}
+                      onCompositionEnd={() => {
+                        visionComposingRef.current = false;
+                      }}
                       placeholder="留空复用主模型"
+                      autoComplete="off"
                       spellCheck={false}
+                      maxLength={128}
                     />
                   </div>
                   <div className="qq-field">
@@ -1035,25 +1062,6 @@ export function SettingsTab() {
                   </div>
                 </div>
               ) : null}
-            </div>
-
-            <div className="qq-extract-box qq-attachment-box" aria-label="附件正文抽取">
-              <div className="qq-extract-box__row">
-                <div className="qq-extract-box__label">
-                  <strong>
-                    <Glyph name="file" size={13} />
-                    附件正文抽取
-                  </strong>
-                </div>
-                <label className="qq-inline-switch">
-                  <span>启用附件正文抽取</span>
-                  <Switch
-                    checked={attachmentExtractEnabled}
-                    onChange={setAttachmentExtractEnabled}
-                    label="启用附件正文抽取"
-                  />
-                </label>
-              </div>
             </div>
           </div>
         </section>
@@ -1509,7 +1517,7 @@ export function SettingsTab() {
               <div>
                 <dt>版本</dt>
                 <dd>
-                  App v{hostStatus?.appVersion ?? '1.8.0'}
+                  App v{hostStatus?.appVersion ?? '1.8.1'}
                   {hostStatus?.coreVersion ? ` · Core v${hostStatus.coreVersion}` : ''}
                 </dd>
               </div>

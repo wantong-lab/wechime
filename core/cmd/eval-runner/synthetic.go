@@ -8,6 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
+	"image"
+	"image/color"
+	"image/jpeg"
+	"image/png"
 	"os"
 	"path/filepath"
 	"sort"
@@ -28,6 +32,7 @@ type synthBackend struct {
 	sessions   []wechat.Session
 	messages   map[string][]wechat.Message
 	pre        map[string][]wechat.Message
+	images     map[string]*wechat.DecodedImage
 }
 
 func (b *synthBackend) ResolveAccount(wxid string) (*wechat.Account, error) {
@@ -113,16 +118,51 @@ func (b *synthBackend) GetMessagesBeforeWatermark(ctx context.Context, wxid, tal
 	return out, nil
 }
 
+// syntheticImagePayload deterministically generates a real decodable PNG or
+// JPEG image whose dimensions and pixels are distinct per WeChat image ID.
+func syntheticImagePayload(imageID string) *wechat.DecodedImage {
+	id := strings.ToLower(strings.TrimSpace(imageID))
+	sum := sha256.Sum256([]byte("wx-todo-studio-eval-image:" + id))
+	w := 8 + int(sum[0]%9) // 8..16 px
+	h := 8 + int(sum[1]%9)
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	c1 := color.RGBA{R: sum[2], G: sum[3], B: sum[4], A: 255}
+	c2 := color.RGBA{R: sum[5], G: sum[6], B: sum[7], A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			if (x+y)%2 == 0 {
+				img.SetRGBA(x, y, c1)
+			} else {
+				img.SetRGBA(x, y, c2)
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if sum[8]%2 == 0 {
+		_ = png.Encode(&buf, img)
+		return &wechat.DecodedImage{Data: buf.Bytes(), Format: "png", MIME: "image/png", Encryption: "plaintext"}
+	}
+	_ = jpeg.Encode(&buf, img, &jpeg.Options{Quality: 75})
+	return &wechat.DecodedImage{Data: buf.Bytes(), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"}
+}
+
 func (b *synthBackend) ReadDecryptedImage(ctx context.Context, wxid, imageID, talkerID string, ts int64) (*wechat.DecodedImage, error) {
 	if !wechat.IsValidImageID(imageID) {
 		return nil, wechat.ErrInvalidImageID
 	}
-	// Minimal JPEG SOI/marker bytes: the offline fixture server never decodes
-	// image pixels, this only proves the real image-read path is exercised.
-	return &wechat.DecodedImage{
-		Data:   []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01},
-		Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext",
-	}, nil
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.images == nil {
+		b.images = map[string]*wechat.DecodedImage{}
+	}
+	cached, ok := b.images[imageID]
+	if !ok {
+		cached = syntheticImagePayload(imageID)
+		b.images[imageID] = cached
+	}
+	cp := *cached
+	cp.Data = append([]byte(nil), cached.Data...)
+	return &cp, nil
 }
 
 func (b *synthBackend) SelfAliases(ctx context.Context, wxid, talkerID string) []string { return nil }

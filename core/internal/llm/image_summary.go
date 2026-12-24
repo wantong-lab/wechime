@@ -210,8 +210,8 @@ func (c *Client) SummarizeImage(ctx context.Context, req ImageSummaryRequest) (s
 				break
 			}
 		} else {
-			lastErr = err
-			if !isRetryable(ctx, err) || attempt == c.maxAttempts {
+			lastErr = classifyImageUnsupported(err)
+			if !isRetryable(ctx, lastErr) || attempt == c.maxAttempts {
 				break
 			}
 		}

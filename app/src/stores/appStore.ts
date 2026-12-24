@@ -77,6 +77,10 @@ export interface LastSyncSummary {
   skippedVoiceMessages: number;
   totalNewMessages: number;
   error: string | null;
+  /** True when the model rejected image input during this run. */
+  visionUnsupported?: boolean;
+  /** Bounded error classification from core (e.g. `vision_unsupported`). */
+  errorCode?: string;
   at: string;
 }
 
@@ -495,6 +499,27 @@ function makeProgress(
   };
 }
 
+const VISION_UNSUPPORTED_TOAST_TEXT =
+  '当前模型不支持图片输入，请在「AI 引擎」关闭「识别聊天图片」或指定独立识图模型';
+
+function visionErrorFlags(source: { visionUnsupported?: boolean; errorCode?: string }): {
+  visionUnsupported?: boolean;
+  errorCode?: string;
+} {
+  const flags: { visionUnsupported?: boolean; errorCode?: string } = {};
+  if (source.visionUnsupported === true) flags.visionUnsupported = true;
+  const code = source.errorCode?.trim();
+  if (code) flags.errorCode = code;
+  return flags;
+}
+
+function isVisionUnsupportedSummary(summary: LastSyncSummary): boolean {
+  if (summary.visionUnsupported === true) return true;
+  if ((summary.errorCode ?? '').trim().toLowerCase() === 'vision_unsupported') return true;
+  const error = (summary.error ?? '').toLowerCase();
+  return error.includes('vision_unsupported') || error.includes('不支持图片输入');
+}
+
 function summaryFromRun(run: SyncRun): LastSyncSummary {
   return {
     runId: run.id,
@@ -509,6 +534,7 @@ function summaryFromRun(run: SyncRun): LastSyncSummary {
     skippedVoiceMessages: run.skippedVoiceMessages ?? 0,
     totalNewMessages: run.totalNewMessages ?? run.messagesScanned,
     error: run.error,
+    ...visionErrorFlags(run),
     at: run.finishedAt ?? run.startedAt ?? new Date().toISOString(),
   };
 }
@@ -519,6 +545,9 @@ function isFailedSyncStatus(status: string, error: string | null): boolean {
 }
 
 function syncToastFor(summary: LastSyncSummary, status = 'completed'): { kind: ToastKind; text: string } {
+  if (isVisionUnsupportedSummary(summary)) {
+    return { kind: 'error', text: VISION_UNSUPPORTED_TOAST_TEXT };
+  }
   if (isFailedSyncStatus(status, summary.error)) {
     const detail =
       summary.error?.trim() ||
@@ -960,6 +989,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             skippedVoiceMessages: completed.skippedVoiceMessages ?? 0,
             totalNewMessages: completed.totalNewMessages,
             error: completed.error,
+            ...visionErrorFlags(completed),
             at: new Date().toISOString(),
           };
           stopPolling();

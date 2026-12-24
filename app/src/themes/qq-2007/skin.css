@@ -6902,16 +6902,27 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   color: #1c7a42;
 }
 
-.qq-vision-box {
+.qq-media-box {
   margin-top: 7px;
   background: #f7fbff;
 }
 
-.qq-vision-box__grid {
-  margin-top: 6px;
+.qq-media-box__toggles {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 14px;
 }
 
-.qq-vision-box .qq-inline-switch {
+.qq-media-box__grid {
+  margin-top: 1px;
+}
+
+.qq-media-box .qq-extract-box__label {
+  flex: 1 1 160px;
+}
+
+.qq-media-box .qq-inline-switch {
   flex-shrink: 0;
 }
 
@@ -7211,23 +7222,6 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
    ========================================================================== */
 
 .qq-btn--chatsearch {
-  flex-shrink: 0;
-}
-
-.qq-attachment-box {
-  margin-top: 7px;
-  background: #f7fbff;
-}
-
-.qq-attachment-box .qq-extract-box__label {
-  flex: 1 1 240px;
-}
-
-.qq-attachment-box .qq-form-hint {
-  overflow-wrap: anywhere;
-}
-
-.qq-attachment-box .qq-inline-switch {
   flex-shrink: 0;
 }
 

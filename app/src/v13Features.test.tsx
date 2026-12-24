@@ -786,7 +786,7 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     expect(useAppStore.getState().wechat?.imageKeyMasked).toContain('****');
   });
 
-  it('wires opt-in visionEnabled/visionModel/visionMaxImagesPerSync through dirty, save, reset and clamping', async () => {
+  it('merges media toggles and wires opt-in visionEnabled/visionModel/visionMaxImagesPerSync through dirty, save, reset and clamping', async () => {
     const client = installFastMock();
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
@@ -794,20 +794,48 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
     fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
 
-    expect(screen.getByText('多模态识图提待办')).toBeTruthy();
-    const visionSwitch = screen.getByRole('switch', { name: '启用识图提取' });
+    expect(screen.queryByText('多模态识图提待办')).toBeNull();
+    expect(screen.queryByText('启用识图提取')).toBeNull();
+    expect(screen.queryByText('附件正文抽取')).toBeNull();
+    expect(screen.getByText('媒体内容识别')).toBeTruthy();
+    const attachmentSwitch = screen.getByRole('switch', { name: '解析文档附件' });
+    expect(attachmentSwitch.getAttribute('aria-checked')).toBe('true');
+    const visionSwitch = screen.getByRole('switch', { name: '识别聊天图片' });
     expect(visionSwitch.getAttribute('aria-checked')).toBe('false');
-    expect(screen.queryByLabelText('识图模型')).toBeNull();
+    expect(screen.queryByLabelText('独立识图模型')).toBeNull();
     expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
+    expect(screen.queryByText('● 有未保存的修改')).toBeNull();
 
     fireEvent.click(visionSwitch);
     expect(visionSwitch.getAttribute('aria-checked')).toBe('true');
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
 
-    const modelInput = screen.getByLabelText('识图模型') as HTMLInputElement;
+    const modelInput = screen.getByLabelText('独立识图模型') as HTMLInputElement;
     const maxInput = screen.getByLabelText('单次同步最多识图数') as HTMLInputElement;
     expect(modelInput.value).toBe('');
+    expect(modelInput.getAttribute('placeholder')).toBe('留空复用主模型');
+    expect(modelInput.getAttribute('maxlength')).toBe('128');
+    expect(modelInput.getAttribute('autocomplete')).toBe('off');
+    expect(modelInput.getAttribute('spellcheck')).toBe('false');
     expect(maxInput.value).toBe('6');
+    expect(maxInput.getAttribute('type')).toBe('number');
+    expect(maxInput.getAttribute('min')).toBe('1');
+    expect(maxInput.getAttribute('max')).toBe('20');
+
+    // IME composition guards Enter while keeping the field editable.
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    modelInput.dispatchEvent(composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(true);
+    fireEvent.compositionStart(modelInput);
+    const guardedEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    modelInput.dispatchEvent(guardedEnter);
+    expect(guardedEnter.defaultPrevented).toBe(true);
+    fireEvent.compositionEnd(modelInput);
 
     fireEvent.change(modelInput, { target: { value: ' qwen2.5vl:7b ' } });
     fireEvent.change(maxInput, { target: { value: '12' } });
@@ -825,16 +853,23 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
       visionModel: 'qwen2.5vl:7b',
       visionMaxImagesPerSync: 12,
     });
+    // Vision settings live only in saved core config, never in localStorage.
+    const stored = Array.from({ length: localStorage.length }, (_, index) => {
+      const key = localStorage.key(index) ?? '';
+      return `${key}=${localStorage.getItem(key) ?? ''}`;
+    }).join('\n');
+    expect(stored).not.toContain('qwen2.5vl:7b');
+    expect(stored).not.toContain('visionEnabled');
     await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
 
     // Reset restores the saved vision fields.
-    fireEvent.change(screen.getByLabelText('识图模型'), {
+    fireEvent.change(screen.getByLabelText('独立识图模型'), {
       target: { value: 'other-vision-model' },
     });
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: '还原修改' }));
     await waitFor(() =>
-      expect((screen.getByLabelText('识图模型') as HTMLInputElement).value).toBe(
+      expect((screen.getByLabelText('独立识图模型') as HTMLInputElement).value).toBe(
         'qwen2.5vl:7b',
       ),
     );
@@ -849,10 +884,11 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     );
 
     // Turning the opt-in off persists false and hides the dependent fields.
-    fireEvent.click(screen.getByRole('switch', { name: '启用识图提取' }));
+    fireEvent.click(screen.getByRole('switch', { name: '识别聊天图片' }));
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.visionEnabled).toBe(false));
-    await waitFor(() => expect(screen.queryByLabelText('识图模型')).toBeNull());
+    await waitFor(() => expect(screen.queryByLabelText('独立识图模型')).toBeNull());
+    expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
     expect((await client.getConfig()).visionEnabled).toBe(false);
   });
 });

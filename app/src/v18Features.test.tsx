@@ -1,4 +1,4 @@
-import { act, fireEvent, render, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it } from 'vitest';
 import pkg from '../package.json';
 import tauriConf from '../src-tauri/tauri.conf.json';
@@ -8,6 +8,7 @@ import { TauriCoreClient } from './api/client';
 import { MockCoreClient, type MockOptions } from './api/mock';
 import {
   normalizeHealth,
+  normalizeHostStatus,
   normalizeSyncCompleted,
   normalizeSyncCoverage,
   normalizeSyncRun,
@@ -95,14 +96,16 @@ beforeEach(() => {
 });
 
 describe('v1.8 version alignment', () => {
-  it('bumps app package, Tauri config and Cargo package to 1.8.0 while keeping the WeChime identity', () => {
+  it('bumps app package, Tauri config and Cargo package to 1.8.1 while keeping the WeChime identity', () => {
     const conf = tauriConf as Record<string, unknown>;
-    expect(pkg.version).toBe('1.8.0');
-    expect(conf.version).toBe('1.8.0');
+    expect(pkg.version).toBe('1.8.1');
+    expect(conf.version).toBe('1.8.1');
     expect(conf.productName).toBe('WeChime');
     expect(conf.identifier).toBe('com.wxtodostudio.desktop');
     expect(conf.mainBinaryName).toBeUndefined();
-    expect(cargoToml).toMatch(/^version = "1\.8\.0"$/m);
+    expect(cargoToml).toMatch(/^version = "1\.8\.1"$/m);
+    // Version fallback defaults align with the 1.8.1 release.
+    expect(normalizeHostStatus({}).appVersion).toBe('1.8.1');
   });
 });
 
@@ -179,7 +182,7 @@ describe('v1.8 deferred-session & voice-skip wire normalization', () => {
     expect(
       normalizeHealth({
         ok: true,
-        version: '1.8.0',
+        version: '1.8.1',
         deferred_sessions: 3,
         last_run_sessions_deferred: 2,
       }),
@@ -526,7 +529,7 @@ describe('v1.8 polling & health reconciliation feedback', () => {
       healthCalls += 1;
       return {
         ok: true,
-        version: '1.8.0-mock',
+        version: '1.8.1-mock',
         wechatReady: true,
         accountWxid: 'wxid_dm****mock',
         decryptedDbs: 4,
@@ -653,5 +656,204 @@ describe('v1.8 status bar & compact deferred badge', () => {
     });
     await waitFor(() => expect(container.querySelector('.qq-deferred-pill')).toBeNull());
     expect(within(container.querySelector('.qq-paper__subhead') as HTMLElement).queryByRole('button', { name: /待补扫/ })).toBeNull();
+  });
+});
+
+describe('v1.8.1 merged media settings section', () => {
+  it('replaces the standalone vision card with one compact media section and conditional vision fields', async () => {
+    const client = installFastMock();
+    useAppStore.getState().setRoute('main');
+    const { container } = render(<App />);
+    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(screen.getByRole('heading', { name: '系统设置' })).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
+
+    expect(screen.queryByText('多模态识图提待办')).toBeNull();
+    expect(screen.queryByText('启用识图提取')).toBeNull();
+    expect(screen.queryByText('附件正文抽取')).toBeNull();
+    expect(container.querySelectorAll('.qq-media-box')).toHaveLength(1);
+
+    const media = container.querySelector('.qq-media-box') as HTMLElement;
+    const compactText = (media.textContent ?? '').replace(/\s+/g, '');
+    expect(compactText).toBe('媒体内容识别解析文档附件识别聊天图片');
+    expect(media.querySelectorAll('p')).toHaveLength(0);
+
+    const attachmentSwitch = screen.getByRole('switch', { name: '解析文档附件' });
+    const visionSwitch = screen.getByRole('switch', { name: '识别聊天图片' });
+    expect(attachmentSwitch.getAttribute('aria-checked')).toBe('true');
+    expect(visionSwitch.getAttribute('aria-checked')).toBe('false');
+    expect(screen.queryByLabelText('独立识图模型')).toBeNull();
+    expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
+
+    fireEvent.click(visionSwitch);
+    expect(visionSwitch.getAttribute('aria-checked')).toBe('true');
+    const modelInput = screen.getByLabelText('独立识图模型') as HTMLInputElement;
+    const maxInput = screen.getByLabelText('单次同步最多识图数') as HTMLInputElement;
+    expect(modelInput.getAttribute('placeholder')).toBe('留空复用主模型');
+    expect(modelInput.getAttribute('maxlength')).toBe('128');
+    expect(modelInput.getAttribute('autocomplete')).toBe('off');
+    expect(modelInput.getAttribute('spellcheck')).toBe('false');
+    expect(maxInput.getAttribute('type')).toBe('number');
+    expect(maxInput.getAttribute('min')).toBe('1');
+    expect(maxInput.getAttribute('max')).toBe('20');
+    expect(maxInput.value).toBe('6');
+
+    // IME guards: native isComposing, compositionStart fallback and legacy keyCode 229.
+    const composingEnter = new KeyboardEvent('keydown', {
+      key: 'Enter',
+      isComposing: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    modelInput.dispatchEvent(composingEnter);
+    expect(composingEnter.defaultPrevented).toBe(true);
+    fireEvent.compositionStart(modelInput);
+    const compositionEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    modelInput.dispatchEvent(compositionEnter);
+    expect(compositionEnter.defaultPrevented).toBe(true);
+    fireEvent.compositionEnd(modelInput);
+    const legacyImeEnter = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+    Object.defineProperty(legacyImeEnter, 'keyCode', { value: 229 });
+    modelInput.dispatchEvent(legacyImeEnter);
+    expect(legacyImeEnter.defaultPrevented).toBe(true);
+
+    fireEvent.change(modelInput, { target: { value: 'vision-only-model' } });
+    fireEvent.change(maxInput, { target: { value: '8' } });
+    expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+
+    await waitFor(() => expect(useAppStore.getState().config?.visionEnabled).toBe(true));
+    expect(useAppStore.getState().config).toMatchObject({
+      attachmentExtractEnabled: true,
+      visionEnabled: true,
+      visionModel: 'vision-only-model',
+      visionMaxImagesPerSync: 8,
+    });
+    expect(await client.getConfig()).toMatchObject({
+      attachmentExtractEnabled: true,
+      visionEnabled: true,
+      visionModel: 'vision-only-model',
+      visionMaxImagesPerSync: 8,
+    });
+    await waitFor(() => expect(screen.queryByText('● 有未保存的修改')).toBeNull());
+
+    // Turning 识别聊天图片 off hides the dependent inputs again and persists false.
+    fireEvent.click(screen.getByRole('switch', { name: '识别聊天图片' }));
+    fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(useAppStore.getState().config?.visionEnabled).toBe(false));
+    await waitFor(() => expect(screen.queryByLabelText('独立识图模型')).toBeNull());
+    expect(screen.queryByLabelText('单次同步最多识图数')).toBeNull();
+    expect((await client.getConfig()).visionEnabled).toBe(false);
+  });
+});
+
+describe('v1.8.1 vision_unsupported normalization & actionable toast', () => {
+  const expectedToast = '当前模型不支持图片输入，请在「AI 引擎」关闭「识别聊天图片」或指定独立识图模型';
+
+  it('normalizes vision_unsupported and error_code on sync runs and sync.completed', () => {
+    expect(
+      normalizeSyncRun({
+        id: 'run_vision',
+        status: 'failed',
+        error: 'vision_unsupported',
+        error_code: 'vision_unsupported',
+        vision_unsupported: true,
+      }),
+    ).toMatchObject({ visionUnsupported: true, errorCode: 'vision_unsupported' });
+    expect(
+      normalizeSyncRun({
+        id: 'run_vision_camel',
+        visionUnsupported: 'true',
+        errorCode: ' vision_unsupported ',
+      }),
+    ).toMatchObject({ visionUnsupported: true, errorCode: 'vision_unsupported' });
+    expect(normalizeSyncRun({ id: 'run_plain' })).not.toHaveProperty('visionUnsupported');
+    expect(normalizeSyncRun({ id: 'run_plain' })).not.toHaveProperty('errorCode');
+
+    expect(
+      normalizeSyncCompleted({
+        run_id: 'run_completed_vision',
+        status: 'completed',
+        vision_unsupported: true,
+        error_code: 'vision_unsupported',
+        error: 'vision_unsupported',
+        tasks_created: 0,
+      }),
+    ).toMatchObject({ visionUnsupported: true, errorCode: 'vision_unsupported' });
+    expect(normalizeSyncCompleted({ run_id: 'plain' })).not.toHaveProperty('visionUnsupported');
+    expect(normalizeSyncCompleted({ run_id: 'plain' })).not.toHaveProperty('errorCode');
+  });
+
+  it('surfaces the actionable toast on SSE sync.completed instead of green success or generic failure', async () => {
+    await bootMock();
+
+    useAppStore.getState().handleCoreEvent({
+      type: 'sync.completed',
+      payload: {
+        run_id: 'run_vision_completed',
+        status: 'completed',
+        vision_unsupported: true,
+        error_code: 'vision_unsupported',
+        tasks_created: 0,
+      },
+    });
+    expect(lastToast()).toMatchObject({ kind: 'error', text: expectedToast });
+    expect(lastToast()?.text).not.toContain('同步完成');
+    expect(useAppStore.getState().lastSyncSummary).toMatchObject({
+      runId: 'run_vision_completed',
+      visionUnsupported: true,
+      errorCode: 'vision_unsupported',
+    });
+
+    // Error code alone (no boolean flag) still wins over a clean-looking completed status.
+    useAppStore.getState().handleCoreEvent({
+      type: 'sync.completed',
+      payload: {
+        run_id: 'run_vision_error_code_only',
+        status: 'completed',
+        error_code: 'vision_unsupported',
+        tasks_created: 1,
+      },
+    });
+    expect(lastToast()).toMatchObject({ kind: 'error', text: expectedToast });
+
+    // Defensive fallback: legacy error text mentioning unsupported image input.
+    useAppStore.getState().handleCoreEvent({
+      type: 'sync.completed',
+      payload: {
+        run_id: 'run_vision_error_text',
+        status: 'failed',
+        error: '模型返回：当前模型不支持图片输入',
+        tasks_created: 0,
+      },
+    });
+    expect(lastToast()).toMatchObject({ kind: 'error', text: expectedToast });
+    expect(lastToast()?.text).not.toContain('同步失败');
+  });
+
+  it('surfaces the actionable toast when polling reconciliation finishes a vision_unsupported run', async () => {
+    const client = await bootLiveMock();
+    const run = makeRun({
+      id: 'run_poll_vision',
+      status: 'completed',
+      error: 'vision_unsupported',
+      visionUnsupported: true,
+      errorCode: 'vision_unsupported',
+      tasksCreated: 0,
+    });
+    client.startSync = async () => ({ runId: run.id, mode: run.mode, status: 'running' });
+    client.listSyncRuns = async () => [run];
+
+    expect(await useAppStore.getState().runSync('incremental')).toBe(true);
+    await waitFor(() => expect(useAppStore.getState().syncing).toBe(false), { timeout: 4000 });
+    expect(lastToast()).toMatchObject({ kind: 'error', text: expectedToast });
+    expect(lastToast()?.text).not.toContain('同步完成');
+    expect(useAppStore.getState().lastSyncSummary).toMatchObject({
+      runId: 'run_poll_vision',
+      visionUnsupported: true,
+      errorCode: 'vision_unsupported',
+    });
   });
 });
