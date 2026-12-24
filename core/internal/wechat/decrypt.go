@@ -132,6 +132,12 @@ type Service struct {
 	autoKeyNeg   map[string]time.Time
 	autoKeyNow   func() time.Time
 	autoDeriveFn func(string, *Account) (*OfflineImageKeyResult, error)
+
+	// contactCache holds immutable contact.db snapshots keyed by decrypted
+	// account root and validated against contact.db (size, mtimeNS). Readers
+	// share the maps read-only, avoiding a full contact.db reload per request.
+	contactCacheMu sync.RWMutex
+	contactCache   map[string]*contactCacheSnapshot
 }
 
 // NewService constructs a Service, defaulting paths from WX_TODO_HOME.
@@ -177,6 +183,7 @@ func NewService(opts ServiceOptions) *Service {
 		decryptSem:    make(chan struct{}, 1),
 		autoKeyNow:    nowFn,
 		autoDeriveFn:  DeriveV2ImageKeyOffline,
+		contactCache:  make(map[string]*contactCacheSnapshot),
 	}
 }
 
@@ -196,12 +203,16 @@ func (s *Service) ResolveAccount(wxid string) (*Account, error) {
 	return PickAccount(s.wechatRoot, wxid)
 }
 
-// NewReader returns a reader rooted at the account's decrypted directory.
+// NewReader returns a reader rooted at the account's decrypted directory,
+// attaching the Service-level contact.db snapshot when its (size, mtime)
+// signature matches the cached copy.
 func (s *Service) NewReader(wxid string) *Reader {
-	return &Reader{
+	r := &Reader{
 		Root:     filepath.Join(s.decryptedRoot, wxid),
 		SelfWxid: wxid,
 	}
+	s.attachContactCache(r)
+	return r
 }
 
 // ReaderFor resolves wxid (or primary account when empty) and returns its reader.

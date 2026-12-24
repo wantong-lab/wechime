@@ -2,6 +2,11 @@ package wechat
 
 import (
 	"context"
+	"database/sql"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -301,5 +306,241 @@ func TestReaderResolveTalkerDisplayNames(t *testing.T) {
 	hist, err := svc.GetChatHistory(ctx, acc.Wxid, "项目群", ChatHistoryOptions{HasAnchor: true, AnchorSeq: 1, Before: 0, After: 0})
 	if err != nil || hist.Talker != testGroup || hist.TalkerName != "项目群" || !hist.IsGroup {
 		t.Fatalf("service history group = %+v %v", hist, err)
+	}
+}
+
+func TestServiceContactCacheReuseAndInvalidation(t *testing.T) {
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{
+			{Username: testFriend, Remark: "小明", NickName: "小明昵称"},
+			{Username: testGroup, NickName: "项目群"},
+		},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: 1798020000, Content: "你好"},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, decRoot, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+
+	root := filepath.Join(decRoot, acc.Wxid)
+	r1, _, err := svc.ReaderFor(acc.Wxid)
+	if err != nil {
+		t.Fatalf("ReaderFor: %v", err)
+	}
+	if !r1.cacheLoaded {
+		t.Fatal("contact cache not attached on first reader")
+	}
+	if got := r1.ResolveSenderDisplayName(ctx, testFriend, testFriend); got != "小明" {
+		t.Fatalf("friend display before update = %q", got)
+	}
+	if got := r1.ResolveGroupMemberName(ctx, "", testGroup); got != "项目群" {
+		t.Fatalf("group nickname before update = %q", got)
+	}
+
+	svc.contactCacheMu.RLock()
+	snap1 := svc.contactCache[root]
+	svc.contactCacheMu.RUnlock()
+	if snap1 == nil {
+		t.Fatal("service contact cache entry missing")
+	}
+	if snap1.root != root || snap1.size <= 0 || snap1.mtimeNS <= 0 {
+		t.Fatalf("unexpected snapshot metadata: %+v", snap1)
+	}
+	if snap1.contacts[testFriend].display != "小明" || snap1.contacts[testGroup].nickname != "项目群" {
+		t.Fatalf("snapshot maps wrong: %+v", snap1.contacts)
+	}
+
+	// Same (size, mtime) signature must reuse the cached snapshot.
+	r2, _, err := svc.ReaderFor(acc.Wxid)
+	if err != nil {
+		t.Fatalf("ReaderFor second: %v", err)
+	}
+	if !r2.cacheLoaded {
+		t.Fatal("second reader did not attach cached snapshot")
+	}
+	svc.contactCacheMu.RLock()
+	snap2 := svc.contactCache[root]
+	svc.contactCacheMu.RUnlock()
+	if snap2 != snap1 {
+		t.Fatal("contact snapshot reloaded although (size, mtime) unchanged")
+	}
+	if got := r2.ResolveSenderDisplayName(ctx, testFriend, testFriend); got != "小明" {
+		t.Fatalf("second reader display = %q", got)
+	}
+
+	// Update contact.db (new nickname + mtime): next reader must reload.
+	plainContact := filepath.Join(root, "contact", "contact.db")
+	db, err := sql.Open("sqlite", plainContact)
+	if err != nil {
+		t.Fatalf("open plaintext contact.db: %v", err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE contact SET nick_name = ? WHERE username = ?`, "项目群新版", testGroup); err != nil {
+		_ = db.Close()
+		t.Fatalf("update contact nickname: %v", err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatalf("close updated contact.db: %v", err)
+	}
+	fi, err := os.Stat(plainContact)
+	if err != nil {
+		t.Fatalf("stat updated contact.db: %v", err)
+	}
+	bumped := fi.ModTime().Add(2 * time.Second)
+	if err := os.Chtimes(plainContact, bumped, bumped); err != nil {
+		t.Fatalf("bump contact.db mtime: %v", err)
+	}
+
+	r3, _, err := svc.ReaderFor(acc.Wxid)
+	if err != nil {
+		t.Fatalf("ReaderFor after update: %v", err)
+	}
+	if !r3.cacheLoaded {
+		t.Fatal("updated reader missing cache snapshot")
+	}
+	if got := r3.ResolveGroupMemberName(ctx, "", testGroup); got != "项目群新版" {
+		t.Fatalf("group nickname after update = %q", got)
+	}
+	// Previously issued readers keep their immutable snapshot.
+	if got := r1.ResolveGroupMemberName(ctx, "", testGroup); got != "项目群" {
+		t.Fatalf("old reader snapshot mutated: %q", got)
+	}
+	svc.contactCacheMu.RLock()
+	snap3 := svc.contactCache[root]
+	svc.contactCacheMu.RUnlock()
+	if snap3 == nil || snap3 == snap1 {
+		t.Fatal("contact snapshot not invalidated after contact.db update")
+	}
+	if snap3.mtimeNS != bumped.UnixNano() {
+		t.Fatalf("snapshot mtime = %d, want %d", snap3.mtimeNS, bumped.UnixNano())
+	}
+
+	// Missing contact.db must not serve stale cached data.
+	if err := os.Remove(plainContact); err != nil {
+		t.Fatalf("remove contact.db: %v", err)
+	}
+	r4, _, err := svc.ReaderFor(acc.Wxid)
+	if err != nil {
+		t.Fatalf("ReaderFor after removal: %v", err)
+	}
+	if r4.cacheLoaded {
+		t.Fatal("missing contact.db unexpectedly attached a cached snapshot")
+	}
+	if got := r4.ResolveGroupMemberName(ctx, "", testGroup); got != testGroup {
+		t.Fatalf("missing contact.db resolution = %q, want raw id", got)
+	}
+	svc.contactCacheMu.RLock()
+	snap4 := svc.contactCache[root]
+	svc.contactCacheMu.RUnlock()
+	if snap4 != nil {
+		t.Fatalf("stale snapshot cached after contact.db removal: %+v", snap4)
+	}
+}
+
+func TestSearchMessagesSQLPushdownAndCancellation(t *testing.T) {
+	base := int64(1798020000)
+	attachmentXML := `<msg><appmsg><title>年度审计报告.pdf</title><type>6</type>` +
+		`<appattach><fileext>pdf</fileext><totallen>2048</totallen></appattach></appmsg></msg>`
+	quoteXML := `<msg><appmsg><title>收到，马上处理</title><type>57</type>` +
+		`<refermsg><type>1</type><displayname>王工</displayname>` +
+		`<content>合同条款需要重新审核</content></refermsg></appmsg></msg>`
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{
+			{Username: testFriend, Remark: "小明", NickName: "小明昵称"},
+		},
+		Sessions: []testutil.SessionRow{
+			{Username: testFriend, LastTimestamp: base + 90},
+		},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: base + 10, Type: 1, Content: "请检查 waf 规则"},
+			{Talker: testFriend, Seq: 2, Time: base + 20, Type: 1, Content: "明天开会讨论方案"},
+			{Talker: testFriend, Seq: 3, Time: base + 30, Type: 1, CompressContent: "压缩会议纪要"},
+			{Talker: testFriend, Seq: 4, Time: base + 40, Type: 1, CompressContent: "无关压缩内容"},
+			{Talker: testFriend, Seq: 5, Time: base + 50, Type: 49, Content: attachmentXML},
+			{Talker: testFriend, Seq: 6, Time: base + 60, Type: 49, Content: quoteXML},
+			{Talker: testFriend, Seq: 7, Time: base + 70, Type: 1, Content: "普通消息不含关键词"},
+		},
+		ExtraMessageShards: map[int][]testutil.MessageRow{
+			5: {{Talker: testFriend, Seq: 8, Time: base + 80, Type: 1, Content: "第二个分片的 WAF 验证"}},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+
+	search := func(q string) *ChatSearchResult {
+		t.Helper()
+		res, err := r.SearchMessages(ctx, ChatSearchQuery{Q: q, Limit: 10})
+		if err != nil {
+			t.Fatalf("SearchMessages(%q): %v", q, err)
+		}
+		return res
+	}
+
+	// ASCII case-insensitive + multi-shard plaintext.
+	res := search("WAF")
+	if res.TotalMatched != 2 || len(res.Results) != 2 {
+		t.Fatalf("WAF search = %+v", res)
+	}
+	if res.Results[0].Seq != 8 || res.Results[1].Seq != 1 {
+		t.Fatalf("WAF hit order = %+v", res.Results)
+	}
+	if !strings.Contains(res.Results[0].Content, "WAF") || !strings.Contains(res.Results[1].Content, "waf") {
+		t.Fatalf("WAF contents = %q / %q", res.Results[0].Content, res.Results[1].Content)
+	}
+
+	// Chinese UTF-8 plaintext.
+	res = search("开会")
+	if res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 2 {
+		t.Fatalf("Chinese search = %+v", res)
+	}
+
+	// zstd compress_content: matching row decoded losslessly, non-matching compressed row filtered in Go.
+	res = search("会议")
+	if res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 3 {
+		t.Fatalf("compressed search = %+v", res)
+	}
+	if res.Results[0].Content != "压缩会议纪要" {
+		t.Fatalf("compressed content = %q", res.Results[0].Content)
+	}
+
+	// local_type=49 attachment filename & quote text.
+	res = search("审计报告")
+	if res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 5 {
+		t.Fatalf("attachment search = %+v", res)
+	}
+	att := res.Results[0].Attachment
+	if res.Results[0].MsgType != 49 || att == nil || att.FileName != "年度审计报告.pdf" || att.FileExt != "pdf" {
+		t.Fatalf("attachment hit = %+v att=%+v", res.Results[0], att)
+	}
+	res = search("合同条款")
+	if res.TotalMatched != 1 || len(res.Results) != 1 || res.Results[0].Seq != 6 {
+		t.Fatalf("quote search = %+v", res)
+	}
+	quote := res.Results[0].Quote
+	if res.Results[0].MsgType != 49 || quote == nil || quote.ReferContent != "合同条款需要重新审核" {
+		t.Fatalf("quote hit = %+v quote=%+v", res.Results[0], quote)
+	}
+
+	// Explicit talker filter still uses shard-reusing SQL pushdown.
+	explicit, err := r.SearchMessages(ctx, ChatSearchQuery{Q: "waf", Talkers: []string{testFriend}, Limit: 10})
+	if err != nil || explicit.TotalMatched != 2 {
+		t.Fatalf("explicit talker search = %+v %v", explicit, err)
+	}
+
+	// Context cancellation returns context.Canceled promptly.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := r.SearchMessages(cctx, ChatSearchQuery{Q: "waf"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled search error = %v", err)
 	}
 }

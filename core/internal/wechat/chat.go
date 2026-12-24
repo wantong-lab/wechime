@@ -2,7 +2,9 @@ package wechat
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -14,17 +16,18 @@ import (
 var ErrInvalidContactType = errors.New("wechat: contact type must be all, contact or group")
 
 const (
-	maxSearchSessions         = 200
-	maxSearchScanPerTalker    = 4000
-	maxSearchTotalMatches     = 20000
-	maxChatSearchKeywordRunes = 128
-	defaultChatSearchLimit    = 30
-	maxChatSearchLimit        = 100
-	defaultChatHistoryLimit   = 40
-	maxChatHistoryLimit       = 100
-	maxChatHistoryWindow      = 30
-	maxChatContactLimit       = 100
-	defaultChatContactLimit   = 30
+	maxSearchSessions           = 200
+	maxSearchScanPerTalker      = 4000
+	maxSearchBroadScanPerTalker = 1000
+	maxSearchTotalMatches       = 20000
+	maxChatSearchKeywordRunes   = 128
+	defaultChatSearchLimit      = 30
+	maxChatSearchLimit          = 100
+	defaultChatHistoryLimit     = 40
+	maxChatHistoryLimit         = 100
+	maxChatHistoryWindow        = 30
+	maxChatContactLimit         = 100
+	defaultChatContactLimit     = 30
 )
 
 // ContactMember is one resolved member of a WeChat group in contact queries.
@@ -333,6 +336,9 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 	if len(r.messageDBs()) == 0 {
 		return nil, ErrNotDecrypted
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	keyword := strings.TrimSpace(q.Q)
 	if rn := []rune(keyword); len(rn) > maxChatSearchKeywordRunes {
 		keyword = string(rn[:maxChatSearchKeywordRunes])
@@ -391,6 +397,9 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 				if talker == "" {
 					continue
 				}
+				if q.StartTime > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < q.StartTime {
+					continue
+				}
 				if _, dup := seen[talker]; dup {
 					continue
 				}
@@ -409,6 +418,83 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 	if senderToken != "" {
 		aliases = senderAliasesFromDir(dir, contacts, senderToken)
 	}
+	if len(candidates) == 0 {
+		return &ChatSearchResult{TotalMatched: 0, Truncated: truncated, Results: []ChatSearchHit{}}, nil
+	}
+
+	scanCap := maxSearchScanPerTalker
+	if len(q.Talkers) == 0 {
+		scanCap = maxSearchBroadScanPerTalker
+	}
+
+	// Resolve overlapping shards once (newest first) and open each database
+	// once, preloading message tables and Name2Id for reuse across all talkers.
+	shardList := r.shardsForRange(ctx, q.StartTime, q.EndTime)
+	type searchShard struct {
+		rel            string
+		db             *sql.DB
+		existingTables map[string]bool
+		idMap          map[int64]string
+	}
+	shards := make([]searchShard, 0, len(shardList))
+	defer func() {
+		for _, sh := range shards {
+			_ = sh.db.Close()
+		}
+	}()
+	for _, mdb := range shardList {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		db, err := openReadOnly(mdb.path)
+		if err != nil {
+			if errors.Is(err, ErrNotDecrypted) {
+				continue
+			}
+			return nil, err
+		}
+		tables, err := loadMessageTableNames(ctx, db)
+		if err != nil {
+			_ = db.Close()
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, fmt.Errorf("inspect message tables in %s: %w", mdb.rel, err)
+		}
+		idMap := loadName2Id(ctx, db)
+		if err := ctx.Err(); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+		shards = append(shards, searchShard{
+			rel:            mdb.rel,
+			db:             db,
+			existingTables: tables,
+			idMap:          idMap,
+		})
+	}
+
+	// Push time-range and keyword filters into SQLite. Rows with any
+	// compress_content always pass so zstd decoding stays lossless; the Go
+	// haystack check below still verifies every returned row.
+	where := make([]string, 0, 3)
+	whereArgs := make([]any, 0, 3)
+	if q.StartTime > 0 {
+		where = append(where, "create_time >= ?")
+		whereArgs = append(whereArgs, q.StartTime)
+	}
+	if q.EndTime > 0 {
+		where = append(where, "create_time <= ?")
+		whereArgs = append(whereArgs, q.EndTime)
+	}
+	if lowerKeyword != "" {
+		where = append(where, "((compress_content IS NOT NULL AND length(compress_content) > 0) OR instr(lower(CAST(message_content AS TEXT)), ?) > 0)")
+		whereArgs = append(whereArgs, lowerKeyword)
+	}
+	clause := ""
+	if len(where) > 0 {
+		clause = " WHERE " + strings.Join(where, " AND ")
+	}
 
 	var matches []Message
 	names := map[string]string{}
@@ -416,16 +502,50 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		msgs, err := r.GetMessages(ctx, cand.talker, MessageQuery{
-			StartTime: q.StartTime,
-			EndTime:   q.EndTime,
-			Limit:     maxSearchScanPerTalker,
-			Latest:    true,
-		})
-		if err != nil {
-			return nil, err
+		if len(matches) >= maxSearchTotalMatches {
+			break
 		}
-		if len(msgs) >= maxSearchScanPerTalker {
+		table := "Msg_" + md5Hex(cand.talker)
+		isChatroom := strings.HasSuffix(cand.talker, "@chatroom")
+		var msgs []Message
+		hitScanCap := false
+		for _, sh := range shards {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			if !sh.existingTables[table] {
+				continue
+			}
+			part, err := r.queryMessagesSQLWithMeta(ctx, sh.db, table, cand.talker, isChatroom, sh.rel,
+				clause, whereArgs, "DESC", scanCap, messageSQLMeta{
+					skipTableCheck: true,
+					idMap:          sh.idMap,
+					idMapLoaded:    true,
+				})
+			if err != nil {
+				if ctxErr := ctx.Err(); ctxErr != nil {
+					return nil, ctxErr
+				}
+				return nil, err
+			}
+			if len(part) >= scanCap {
+				hitScanCap = true
+			}
+			msgs = append(msgs, part...)
+		}
+		sort.SliceStable(msgs, func(i, j int) bool {
+			if msgs[i].Time != msgs[j].Time {
+				return msgs[i].Time < msgs[j].Time
+			}
+			if msgs[i].Seq != msgs[j].Seq {
+				return msgs[i].Seq < msgs[j].Seq
+			}
+			return msgs[i].DB < msgs[j].DB
+		})
+		if len(msgs) > scanCap {
+			msgs = msgs[len(msgs)-scanCap:]
+		}
+		if hitScanCap || len(msgs) >= scanCap {
 			truncated = true
 		}
 		names[cand.talker] = cand.name
@@ -447,9 +567,6 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 				truncated = true
 				break
 			}
-		}
-		if len(matches) >= maxSearchTotalMatches {
-			break
 		}
 	}
 

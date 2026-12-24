@@ -266,25 +266,132 @@ func FirstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// contactCache holds the contact/stranger/chat-room maps loaded from one
+// contact.db. Snapshots are immutable once stored on Service.contactCache and
+// may be shared read-only by many Readers.
+type contactCache struct {
+	contacts    map[string]contactEntry
+	strangers   map[string]contactEntry
+	roomMembers map[string]map[string]string
+}
+
+// contactCacheSnapshot is an immutable Service-level cache entry keyed by the
+// decrypted account root and validated by contact.db size and mtime.
+type contactCacheSnapshot struct {
+	root        string
+	size        int64
+	mtimeNS     int64
+	contacts    map[string]contactEntry
+	strangers   map[string]contactEntry
+	roomMembers map[string]map[string]string
+}
+
+func loadContactCache(ctx context.Context, root string) (contactCache, bool) {
+	cache := contactCache{
+		contacts:    map[string]contactEntry{},
+		strangers:   map[string]contactEntry{},
+		roomMembers: map[string]map[string]string{},
+	}
+	path := filepath.Join(root, "contact", "contact.db")
+	db, err := openReadOnly(path)
+	if err != nil {
+		// Missing/unreadable contact.db degrades to empty maps. Callers decide
+		// whether the empty result may be cached.
+		return cache, false
+	}
+	defer db.Close()
+	cache.contacts = loadContactTable(ctx, db)
+	cache.strangers = loadStrangerTable(ctx, db)
+	cache.roomMembers = loadChatRoomTable(ctx, db)
+	return cache, true
+}
+
+// attachContactCache attaches a matching (or freshly reloaded) Service-level
+// contact snapshot to a new Reader.
+func (s *Service) attachContactCache(r *Reader) {
+	if s == nil || r == nil {
+		return
+	}
+	snap := s.cachedContactSnapshot(r.Root)
+	if snap == nil {
+		return
+	}
+	r.contacts = snap.contacts
+	r.strangers = snap.strangers
+	r.roomMembers = snap.roomMembers
+	r.cacheLoaded = true
+}
+
+// cachedContactSnapshot validates contact.db (size, mtimeNS) and returns the
+// cached immutable snapshot, loading and storing a new one once when the file
+// appeared or changed. Missing contact.db never caches stale data.
+func (s *Service) cachedContactSnapshot(root string) *contactCacheSnapshot {
+	path := filepath.Join(root, "contact", "contact.db")
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		s.contactCacheMu.Lock()
+		delete(s.contactCache, root)
+		s.contactCacheMu.Unlock()
+		return nil
+	}
+	size := fi.Size()
+	mtimeNS := fi.ModTime().UnixNano()
+
+	s.contactCacheMu.RLock()
+	snap := s.contactCache[root]
+	if snap != nil && snap.size == size && snap.mtimeNS == mtimeNS {
+		s.contactCacheMu.RUnlock()
+		return snap
+	}
+	s.contactCacheMu.RUnlock()
+
+	s.contactCacheMu.Lock()
+	defer s.contactCacheMu.Unlock()
+	if snap = s.contactCache[root]; snap != nil && snap.size == size && snap.mtimeNS == mtimeNS {
+		return snap
+	}
+	cache, ok := loadContactCache(context.Background(), root)
+	if !ok {
+		delete(s.contactCache, root)
+		return nil
+	}
+	snap = &contactCacheSnapshot{
+		root:        root,
+		size:        size,
+		mtimeNS:     mtimeNS,
+		contacts:    cache.contacts,
+		strangers:   cache.strangers,
+		roomMembers: cache.roomMembers,
+	}
+	if s.contactCache == nil {
+		s.contactCache = make(map[string]*contactCacheSnapshot)
+	}
+	s.contactCache[root] = snap
+	return snap
+}
+
 // ensureCaches lazily loads contact.db metadata (contacts, strangers and
 // chat_room.ext_buffer member display names) once per Reader instance. Missing
-// tables, columns or the database itself degrade to empty caches.
+// tables, columns or the database itself degrade to empty caches. Reader maps
+// are never mutated after load; Service-attached snapshots are shared
+// read-only across Readers.
 func (r *Reader) ensureCaches(ctx context.Context) {
+	r.cacheMu.RLock()
+	if r.cacheLoaded {
+		r.cacheMu.RUnlock()
+		return
+	}
+	r.cacheMu.RUnlock()
+
 	r.cacheMu.Lock()
 	defer r.cacheMu.Unlock()
 	if r.cacheLoaded {
 		return
 	}
-	r.contacts = map[string]contactEntry{}
-	r.strangers = map[string]contactEntry{}
-	r.roomMembers = map[string]map[string]string{}
-	path := filepath.Join(r.Root, "contact", "contact.db")
-	if db, err := openReadOnly(path); err == nil {
-		r.contacts = loadContactTable(ctx, db)
-		r.strangers = loadStrangerTable(ctx, db)
-		r.roomMembers = loadChatRoomTable(ctx, db)
-		_ = db.Close()
-	}
+	cache, _ := loadContactCache(ctx, r.Root)
+	r.contacts = cache.contacts
+	r.strangers = cache.strangers
+	r.roomMembers = cache.roomMembers
 	r.cacheLoaded = true
 }
 
@@ -926,6 +1033,49 @@ func filterMessageDBsByTimeRange(ctx context.Context, dbs []messageDB, q Message
 	return out
 }
 
+// shardsForRange resolves the message shards whose TimeStamp-derived window
+// can overlap [startTime, endTime] once, ordered newest shard first so search
+// can stop early on recent matches.
+func (r *Reader) shardsForRange(ctx context.Context, startTime, endTime int64) []messageDB {
+	all := r.messageDBs()
+	if len(all) == 0 {
+		return nil
+	}
+	pruned := filterMessageDBsByTimeRange(ctx, all, MessageQuery{
+		StartTime: startTime,
+		EndTime:   endTime,
+	})
+	for i, j := 0, len(pruned)-1; i < j; i, j = i+1, j-1 {
+		pruned[i], pruned[j] = pruned[j], pruned[i]
+	}
+	return pruned
+}
+
+// loadMessageTableNames returns the set of Msg_<md5> message tables present in
+// one shard database.
+func loadMessageTableNames(ctx context.Context, db *sql.DB) (map[string]bool, error) {
+	out := map[string]bool{}
+	rows, err := db.QueryContext(ctx,
+		`SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'Msg_%'`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name any
+		if err := rows.Scan(&name); err != nil {
+			continue
+		}
+		if t := strings.TrimSpace(asString(name)); t != "" {
+			out[t] = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
 func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel string, q MessageQuery) ([]Message, error) {
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 6)
@@ -1088,16 +1238,37 @@ func isWeChatImageXML(s string) bool {
 	return strings.Contains(lower, "<msg") && strings.Contains(lower, "<img")
 }
 
+// messageSQLMeta carries per-shard state preloaded by batch callers so
+// queryMessagesSQLWithMeta does not re-inspect sqlite_master or reload Name2Id
+// for every talker.
+type messageSQLMeta struct {
+	skipTableCheck bool
+	idMap          map[int64]string
+	idMapLoaded    bool
+}
+
 // queryMessagesSQL executes one bounded message query against an already-open
 // shard database. clause must be empty or start with " WHERE ".
 func (r *Reader) queryMessagesSQL(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel, clause string, args []any, order string, limit int) ([]Message, error) {
-	var exists int
-	err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, nil
+	return r.queryMessagesSQLWithMeta(ctx, db, table, talkerID, isChatroom, rel, clause, args, order, limit, messageSQLMeta{})
+}
+
+func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel, clause string, args []any, order string, limit int, meta messageSQLMeta) ([]Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if !meta.skipTableCheck {
+		var exists int
+		err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, nil
+			}
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, ctxErr
+			}
+			return nil, fmt.Errorf("inspect message table in %s: %w", rel, err)
 		}
-		return nil, fmt.Errorf("inspect message table in %s: %w", rel, err)
 	}
 	if order != "DESC" {
 		order = "ASC"
@@ -1124,10 +1295,17 @@ func (r *Reader) queryMessagesSQL(ctx context.Context, db *sql.DB, table, talker
 	// pool is capped at one connection.
 	var idMap map[int64]string
 	if hasRealSender {
-		idMap = loadName2Id(ctx, db)
+		if meta.idMapLoaded {
+			idMap = meta.idMap
+		} else {
+			idMap = loadName2Id(ctx, db)
+		}
 	}
 	rows, err := db.QueryContext(ctx, sqlStr, queryArgs...)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
 		return nil, fmt.Errorf("query messages in %s: %w", rel, err)
 	}
 	defer rows.Close()
