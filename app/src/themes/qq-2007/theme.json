@@ -6,7 +6,7 @@
   "description": "经典 Retro QQ 2007 / Windows XP Luna 玻璃蓝主题 · 三窗同步 · 只读微信待办",
   "appearance": "light",
   "accent": "#2875d6",
-  "windowTitle": "待办小蓝 · wx-todo-studio",
+  "windowTitle": "待办小蓝 · WeChime",
   "slots": {
     "titleBar": {
       "surface": "xp-luna-titlebar",

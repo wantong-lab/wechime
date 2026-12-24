@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "wx-todo-studio",
+  "productName": "WeChime",
   "version": "1.7.0",
   "identifier": "com.wxtodostudio.desktop",
   "build": {
@@ -23,7 +23,7 @@
     "externalBin": ["binaries/core-daemon"],
     "category": "Productivity",
     "shortDescription": "本地只读微信待办工作台",
-    "longDescription": "wx-todo-studio — 只读同步微信本地数据库并由 AI 提取待办的 macOS 桌面工作台（Retro QQ 2007 主题，三窗同步）。",
+    "longDescription": "WeChime — 只读同步微信本地数据库并由 AI 提取待办的 macOS 桌面工作台（Retro QQ 2007 主题，三窗同步）。",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",

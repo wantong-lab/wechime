@@ -23,7 +23,7 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let sync_now = MenuItemBuilder::with_id(MENU_SYNC_NOW, "立即同步微信").build(app)?;
     let sep_a = PredefinedMenuItem::separator(app)?;
     let sep_b = PredefinedMenuItem::separator(app)?;
-    let quit = MenuItemBuilder::with_id(MENU_QUIT, "退出 wx-todo-studio").build(app)?;
+    let quit = MenuItemBuilder::with_id(MENU_QUIT, "退出 WeChime").build(app)?;
 
     let menu = MenuBuilder::new(app)
         .item(&open_main)
@@ -38,7 +38,7 @@ pub fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let mut builder = TrayIconBuilder::with_id(TRAY_ID)
         .menu(&menu)
         .show_menu_on_left_click(true)
-        .tooltip("待办小蓝 · wx-todo-studio");
+        .tooltip("待办小蓝 · WeChime");
     if let Some(icon) = app.default_window_icon() {
         builder = builder.icon(icon.clone());
     }

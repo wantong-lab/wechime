@@ -42,7 +42,7 @@ describe('Main window (#/main)', () => {
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
 
-    expect(screen.getByText('待办小蓝 · wx-todo-studio')).toBeTruthy();
+    expect(screen.getByText('待办小蓝 · WeChime')).toBeTruthy();
     expect(screen.getByText('微信待办工作台')).toBeTruthy();
     expect(screen.getByRole('heading', { name: '全部任务' })).toBeTruthy();
     expect(container.querySelectorAll('.qq-toolbar__item')).toHaveLength(8);

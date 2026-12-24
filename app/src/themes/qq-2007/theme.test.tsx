@@ -24,6 +24,7 @@ describe('theme registry (3-layer Token + Skin + Chrome Slots)', () => {
     const manifest = qq2007Theme.manifest;
     expect(manifest.id).toBe('qq-2007');
     expect(manifest.name).toContain('QQ 2007');
+    expect(manifest.windowTitle).toBe('待办小蓝 · WeChime');
     expect(manifest.slots.titleBar.surface).toBe('xp-luna-titlebar');
     expect(manifest.slots.toolbar.surface).toBe('aero-glass-toolbar');
     expect(manifest.slots.buddy).toMatchObject({ width: 216, name: '待办小蓝', level: 'LV 07' });
@@ -80,7 +81,7 @@ describe('theme registry (3-layer Token + Skin + Chrome Slots)', () => {
 describe('QQ2007TitleBar slot', () => {
   const baseProps = (): TitleBarProps => ({
     variant: 'main',
-    title: '待办小蓝 · wx-todo-studio',
+    title: '待办小蓝 · WeChime',
     subtitle: '只读微信待办工作台',
     windowLabel: 'main',
     onMinimize: vi.fn(),
@@ -94,7 +95,7 @@ describe('QQ2007TitleBar slot', () => {
     const header = container.querySelector('.qq-titlebar');
     expect(header?.getAttribute('data-tauri-drag-region')).toBe('true');
 
-    expect(screen.getByText('待办小蓝 · wx-todo-studio')).toBeTruthy();
+    expect(screen.getByText('待办小蓝 · WeChime')).toBeTruthy();
     expect(screen.getByText('只读微信待办工作台')).toBeTruthy();
     expect(container.querySelector('.qq-emblem')).toBeTruthy();
 
