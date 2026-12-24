@@ -1,0 +1,47 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "group_at_other_ignored",
+  "category": "group_other",
+  "description": "Group message explicitly assigning work to another member is rejected even when the fixture model proposes a self-owned task.",
+  "sessions": [
+    {
+      "talker": "group_a",
+      "display_name": "项目群",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交报价单 @成员乙",
+      "sender": "赵工",
+      "has_other_mention": true,
+      "at_others": "成员乙"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交报价单",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "watermarks_advanced": 1,
+    "forbid_attribution": true
+  }
+}

@@ -1,0 +1,361 @@
+package main
+
+import (
+	"archive/zip"
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"wx-todo-studio/core/internal/pipeline"
+	"wx-todo-studio/core/internal/store"
+	"wx-todo-studio/core/internal/wechat"
+)
+
+const evalAccount = "eval_acct"
+
+type synthBackend struct {
+	mu         sync.Mutex
+	accountDir string
+	sessions   []wechat.Session
+	messages   map[string][]wechat.Message
+	pre        map[string][]wechat.Message
+}
+
+func (b *synthBackend) ResolveAccount(wxid string) (*wechat.Account, error) {
+	return &wechat.Account{Wxid: evalAccount, DBStorageDir: b.accountDir, AccountDir: b.accountDir}, nil
+}
+
+func (b *synthBackend) DecryptAccount(ctx context.Context, wxid string, opts wechat.DecryptOptions) (*wechat.DecryptReport, error) {
+	return &wechat.DecryptReport{OK: true, Account: evalAccount}, nil
+}
+
+func (b *synthBackend) ListSessions(ctx context.Context, wxid string) ([]wechat.Session, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return append([]wechat.Session(nil), b.sessions...), nil
+}
+
+func (b *synthBackend) GetMessages(ctx context.Context, wxid, talker string, q wechat.MessageQuery) ([]wechat.Message, error) {
+	b.mu.Lock()
+	msgs := append([]wechat.Message(nil), b.messages[talker]...)
+	b.mu.Unlock()
+	sort.SliceStable(msgs, func(i, j int) bool {
+		if msgs[i].Time != msgs[j].Time {
+			return msgs[i].Time < msgs[j].Time
+		}
+		return msgs[i].Seq < msgs[j].Seq
+	})
+	out := make([]wechat.Message, 0, len(msgs))
+	for _, m := range msgs {
+		if q.WatermarkTS > 0 {
+			if !(m.Time > q.WatermarkTS || (m.Time == q.WatermarkTS && m.Seq > q.WatermarkSeq)) {
+				continue
+			}
+		}
+		if q.AfterSeq > 0 && m.Seq <= q.AfterSeq {
+			continue
+		}
+		if q.StartTime > 0 && m.Time < q.StartTime {
+			continue
+		}
+		if q.EndTime > 0 && m.Time > q.EndTime {
+			continue
+		}
+		out = append(out, m)
+	}
+	if q.Limit > 0 && len(out) > q.Limit {
+		if q.Latest {
+			out = out[len(out)-q.Limit:]
+		} else {
+			out = out[:q.Limit]
+		}
+	}
+	return out, nil
+}
+
+func (b *synthBackend) GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]wechat.Message, error) {
+	if wmTS <= 0 || limit <= 0 {
+		return nil, nil
+	}
+	if minTS <= 0 {
+		minTS = wmTS - 72*3600
+	}
+	b.mu.Lock()
+	src := append([]wechat.Message(nil), b.pre[talker]...)
+	b.mu.Unlock()
+	out := make([]wechat.Message, 0, len(src))
+	for _, m := range src {
+		if m.Time < minTS {
+			continue
+		}
+		if m.Time < wmTS || (m.Time == wmTS && m.Seq <= wmSeq) {
+			out = append(out, m)
+		}
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Time != out[j].Time {
+			return out[i].Time < out[j].Time
+		}
+		return out[i].Seq < out[j].Seq
+	})
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
+func (b *synthBackend) ReadDecryptedImage(ctx context.Context, wxid, imageID, talkerID string, ts int64) (*wechat.DecodedImage, error) {
+	if !wechat.IsValidImageID(imageID) {
+		return nil, wechat.ErrInvalidImageID
+	}
+	// Minimal JPEG SOI/marker bytes: the offline fixture server never decodes
+	// image pixels, this only proves the real image-read path is exercised.
+	return &wechat.DecodedImage{
+		Data:   []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01},
+		Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext",
+	}, nil
+}
+
+func (b *synthBackend) SelfAliases(ctx context.Context, wxid, talkerID string) []string { return nil }
+
+func parseCaseTime(raw string, fallback time.Time) (time.Time, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return fallback, nil
+	}
+	t, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("invalid RFC3339 time %q", raw)
+	}
+	return t, nil
+}
+
+func toWechatMessage(cm CaseMessage, now time.Time, sizes map[string]int64) (wechat.Message, error) {
+	ts, err := parseCaseTime(cm.Time, now)
+	if err != nil {
+		return wechat.Message{}, err
+	}
+	typ := cm.Type
+	if typ == 0 {
+		typ = 1
+	}
+	senderName := cm.SenderName
+	if senderName == "" {
+		senderName = cm.Sender
+	}
+	m := wechat.Message{
+		Talker: cm.Talker, Seq: cm.Seq, Time: ts.Unix(), Type: typ,
+		Content: cm.Content, Sender: cm.Sender, SenderName: senderName,
+		IsSelf: cm.IsSelf, AppMsgType: cm.AppMsgType, AppMsgNoise: cm.AppMsgNoise,
+		AtSelf: cm.AtSelf, AtAll: cm.AtAll, AtAllText: cm.AtAllText,
+		AtAllMeta: cm.AtAllMeta, HasOtherMention: cm.HasOtherMention, AtOthers: cm.AtOthers,
+	}
+	if typ == 3 {
+		id := strings.TrimSpace(cm.ImageID)
+		if id == "" {
+			sum := sha256.Sum256([]byte(fmt.Sprintf("%s:%d", cm.Talker, cm.Seq)))
+			id = hex.EncodeToString(sum[:16])
+		}
+		m.ImageID = id
+	}
+	if cm.Quote != nil {
+		m.Quote = &wechat.MessageQuote{ReferSender: cm.Quote.ReferSender, ReferContent: cm.Quote.ReferContent}
+	}
+	if cm.Attachment != nil {
+		att := &wechat.MessageAttachment{
+			FileName: cm.Attachment.FileName,
+			FileExt:  cm.Attachment.FileExt,
+			FileSize: cm.Attachment.FileSize,
+		}
+		if att.FileExt == "" {
+			att.FileExt = strings.TrimPrefix(strings.ToLower(filepath.Ext(att.FileName)), ".")
+		}
+		if att.FileSize <= 0 {
+			att.FileSize = sizes[att.FileName]
+		}
+		m.Attachment = att
+	}
+	return m, nil
+}
+
+func buildDocx(text string) ([]byte, error) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	w, err := zw.Create("word/document.xml")
+	if err != nil {
+		return nil, err
+	}
+	var esc bytes.Buffer
+	_ = xml.EscapeText(&esc, []byte(text))
+	doc := `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>` +
+		esc.String() + `</w:t></w:r></w:p></w:body></w:document>`
+	if _, err := w.Write([]byte(doc)); err != nil {
+		return nil, err
+	}
+	if err := zw.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+func writeAttachmentFiles(accountDir string, files []CaseAttachmentFile, messages []CaseMessage, now time.Time) (map[string]int64, error) {
+	sizes := map[string]int64{}
+	if len(files) == 0 {
+		return sizes, nil
+	}
+	msgTimes := map[string]time.Time{}
+	for _, m := range messages {
+		if m.Attachment == nil || m.Attachment.FileName == "" {
+			continue
+		}
+		ts, err := parseCaseTime(m.Time, now)
+		if err != nil {
+			return nil, err
+		}
+		msgTimes[m.Attachment.FileName] = ts
+	}
+	for _, f := range files {
+		name := strings.TrimSpace(f.Name)
+		if name == "" || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+			return nil, fmt.Errorf("invalid synthetic attachment name")
+		}
+		data, err := buildDocx(f.Content)
+		if err != nil {
+			return nil, err
+		}
+		ts := now
+		if t, ok := msgTimes[name]; ok {
+			ts = t
+		}
+		// The production locator derives the month directory from the message
+		// timestamp using local time, matching monthKey().
+		month := time.Unix(ts.Unix(), 0).Format("2006-01")
+		dir := filepath.Join(accountDir, "msg", "file", month)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			return nil, err
+		}
+		sizes[name] = int64(len(data))
+	}
+	return sizes, nil
+}
+
+func buildSyntheticBackend(c EvalCase, now time.Time, accountDir string) (*synthBackend, error) {
+	sizes, err := writeAttachmentFiles(accountDir, c.AttachmentFiles, c.Messages, now)
+	if err != nil {
+		return nil, err
+	}
+	b := &synthBackend{
+		accountDir: accountDir,
+		messages:   map[string][]wechat.Message{},
+		pre:        map[string][]wechat.Message{},
+	}
+	latest := map[string]int64{}
+	for _, cm := range c.Messages {
+		m, err := toWechatMessage(cm, now, sizes)
+		if err != nil {
+			return nil, err
+		}
+		b.messages[cm.Talker] = append(b.messages[cm.Talker], m)
+		if m.Time > latest[cm.Talker] {
+			latest[cm.Talker] = m.Time
+		}
+	}
+	for _, cm := range c.PreWatermark {
+		m, err := toWechatMessage(cm, now, sizes)
+		if err != nil {
+			return nil, err
+		}
+		b.pre[cm.Talker] = append(b.pre[cm.Talker], m)
+	}
+	for _, cs := range c.Sessions {
+		last := latest[cs.Talker]
+		if strings.TrimSpace(cs.LastTimestamp) != "" {
+			t, err := parseCaseTime(cs.LastTimestamp, now)
+			if err != nil {
+				return nil, err
+			}
+			last = t.Unix()
+		}
+		if last == 0 {
+			last = now.Unix()
+		}
+		b.sessions = append(b.sessions, wechat.Session{
+			Username: cs.Talker, DisplayName: cs.DisplayName,
+			IsGroup: cs.IsGroup, IsHidden: cs.Hidden, LastTimestamp: last,
+		})
+	}
+	return b, nil
+}
+
+func seedCaseState(ctx context.Context, st *store.Store, c EvalCase, now time.Time) ([]store.Task, error) {
+	seeds := make([]store.Task, 0, len(c.SeedTasks))
+	for i, sd := range c.SeedTasks {
+		status := strings.TrimSpace(sd.Status)
+		if status == "" {
+			status = "todo"
+		}
+		priority := strings.TrimSpace(sd.Priority)
+		if priority == "" {
+			priority = "normal"
+		}
+		account := strings.TrimSpace(sd.SourceAccount)
+		if account == "" {
+			account = evalAccount
+		}
+		srcTime := int64(0)
+		if strings.TrimSpace(sd.SourceTime) != "" {
+			t, err := parseCaseTime(sd.SourceTime, now)
+			if err != nil {
+				return nil, err
+			}
+			srcTime = t.Unix()
+		}
+		createdAt := now.Add(-time.Duration(len(c.SeedTasks)-i) * time.Minute).Unix()
+		in := store.Task{
+			Title: sd.Title, Detail: sd.Detail, Deadline: sd.Deadline,
+			Status: status, Priority: priority, SourceType: "wechat",
+			SourceAccount: account, SourceTalker: sd.SourceTalker,
+			SourceTalkerName: sd.SourceTalkerName,
+			SourceSeq:        sd.SourceSeq, SourceTime: srcTime,
+			CreatedAt: createdAt, UpdatedAt: createdAt,
+		}
+		pipeline.ApplyLeadTime(&in, now)
+		task, err := st.CreateTask(ctx, in)
+		if err != nil {
+			return nil, fmt.Errorf("seed task %d: %w", i, err)
+		}
+		seeds = append(seeds, task)
+	}
+	// Broken session states: one failure just before this tick leaves
+	// next_retry_at in the future so retry backoff excludes them from slots.
+	for _, talker := range c.BrokenSessions {
+		if strings.TrimSpace(talker) == "" {
+			continue
+		}
+		if _, err := st.FailSessionSync(ctx, evalAccount, talker, store.SessionErrLLM, now, 0); err != nil {
+			return nil, fmt.Errorf("seed broken session: %w", err)
+		}
+	}
+	for _, wm := range c.Watermarks {
+		t, err := parseCaseTime(wm.Time, now)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := st.AdvanceWatermark(ctx, evalAccount, wm.Talker, wm.Seq, t.Unix()); err != nil {
+			return nil, fmt.Errorf("seed watermark: %w", err)
+		}
+	}
+	return seeds, nil
+}

@@ -1,0 +1,67 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "truncation_retry_then_success",
+  "category": "llm_resilience",
+  "description": "A finish_reason=length response triggers bounded retry and succeeds on the second response without persisting partial JSON.",
+  "llm_retries": 1,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交续期报告",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "sequence": [
+        {
+          "finish_reason": "length",
+          "content": {
+            "tasks": []
+          }
+        },
+        {
+          "content": {
+            "tasks": [
+              {
+                "title": "提交续期报告",
+                "deadline": "2026-12-24",
+                "priority": "normal",
+                "ownership": "self",
+                "anchor": 1
+              }
+            ],
+            "updates": []
+          }
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交续期报告"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "llm_calls": 1,
+    "watermarks_advanced": 1
+  }
+}

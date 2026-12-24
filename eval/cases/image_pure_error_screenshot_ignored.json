@@ -1,0 +1,53 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "image_pure_error_screenshot_ignored",
+  "category": "image_negative",
+  "description": "A pure error dialog screenshot without any actionable goal is never converted to a standalone task.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "image_summary",
+      "match": "联系人甲",
+      "response": {
+        "summary": "截图显示账号已过期，登录失败，错误码 0x52，请重试"
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理登录失败",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "llm_calls": 1,
+    "watermarks_advanced": 1
+  }
+}

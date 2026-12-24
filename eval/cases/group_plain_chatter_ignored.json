@@ -1,0 +1,45 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "group_plain_chatter_ignored",
+  "category": "group_other",
+  "description": "Group chatter with no self relevance is rejected by the deterministic ownership gate.",
+  "sessions": [
+    {
+      "talker": "group_a",
+      "display_name": "项目群",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请其他同事明天提交方案",
+      "sender": "赵工"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交方案",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "watermarks_advanced": 1,
+    "forbid_attribution": true
+  }
+}

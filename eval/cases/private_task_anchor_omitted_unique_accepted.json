@@ -1,0 +1,55 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "private_task_anchor_omitted_unique_accepted",
+  "category": "private_anchor_guard",
+  "description": "Omitted anchor on a private new task is accepted when the batch has exactly one visible native actionable line.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交方案",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交方案",
+            "detail": "明天前完成",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self"
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交方案"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

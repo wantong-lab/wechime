@@ -1,0 +1,31 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "quote_empty_body_ignored",
+  "category": "quote_reply_negative",
+  "description": "A quote reply with an empty authored body never falls back to raw quoted content and produces no task.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "回复 赵工「请明天提交报告」",
+      "sender": "联系人甲",
+      "quote": {
+        "refer_sender": "赵工",
+        "refer_content": "请明天提交报告"
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "watermarks_advanced": 1
+  }
+}

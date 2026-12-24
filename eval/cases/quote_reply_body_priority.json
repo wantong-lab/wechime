@@ -1,0 +1,61 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "quote_reply_body_priority",
+  "category": "quote_reply",
+  "description": "Quote reply body is extracted from the authored reply, not the quoted text, and yields the correct deadline.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "回复 赵工「请提交季度报告」明天下午三点前我来整理",
+      "sender": "联系人甲",
+      "quote": {
+        "refer_sender": "赵工",
+        "refer_content": "请提交季度报告"
+      }
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "整理季度报告",
+            "detail": "按引用要求明天下午三点前整理",
+            "deadline": "2026-12-23 15:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "整理季度报告"
+        ],
+        "deadline_date": "2026-12-23",
+        "deadline_time": "15:00",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"wx-todo-studio/core/internal/redact"
 )
@@ -14,14 +15,14 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 
 只有需要「我」亲自去办、参加、赴约或记住截止时间的事项才提炼：
 1. 个人约定与承诺：见面、远程协助、办事、开会、代买/代发/帮忙处理等。
-2. 学习/课程/工作事项：作业、考试、调课、签到、汇报、讨论会、提交、打印、审批、回复等。
-3. 可选校园活动/讲座：有参考价值时保留，但 priority 必须是 "low"，标题以 "[活动通知/可选] " 开头。
+2. 工作与事务事项：会议、汇报、提交、审批、回复、打印、报名、续期、缴费、交付、跟进、签到等。
+3. 可选通知/活动：有参考价值时保留，但 priority 必须是 "low"，标题以 "[活动通知/可选] " 开头。
 
 严格红线：
 - 忽略纯闲聊、表情包、转发新闻/视频、广告优惠券、系统通知、别人之间的事务。
 - 群聊归属红线：在群聊中，标注 [仅@他人: ...] 的消息属于明确指派给其他成员的任务，严禁提炼为「我」的待办（即便包含明确时间或交付物）；若本段消息中 [我] 未发言、未被 @、正文也未点名「我的称呼」且非 [@所有人]/全体公告，默认视为群内他人之间的协作，严禁提炼为「我」的待办（仅当内容直接属于「本会话已有未完成待办」的进展补充时才可放入 updates）。私聊或带 [@了我]/[@所有人]/点名我/[我] 亲自承接的事项正常提炼。
 - 严禁重复输出「已有未完成待办」中的事项，严禁重开「已完成待办」中的任何事项。
-- deadline 必须忠实原文时间（不要编造）；比赛/报名/提交/审核/考试等有明确截止日期时输出标准 YYYY-MM-DD HH:MM 或 YYYY-MM-DD，无时间则留空字符串。
+- deadline 必须忠实原文时间（不要编造）；比赛/报名/提交/审核/交付等有明确截止日期时输出标准 YYYY-MM-DD HH:MM 或 YYYY-MM-DD，无时间则留空字符串。
 - priority 只能是 high / normal / low。
 - 只输出 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。
 
@@ -40,11 +41,13 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 证据与归属字段（紧凑可选）：
 - 摘要每行行首的 #N 是证据行号。新建待办必须填 ownership（只输出 "self"）与 anchor（触发该待办的 #N 行号）；support 可选，最多 2 个相关 #N 行号。
 - 群聊中只输出属于「我」的个人待办；属于他人的事项直接不要输出（不要输出 ownership:"other" 的条目）。
-- 若请求行是 [仅@他人]，只有本段中有 [我] 明确承接并作出承诺（如“我来处理/我负责”）时才可提炼，并把该 [我] 行号填入 support；[前文] 行只是只读上下文，不能作为新建待办的 anchor。
-- updates 每条可填 anchor（提供该进展的 #N 行号）。
+- 若请求行是 [仅@他人]，只有本段中有 [我] 明确承接并作出承诺（如“我来处理/我负责”）时才可提炼，并把该 [我] 行号填入 support；[前文] 行只是只读上下文，不能作为新建待办的 anchor 或 support，也不能单独作为新任务依据。
+- updates 每条可填 anchor（提供该进展的 #N 行号）。若本轮新消息没有新的时间或优先级依据，不要修改已有待办的 deadline/priority，也不要从旧标题/旧详情重新推断截止时间。
+- 相对日期（如“明天/本周五”）按真正写出该时间的消息行日期换算：若截止时间来自 [前文] 行，按该 [前文] 行日期；若本轮新消息给出了新的明确时间或承诺时间，以新消息为准。原文只说“上午/下午”等模糊时段时保持模糊，不要编造具体钟点。
+- 可选 reason 字段（不超过 120 字）可简述提炼依据，仅作自检；不要写入任何凭证、密钥或无关隐私。
 
 输出格式：
-{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal","ownership":"self","anchor":1,"support":[2]}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":"","anchor":1}]}
+{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal","ownership":"self","anchor":1,"support":[2],"reason":""}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":"","anchor":1}]}
 若没有新建待办，tasks 返回 []；若没有追加更新，updates 返回 []。只输出 JSON。`
 
 // Extract-strictness prompt guidance appended to SystemPrompt for non-default
@@ -87,14 +90,13 @@ func BuildUserPrompt(req ExtractRequest) string {
 	if now.IsZero() {
 		now = time.Now()
 	}
+	profile := EffectiveContextProfile(req.ContextProfile)
 	open := formatTitleBlock(req.ExistingOpenTitles, 30)
 	done := formatTitleBlock(req.DoneTitles, 25)
-	sessionOpen := formatOpenTasks(req.SessionOpenTasks, 8)
-	digest := strings.TrimSpace(req.Digest)
-	const maxDigestRunes = 6000
-	if r := []rune(digest); len(r) > maxDigestRunes {
-		digest = string(r[len(r)-maxDigestRunes:])
-	}
+	sessionOpen := formatOpenTasks(req.SessionOpenTasks, profile.MaxSessionOpenTasks, profile.DetailPreviewRunes)
+	// Digest bodies built by the orchestrator use DigestBodyMaxRunes so this
+	// final whole-line guard never drops already-indexed #N lines.
+	digest := trimDigestWholeLines(strings.TrimSpace(req.Digest), profile.MaxPromptDigestRunes)
 	digestBlock := digest
 	if req.IsGroup {
 		header := formatGroupOwnershipHeader(req)
@@ -109,13 +111,71 @@ func BuildUserPrompt(req ExtractRequest) string {
 		modeLine = "\n\n仅更新模式：本段未检测到对我的直接点名/指派，严禁新建 tasks（tasks 必须为 []），只允许在 updates 中补充「本会话已有未完成待办」的进展。"
 	}
 	background := fmt.Sprintf("当前时间：%s", now.Format("2006-01-02 15:04"))
-	if profile := formatSelfRoleProfile(req.SelfRoleProfile); profile != "" {
-		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + profile
+	if selfProfile := formatSelfRoleProfile(req.SelfRoleProfile); selfProfile != "" {
+		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + selfProfile
 	}
 	return fmt.Sprintf(
-		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		background, open, done, sessionOpen, digestBlock, modeLine,
+		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
+		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine,
 	)
+}
+
+// DigestHeaderReserveRunes leaves room for the digest session header (and any
+// group ownership header rendered beside it) inside MaxPromptDigestRunes.
+const DigestHeaderReserveRunes = 512
+
+// DigestBodyMaxRunes returns the clamped body rune budget for
+// BuildDigestEntries/chunk batching. It keeps the rendered digest safely
+// inside profile.MaxPromptDigestRunes (reserving DigestHeaderReserveRunes when
+// the prompt budget is larger than that reserve) so BuildUserPrompt's final
+// whole-line trim can never silently drop leading #N lines after the
+// orchestrator built its evidence line index from them.
+func DigestBodyMaxRunes(profile ContextProfile) int {
+	p := EffectiveContextProfile(profile)
+	budget := p.MaxRunes
+	if p.MaxPromptDigestRunes > 0 {
+		limit := p.MaxPromptDigestRunes
+		if limit > DigestHeaderReserveRunes {
+			limit -= DigestHeaderReserveRunes
+		}
+		if budget <= 0 || budget > limit {
+			budget = limit
+		}
+	}
+	if budget <= 0 {
+		budget = ConservativeContextProfile().MaxRunes
+	}
+	return budget
+}
+
+// trimDigestWholeLines bounds a digest without ever cutting a line in the
+// middle: when over budget it drops leading whole body lines (oldest lines and
+// [前文] context first) while keeping the digest header when present.
+func trimDigestWholeLines(s string, maxRunes int) string {
+	if maxRunes <= 0 || s == "" || utf8.RuneCountInString(s) <= maxRunes {
+		return s
+	}
+	lines := strings.Split(s, "\n")
+	headerN := 0
+	if len(lines) > 0 && strings.HasPrefix(strings.TrimSpace(lines[0]), "会话名称：") {
+		headerN = 1
+		if len(lines) > 1 && strings.HasPrefix(strings.TrimSpace(lines[1]), "最新消息") {
+			headerN = 2
+		}
+	}
+	header := strings.Join(lines[:headerN], "\n")
+	body := append([]string(nil), lines[headerN:]...)
+	for len(body) > 0 {
+		candidate := strings.Join(body, "\n")
+		if header != "" {
+			candidate = header + "\n" + candidate
+		}
+		if utf8.RuneCountInString(candidate) <= maxRunes {
+			return candidate
+		}
+		body = body[1:]
+	}
+	return header
 }
 
 // formatSelfRoleProfile scrubs and bounds the optional non-secret role profile
@@ -183,17 +243,19 @@ func formatGroupOwnershipHeader(req ExtractRequest) string {
 	)
 }
 
-// formatOpenTasks renders up to limit same-session open tasks with their IDs
-// so the model can target updates precisely.
-func formatOpenTasks(tasks []OpenTaskRef, limit int) string {
-	if len(tasks) == 0 || limit <= 0 {
-		return "（无）"
+// RenderableOpenTasks returns the exact ordered, deduplicated subset of
+// same-session open tasks that the prompt will render (non-empty ID and title,
+// capped at limit). Callers use it to build allowedUpdateIDs from visible tasks
+// only.
+func RenderableOpenTasks(tasks []OpenTaskRef, limit int) []OpenTaskRef {
+	if limit <= 0 || len(tasks) == 0 {
+		return []OpenTaskRef{}
 	}
 	seen := make(map[string]struct{}, len(tasks))
-	lines := make([]string, 0, limit)
+	out := make([]OpenTaskRef, 0, limit)
 	for _, task := range tasks {
 		id := strings.TrimSpace(task.ID)
-		title := strings.Join(strings.Fields(task.Title), " ")
+		title := strings.Join(strings.Fields(strings.TrimSpace(task.Title)), " ")
 		if id == "" || title == "" {
 			continue
 		}
@@ -201,20 +263,39 @@ func formatOpenTasks(tasks []OpenTaskRef, limit int) string {
 			continue
 		}
 		seen[id] = struct{}{}
+		out = append(out, task)
+		if len(out) >= limit {
+			break
+		}
+	}
+	return out
+}
+
+// formatOpenTasks renders up to limit renderable same-session open tasks with
+// their IDs so the model can target updates precisely.
+func formatOpenTasks(tasks []OpenTaskRef, limit, previewLimit int) string {
+	visible := RenderableOpenTasks(tasks, limit)
+	if len(visible) == 0 {
+		return "（无）"
+	}
+	if previewLimit <= 0 {
+		previewLimit = 120
+	}
+	lines := make([]string, 0, len(visible))
+	for _, task := range visible {
+		id := strings.TrimSpace(task.ID)
+		title := strings.Join(strings.Fields(redact.Scrub(strings.TrimSpace(task.Title))), " ")
 		line := "- [task_id: " + id + "] " + title
-		if deadline := strings.TrimSpace(task.Deadline); deadline != "" {
+		if deadline := strings.TrimSpace(redact.Scrub(strings.TrimSpace(task.Deadline))); deadline != "" {
 			line += " | 截止: " + deadline
 		}
-		if preview := strings.Join(strings.Fields(task.DetailPreview), " "); preview != "" {
-			if r := []rune(preview); len(r) > 120 {
-				preview = string(r[:120]) + "…"
+		if preview := strings.Join(strings.Fields(redact.Scrub(strings.TrimSpace(task.DetailPreview))), " "); preview != "" {
+			if r := []rune(preview); len(r) > previewLimit {
+				preview = string(r[:previewLimit]) + "…"
 			}
 			line += " | 详情: " + preview
 		}
 		lines = append(lines, line)
-		if len(lines) >= limit {
-			break
-		}
 	}
 	if len(lines) == 0 {
 		return "（无）"

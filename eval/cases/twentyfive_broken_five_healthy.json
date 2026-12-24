@@ -1,0 +1,540 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "twentyfive_broken_five_healthy",
+  "category": "scheduler_fairness",
+  "description": "Twenty-five broken sessions in retry backoff must never starve the five healthy sessions; all healthy chats are scanned and extracted.",
+  "max_sessions": 25,
+  "sessions": [
+    {
+      "talker": "broken_01",
+      "display_name": "异常会话01",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    },
+    {
+      "talker": "broken_02",
+      "display_name": "异常会话02",
+      "last_timestamp": "2026-12-23T09:50:02+08:00"
+    },
+    {
+      "talker": "broken_03",
+      "display_name": "异常会话03",
+      "last_timestamp": "2026-12-23T09:50:03+08:00"
+    },
+    {
+      "talker": "broken_04",
+      "display_name": "异常会话04",
+      "last_timestamp": "2026-12-23T09:50:04+08:00"
+    },
+    {
+      "talker": "broken_05",
+      "display_name": "异常会话05",
+      "last_timestamp": "2026-12-23T09:50:05+08:00"
+    },
+    {
+      "talker": "broken_06",
+      "display_name": "异常会话06",
+      "last_timestamp": "2026-12-23T09:50:06+08:00"
+    },
+    {
+      "talker": "broken_07",
+      "display_name": "异常会话07",
+      "last_timestamp": "2026-12-23T09:50:07+08:00"
+    },
+    {
+      "talker": "broken_08",
+      "display_name": "异常会话08",
+      "last_timestamp": "2026-12-23T09:50:08+08:00"
+    },
+    {
+      "talker": "broken_09",
+      "display_name": "异常会话09",
+      "last_timestamp": "2026-12-23T09:50:09+08:00"
+    },
+    {
+      "talker": "broken_10",
+      "display_name": "异常会话10",
+      "last_timestamp": "2026-12-23T09:50:10+08:00"
+    },
+    {
+      "talker": "broken_11",
+      "display_name": "异常会话11",
+      "last_timestamp": "2026-12-23T09:50:11+08:00"
+    },
+    {
+      "talker": "broken_12",
+      "display_name": "异常会话12",
+      "last_timestamp": "2026-12-23T09:50:12+08:00"
+    },
+    {
+      "talker": "broken_13",
+      "display_name": "异常会话13",
+      "last_timestamp": "2026-12-23T09:50:13+08:00"
+    },
+    {
+      "talker": "broken_14",
+      "display_name": "异常会话14",
+      "last_timestamp": "2026-12-23T09:50:14+08:00"
+    },
+    {
+      "talker": "broken_15",
+      "display_name": "异常会话15",
+      "last_timestamp": "2026-12-23T09:50:15+08:00"
+    },
+    {
+      "talker": "broken_16",
+      "display_name": "异常会话16",
+      "last_timestamp": "2026-12-23T09:50:16+08:00"
+    },
+    {
+      "talker": "broken_17",
+      "display_name": "异常会话17",
+      "last_timestamp": "2026-12-23T09:50:17+08:00"
+    },
+    {
+      "talker": "broken_18",
+      "display_name": "异常会话18",
+      "last_timestamp": "2026-12-23T09:50:18+08:00"
+    },
+    {
+      "talker": "broken_19",
+      "display_name": "异常会话19",
+      "last_timestamp": "2026-12-23T09:50:19+08:00"
+    },
+    {
+      "talker": "broken_20",
+      "display_name": "异常会话20",
+      "last_timestamp": "2026-12-23T09:50:20+08:00"
+    },
+    {
+      "talker": "broken_21",
+      "display_name": "异常会话21",
+      "last_timestamp": "2026-12-23T09:50:21+08:00"
+    },
+    {
+      "talker": "broken_22",
+      "display_name": "异常会话22",
+      "last_timestamp": "2026-12-23T09:50:22+08:00"
+    },
+    {
+      "talker": "broken_23",
+      "display_name": "异常会话23",
+      "last_timestamp": "2026-12-23T09:50:23+08:00"
+    },
+    {
+      "talker": "broken_24",
+      "display_name": "异常会话24",
+      "last_timestamp": "2026-12-23T09:50:24+08:00"
+    },
+    {
+      "talker": "broken_25",
+      "display_name": "异常会话25",
+      "last_timestamp": "2026-12-23T09:50:25+08:00"
+    },
+    {
+      "talker": "healthy_01",
+      "display_name": "健康会话01",
+      "last_timestamp": "2026-12-23T09:50:31+08:00"
+    },
+    {
+      "talker": "healthy_02",
+      "display_name": "健康会话02",
+      "last_timestamp": "2026-12-23T09:50:32+08:00"
+    },
+    {
+      "talker": "healthy_03",
+      "display_name": "健康会话03",
+      "last_timestamp": "2026-12-23T09:50:33+08:00"
+    },
+    {
+      "talker": "healthy_04",
+      "display_name": "健康会话04",
+      "last_timestamp": "2026-12-23T09:50:34+08:00"
+    },
+    {
+      "talker": "healthy_05",
+      "display_name": "健康会话05",
+      "last_timestamp": "2026-12-23T09:50:35+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "broken_01",
+      "seq": 1,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请明天提交异常会话01事项",
+      "sender": "联系人01"
+    },
+    {
+      "talker": "broken_02",
+      "seq": 1,
+      "time": "2026-12-23T09:50:02+08:00",
+      "content": "请明天提交异常会话02事项",
+      "sender": "联系人02"
+    },
+    {
+      "talker": "broken_03",
+      "seq": 1,
+      "time": "2026-12-23T09:50:03+08:00",
+      "content": "请明天提交异常会话03事项",
+      "sender": "联系人03"
+    },
+    {
+      "talker": "broken_04",
+      "seq": 1,
+      "time": "2026-12-23T09:50:04+08:00",
+      "content": "请明天提交异常会话04事项",
+      "sender": "联系人04"
+    },
+    {
+      "talker": "broken_05",
+      "seq": 1,
+      "time": "2026-12-23T09:50:05+08:00",
+      "content": "请明天提交异常会话05事项",
+      "sender": "联系人05"
+    },
+    {
+      "talker": "broken_06",
+      "seq": 1,
+      "time": "2026-12-23T09:50:06+08:00",
+      "content": "请明天提交异常会话06事项",
+      "sender": "联系人06"
+    },
+    {
+      "talker": "broken_07",
+      "seq": 1,
+      "time": "2026-12-23T09:50:07+08:00",
+      "content": "请明天提交异常会话07事项",
+      "sender": "联系人07"
+    },
+    {
+      "talker": "broken_08",
+      "seq": 1,
+      "time": "2026-12-23T09:50:08+08:00",
+      "content": "请明天提交异常会话08事项",
+      "sender": "联系人08"
+    },
+    {
+      "talker": "broken_09",
+      "seq": 1,
+      "time": "2026-12-23T09:50:09+08:00",
+      "content": "请明天提交异常会话09事项",
+      "sender": "联系人09"
+    },
+    {
+      "talker": "broken_10",
+      "seq": 1,
+      "time": "2026-12-23T09:50:10+08:00",
+      "content": "请明天提交异常会话10事项",
+      "sender": "联系人10"
+    },
+    {
+      "talker": "broken_11",
+      "seq": 1,
+      "time": "2026-12-23T09:50:11+08:00",
+      "content": "请明天提交异常会话11事项",
+      "sender": "联系人11"
+    },
+    {
+      "talker": "broken_12",
+      "seq": 1,
+      "time": "2026-12-23T09:50:12+08:00",
+      "content": "请明天提交异常会话12事项",
+      "sender": "联系人12"
+    },
+    {
+      "talker": "broken_13",
+      "seq": 1,
+      "time": "2026-12-23T09:50:13+08:00",
+      "content": "请明天提交异常会话13事项",
+      "sender": "联系人13"
+    },
+    {
+      "talker": "broken_14",
+      "seq": 1,
+      "time": "2026-12-23T09:50:14+08:00",
+      "content": "请明天提交异常会话14事项",
+      "sender": "联系人14"
+    },
+    {
+      "talker": "broken_15",
+      "seq": 1,
+      "time": "2026-12-23T09:50:15+08:00",
+      "content": "请明天提交异常会话15事项",
+      "sender": "联系人15"
+    },
+    {
+      "talker": "broken_16",
+      "seq": 1,
+      "time": "2026-12-23T09:50:16+08:00",
+      "content": "请明天提交异常会话16事项",
+      "sender": "联系人16"
+    },
+    {
+      "talker": "broken_17",
+      "seq": 1,
+      "time": "2026-12-23T09:50:17+08:00",
+      "content": "请明天提交异常会话17事项",
+      "sender": "联系人17"
+    },
+    {
+      "talker": "broken_18",
+      "seq": 1,
+      "time": "2026-12-23T09:50:18+08:00",
+      "content": "请明天提交异常会话18事项",
+      "sender": "联系人18"
+    },
+    {
+      "talker": "broken_19",
+      "seq": 1,
+      "time": "2026-12-23T09:50:19+08:00",
+      "content": "请明天提交异常会话19事项",
+      "sender": "联系人19"
+    },
+    {
+      "talker": "broken_20",
+      "seq": 1,
+      "time": "2026-12-23T09:50:20+08:00",
+      "content": "请明天提交异常会话20事项",
+      "sender": "联系人20"
+    },
+    {
+      "talker": "broken_21",
+      "seq": 1,
+      "time": "2026-12-23T09:50:21+08:00",
+      "content": "请明天提交异常会话21事项",
+      "sender": "联系人21"
+    },
+    {
+      "talker": "broken_22",
+      "seq": 1,
+      "time": "2026-12-23T09:50:22+08:00",
+      "content": "请明天提交异常会话22事项",
+      "sender": "联系人22"
+    },
+    {
+      "talker": "broken_23",
+      "seq": 1,
+      "time": "2026-12-23T09:50:23+08:00",
+      "content": "请明天提交异常会话23事项",
+      "sender": "联系人23"
+    },
+    {
+      "talker": "broken_24",
+      "seq": 1,
+      "time": "2026-12-23T09:50:24+08:00",
+      "content": "请明天提交异常会话24事项",
+      "sender": "联系人24"
+    },
+    {
+      "talker": "broken_25",
+      "seq": 1,
+      "time": "2026-12-23T09:50:25+08:00",
+      "content": "请明天提交异常会话25事项",
+      "sender": "联系人25"
+    },
+    {
+      "talker": "healthy_01",
+      "seq": 1,
+      "time": "2026-12-23T09:50:31+08:00",
+      "content": "请明天提交健康会话01事项",
+      "sender": "联系人01"
+    },
+    {
+      "talker": "healthy_02",
+      "seq": 1,
+      "time": "2026-12-23T09:50:32+08:00",
+      "content": "请明天提交健康会话02事项",
+      "sender": "联系人02"
+    },
+    {
+      "talker": "healthy_03",
+      "seq": 1,
+      "time": "2026-12-23T09:50:33+08:00",
+      "content": "请明天提交健康会话03事项",
+      "sender": "联系人03"
+    },
+    {
+      "talker": "healthy_04",
+      "seq": 1,
+      "time": "2026-12-23T09:50:34+08:00",
+      "content": "请明天提交健康会话04事项",
+      "sender": "联系人04"
+    },
+    {
+      "talker": "healthy_05",
+      "seq": 1,
+      "time": "2026-12-23T09:50:35+08:00",
+      "content": "请明天提交健康会话05事项",
+      "sender": "联系人05"
+    }
+  ],
+  "broken_sessions": [
+    "broken_01",
+    "broken_02",
+    "broken_03",
+    "broken_04",
+    "broken_05",
+    "broken_06",
+    "broken_07",
+    "broken_08",
+    "broken_09",
+    "broken_10",
+    "broken_11",
+    "broken_12",
+    "broken_13",
+    "broken_14",
+    "broken_15",
+    "broken_16",
+    "broken_17",
+    "broken_18",
+    "broken_19",
+    "broken_20",
+    "broken_21",
+    "broken_22",
+    "broken_23",
+    "broken_24",
+    "broken_25"
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "健康会话01",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理健康会话01",
+            "detail": "正常会话提取",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "健康会话02",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理健康会话02",
+            "detail": "正常会话提取",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "健康会话03",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理健康会话03",
+            "detail": "正常会话提取",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "健康会话04",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理健康会话04",
+            "detail": "正常会话提取",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "健康会话05",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理健康会话05",
+            "detail": "正常会话提取",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "处理健康会话01"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "healthy_01",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:31+08:00"
+      },
+      {
+        "title_contains": [
+          "处理健康会话02"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "healthy_02",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:32+08:00"
+      },
+      {
+        "title_contains": [
+          "处理健康会话03"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "healthy_03",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:33+08:00"
+      },
+      {
+        "title_contains": [
+          "处理健康会话04"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "healthy_04",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:34+08:00"
+      },
+      {
+        "title_contains": [
+          "处理健康会话05"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "healthy_05",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:35+08:00"
+      }
+    ],
+    "sessions_scanned": 5,
+    "sessions_deferred": 25,
+    "sessions_failed": 0,
+    "llm_calls": 5,
+    "watermarks_advanced": 5
+  }
+}

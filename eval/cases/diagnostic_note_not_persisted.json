@@ -1,0 +1,67 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "diagnostic_note_not_persisted",
+  "category": "privacy_note",
+  "description": "Optional model self-check note is neither persisted into the task nor used as task content.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交审计材料",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交审计材料",
+            "detail": "准备齐全",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1,
+            "reason": "内部自检：依据消息1，不应持久化或输出"
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交审计材料"
+        ],
+        "title_not_contains": [
+          "内部自检"
+        ],
+        "detail_contains": [
+          "准备齐全"
+        ],
+        "detail_not_contains": [
+          "内部自检",
+          "不应持久化"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

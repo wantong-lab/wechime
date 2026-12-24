@@ -1,0 +1,99 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "group_update_omitted_and_overlap_rejected",
+  "category": "group_update_guard",
+  "description": "Group update requires a positive native non-overlap anchor: omitted and [前文] overlap anchors are ignored while the valid native anchor applies.",
+  "lookback_hours": 72,
+  "sessions": [
+    {
+      "talker": "group_a",
+      "display_name": "项目群",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:00:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "请明天提交报价单",
+      "is_self": true
+    },
+    {
+      "talker": "group_a",
+      "seq": 2,
+      "time": "2026-12-23T09:00:00+08:00",
+      "content": "明天我来处理报价单",
+      "is_self": true
+    }
+  ],
+  "pre_watermark": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "请明天提交报价单",
+      "is_self": true
+    }
+  ],
+  "watermarks": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00"
+    }
+  ],
+  "seed_tasks": [
+    {
+      "title": "群内报价任务",
+      "detail": "旧",
+      "deadline": "2026-12-26 18:00",
+      "source_talker": "group_a",
+      "source_talker_name": "项目群"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群",
+      "response": {
+        "tasks": [],
+        "updates": [
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "不应写入省略"
+          },
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "不应写入重叠",
+            "anchor": 1
+          },
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "合法群更新",
+            "anchor": 2
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "updates": [
+      {
+        "seed": 0,
+        "append_contains": [
+          "合法群更新"
+        ],
+        "append_not_contains": [
+          "不应写入"
+        ],
+        "deadline_unchanged": true,
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:00:00+08:00"
+      }
+    ]
+  }
+}

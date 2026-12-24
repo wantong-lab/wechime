@@ -1,0 +1,380 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "thirty_session_fair_rotation",
+  "category": "scheduler_fairness",
+  "description": "Thirty active sessions with default max_sessions=25 rotate fairly: 25 scanned, 5 deferred with state preserved.",
+  "max_sessions": 25,
+  "sessions": [
+    {
+      "talker": "contact_01",
+      "display_name": "会话01",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    },
+    {
+      "talker": "contact_02",
+      "display_name": "会话02",
+      "last_timestamp": "2026-12-23T09:50:02+08:00"
+    },
+    {
+      "talker": "contact_03",
+      "display_name": "会话03",
+      "last_timestamp": "2026-12-23T09:50:03+08:00"
+    },
+    {
+      "talker": "contact_04",
+      "display_name": "会话04",
+      "last_timestamp": "2026-12-23T09:50:04+08:00"
+    },
+    {
+      "talker": "contact_05",
+      "display_name": "会话05",
+      "last_timestamp": "2026-12-23T09:50:05+08:00"
+    },
+    {
+      "talker": "contact_06",
+      "display_name": "会话06",
+      "last_timestamp": "2026-12-23T09:50:06+08:00"
+    },
+    {
+      "talker": "contact_07",
+      "display_name": "会话07",
+      "last_timestamp": "2026-12-23T09:50:07+08:00"
+    },
+    {
+      "talker": "contact_08",
+      "display_name": "会话08",
+      "last_timestamp": "2026-12-23T09:50:08+08:00"
+    },
+    {
+      "talker": "contact_09",
+      "display_name": "会话09",
+      "last_timestamp": "2026-12-23T09:50:09+08:00"
+    },
+    {
+      "talker": "contact_10",
+      "display_name": "会话10",
+      "last_timestamp": "2026-12-23T09:50:10+08:00"
+    },
+    {
+      "talker": "contact_11",
+      "display_name": "会话11",
+      "last_timestamp": "2026-12-23T09:50:11+08:00"
+    },
+    {
+      "talker": "contact_12",
+      "display_name": "会话12",
+      "last_timestamp": "2026-12-23T09:50:12+08:00"
+    },
+    {
+      "talker": "contact_13",
+      "display_name": "会话13",
+      "last_timestamp": "2026-12-23T09:50:13+08:00"
+    },
+    {
+      "talker": "contact_14",
+      "display_name": "会话14",
+      "last_timestamp": "2026-12-23T09:50:14+08:00"
+    },
+    {
+      "talker": "contact_15",
+      "display_name": "会话15",
+      "last_timestamp": "2026-12-23T09:50:15+08:00"
+    },
+    {
+      "talker": "contact_16",
+      "display_name": "会话16",
+      "last_timestamp": "2026-12-23T09:50:16+08:00"
+    },
+    {
+      "talker": "contact_17",
+      "display_name": "会话17",
+      "last_timestamp": "2026-12-23T09:50:17+08:00"
+    },
+    {
+      "talker": "contact_18",
+      "display_name": "会话18",
+      "last_timestamp": "2026-12-23T09:50:18+08:00"
+    },
+    {
+      "talker": "contact_19",
+      "display_name": "会话19",
+      "last_timestamp": "2026-12-23T09:50:19+08:00"
+    },
+    {
+      "talker": "contact_20",
+      "display_name": "会话20",
+      "last_timestamp": "2026-12-23T09:50:20+08:00"
+    },
+    {
+      "talker": "contact_21",
+      "display_name": "会话21",
+      "last_timestamp": "2026-12-23T09:50:21+08:00"
+    },
+    {
+      "talker": "contact_22",
+      "display_name": "会话22",
+      "last_timestamp": "2026-12-23T09:50:22+08:00"
+    },
+    {
+      "talker": "contact_23",
+      "display_name": "会话23",
+      "last_timestamp": "2026-12-23T09:50:23+08:00"
+    },
+    {
+      "talker": "contact_24",
+      "display_name": "会话24",
+      "last_timestamp": "2026-12-23T09:50:24+08:00"
+    },
+    {
+      "talker": "contact_25",
+      "display_name": "会话25",
+      "last_timestamp": "2026-12-23T09:50:25+08:00"
+    },
+    {
+      "talker": "contact_26",
+      "display_name": "会话26",
+      "last_timestamp": "2026-12-23T09:50:26+08:00"
+    },
+    {
+      "talker": "contact_27",
+      "display_name": "会话27",
+      "last_timestamp": "2026-12-23T09:50:27+08:00"
+    },
+    {
+      "talker": "contact_28",
+      "display_name": "会话28",
+      "last_timestamp": "2026-12-23T09:50:28+08:00"
+    },
+    {
+      "talker": "contact_29",
+      "display_name": "会话29",
+      "last_timestamp": "2026-12-23T09:50:29+08:00"
+    },
+    {
+      "talker": "contact_30",
+      "display_name": "会话30",
+      "last_timestamp": "2026-12-23T09:50:30+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_01",
+      "seq": 1,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请明天提交会话01报告",
+      "sender": "联系人01"
+    },
+    {
+      "talker": "contact_02",
+      "seq": 1,
+      "time": "2026-12-23T09:50:02+08:00",
+      "content": "请明天提交会话02报告",
+      "sender": "联系人02"
+    },
+    {
+      "talker": "contact_03",
+      "seq": 1,
+      "time": "2026-12-23T09:50:03+08:00",
+      "content": "请明天提交会话03报告",
+      "sender": "联系人03"
+    },
+    {
+      "talker": "contact_04",
+      "seq": 1,
+      "time": "2026-12-23T09:50:04+08:00",
+      "content": "请明天提交会话04报告",
+      "sender": "联系人04"
+    },
+    {
+      "talker": "contact_05",
+      "seq": 1,
+      "time": "2026-12-23T09:50:05+08:00",
+      "content": "请明天提交会话05报告",
+      "sender": "联系人05"
+    },
+    {
+      "talker": "contact_06",
+      "seq": 1,
+      "time": "2026-12-23T09:50:06+08:00",
+      "content": "请明天提交会话06报告",
+      "sender": "联系人06"
+    },
+    {
+      "talker": "contact_07",
+      "seq": 1,
+      "time": "2026-12-23T09:50:07+08:00",
+      "content": "请明天提交会话07报告",
+      "sender": "联系人07"
+    },
+    {
+      "talker": "contact_08",
+      "seq": 1,
+      "time": "2026-12-23T09:50:08+08:00",
+      "content": "请明天提交会话08报告",
+      "sender": "联系人08"
+    },
+    {
+      "talker": "contact_09",
+      "seq": 1,
+      "time": "2026-12-23T09:50:09+08:00",
+      "content": "请明天提交会话09报告",
+      "sender": "联系人09"
+    },
+    {
+      "talker": "contact_10",
+      "seq": 1,
+      "time": "2026-12-23T09:50:10+08:00",
+      "content": "请明天提交会话10报告",
+      "sender": "联系人10"
+    },
+    {
+      "talker": "contact_11",
+      "seq": 1,
+      "time": "2026-12-23T09:50:11+08:00",
+      "content": "请明天提交会话11报告",
+      "sender": "联系人11"
+    },
+    {
+      "talker": "contact_12",
+      "seq": 1,
+      "time": "2026-12-23T09:50:12+08:00",
+      "content": "请明天提交会话12报告",
+      "sender": "联系人12"
+    },
+    {
+      "talker": "contact_13",
+      "seq": 1,
+      "time": "2026-12-23T09:50:13+08:00",
+      "content": "请明天提交会话13报告",
+      "sender": "联系人13"
+    },
+    {
+      "talker": "contact_14",
+      "seq": 1,
+      "time": "2026-12-23T09:50:14+08:00",
+      "content": "请明天提交会话14报告",
+      "sender": "联系人14"
+    },
+    {
+      "talker": "contact_15",
+      "seq": 1,
+      "time": "2026-12-23T09:50:15+08:00",
+      "content": "请明天提交会话15报告",
+      "sender": "联系人15"
+    },
+    {
+      "talker": "contact_16",
+      "seq": 1,
+      "time": "2026-12-23T09:50:16+08:00",
+      "content": "请明天提交会话16报告",
+      "sender": "联系人16"
+    },
+    {
+      "talker": "contact_17",
+      "seq": 1,
+      "time": "2026-12-23T09:50:17+08:00",
+      "content": "请明天提交会话17报告",
+      "sender": "联系人17"
+    },
+    {
+      "talker": "contact_18",
+      "seq": 1,
+      "time": "2026-12-23T09:50:18+08:00",
+      "content": "请明天提交会话18报告",
+      "sender": "联系人18"
+    },
+    {
+      "talker": "contact_19",
+      "seq": 1,
+      "time": "2026-12-23T09:50:19+08:00",
+      "content": "请明天提交会话19报告",
+      "sender": "联系人19"
+    },
+    {
+      "talker": "contact_20",
+      "seq": 1,
+      "time": "2026-12-23T09:50:20+08:00",
+      "content": "请明天提交会话20报告",
+      "sender": "联系人20"
+    },
+    {
+      "talker": "contact_21",
+      "seq": 1,
+      "time": "2026-12-23T09:50:21+08:00",
+      "content": "请明天提交会话21报告",
+      "sender": "联系人21"
+    },
+    {
+      "talker": "contact_22",
+      "seq": 1,
+      "time": "2026-12-23T09:50:22+08:00",
+      "content": "请明天提交会话22报告",
+      "sender": "联系人22"
+    },
+    {
+      "talker": "contact_23",
+      "seq": 1,
+      "time": "2026-12-23T09:50:23+08:00",
+      "content": "请明天提交会话23报告",
+      "sender": "联系人23"
+    },
+    {
+      "talker": "contact_24",
+      "seq": 1,
+      "time": "2026-12-23T09:50:24+08:00",
+      "content": "请明天提交会话24报告",
+      "sender": "联系人24"
+    },
+    {
+      "talker": "contact_25",
+      "seq": 1,
+      "time": "2026-12-23T09:50:25+08:00",
+      "content": "请明天提交会话25报告",
+      "sender": "联系人25"
+    },
+    {
+      "talker": "contact_26",
+      "seq": 1,
+      "time": "2026-12-23T09:50:26+08:00",
+      "content": "请明天提交会话26报告",
+      "sender": "联系人26"
+    },
+    {
+      "talker": "contact_27",
+      "seq": 1,
+      "time": "2026-12-23T09:50:27+08:00",
+      "content": "请明天提交会话27报告",
+      "sender": "联系人27"
+    },
+    {
+      "talker": "contact_28",
+      "seq": 1,
+      "time": "2026-12-23T09:50:28+08:00",
+      "content": "请明天提交会话28报告",
+      "sender": "联系人28"
+    },
+    {
+      "talker": "contact_29",
+      "seq": 1,
+      "time": "2026-12-23T09:50:29+08:00",
+      "content": "请明天提交会话29报告",
+      "sender": "联系人29"
+    },
+    {
+      "talker": "contact_30",
+      "seq": 1,
+      "time": "2026-12-23T09:50:30+08:00",
+      "content": "请明天提交会话30报告",
+      "sender": "联系人30"
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "sessions_scanned": 25,
+    "sessions_deferred": 5,
+    "sessions_failed": 0,
+    "llm_calls": 25,
+    "watermarks_advanced": 25
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "image_pure_notice_1on1_extracted",
+  "category": "image_notice",
+  "description": "A one-on-one pure-image notice is actionable via the objective image summary and anchors on the image message.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "image_summary",
+      "match": "联系人甲",
+      "response": {
+        "summary": "截图显示物业通知：明天上午9点至12点停水，请提前储水"
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "截图显示物业通知"
+      ],
+      "response": {
+        "tasks": [
+          {
+            "title": "停水前储备用水",
+            "detail": "物业通知明天上午停水",
+            "deadline": "2026-12-24 09:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "储备用水"
+        ],
+        "deadline_date": "2026-12-24",
+        "deadline_time": "09:00",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "llm_calls": 2
+  }
+}

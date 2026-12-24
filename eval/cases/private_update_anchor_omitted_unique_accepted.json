@@ -1,0 +1,60 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "private_update_anchor_omitted_unique_accepted",
+  "category": "private_own_update",
+  "description": "Omitted private update anchor is accepted when exactly one visible native actionable line exists; source writes back that line.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交方案",
+      "sender": "联系人甲"
+    }
+  ],
+  "seed_tasks": [
+    {
+      "title": "提交方案",
+      "detail": "旧",
+      "source_talker": "contact_a",
+      "source_talker_name": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [],
+        "updates": [
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "已确认按方案推进"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "updates": [
+      {
+        "seed": 0,
+        "append_contains": [
+          "已确认按方案推进"
+        ],
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

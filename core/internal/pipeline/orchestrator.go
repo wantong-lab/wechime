@@ -51,6 +51,12 @@ type WeChatBackend interface {
 	GetMessages(ctx context.Context, wxid, talker string, q wechat.MessageQuery) ([]wechat.Message, error)
 }
 
+// PreWatermarkReader optionally reads read-only context messages at or before
+// a session's exact compound watermark position.
+type PreWatermarkReader interface {
+	GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]wechat.Message, error)
+}
+
 // SelfAliasProvider optionally resolves human-readable aliases for the
 // signed-in account so group prompts can identify the user by name. Optional
 // so existing WeChatBackend test doubles require no changes.
@@ -74,6 +80,47 @@ type ImageExtractor interface {
 }
 
 const maxVisionImageBytes = 2 * 1024 * 1024
+
+// Bounded session error codes persisted to session_sync_state.last_error_code.
+const (
+	errCodeRead         = store.SessionErrRead
+	errCodeLLM          = store.SessionErrLLM
+	errCodeLLMTruncated = store.SessionErrLLMTruncated
+	errCodeTimeout      = store.SessionErrTimeout
+	errCodeCancelled    = store.SessionErrCancelled
+	errCodeStore        = store.SessionErrStore
+	errCodeInternal     = store.SessionErrInternal
+)
+
+func classifyLLMErrorCode(err error) string {
+	if err == nil {
+		return errCodeLLM
+	}
+	switch {
+	case errors.Is(err, llm.ErrTruncatedResponse):
+		return errCodeLLMTruncated
+	case errors.Is(err, context.DeadlineExceeded):
+		return errCodeTimeout
+	case errors.Is(err, context.Canceled):
+		return errCodeCancelled
+	default:
+		return errCodeLLM
+	}
+}
+
+// sessionHasCandidate reports whether an incremental session may have fresh
+// messages. Same-second (LastTimestamp == watermark TS) and unknown (0)
+// timestamps are never pre-skipped, and legacy seq-only watermarks cannot
+// safely be compared by timestamp.
+func sessionHasCandidate(sess wechat.Session, wm *store.Watermark) bool {
+	if wm == nil || (wm.LastTS <= 0 && wm.LastSeq <= 0) {
+		return true
+	}
+	if wm.LastTS > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < wm.LastTS {
+		return false
+	}
+	return true
+}
 
 // ExtractorFactory builds an extractor for a sync run.
 type ExtractorFactory func(ctx context.Context, cfg config.Config, apiKey string) (TaskExtractor, error)
@@ -111,23 +158,25 @@ type SyncRequest struct {
 
 // SyncResult summarizes a completed sync run. It never includes chat contents or keys.
 type SyncResult struct {
-	RunID              string   `json:"run_id"`
-	Status             string   `json:"status"`
-	Mode               string   `json:"mode"`
-	Account            string   `json:"account,omitempty"`
-	LookbackHours      int      `json:"lookback_hours,omitempty"`
-	SessionsScanned    int      `json:"sessions_scanned"`
-	SessionsWithNew    int      `json:"sessions_with_new"`
-	SessionsFailed     int      `json:"sessions_failed"`
-	TotalNewMessages   int      `json:"total_new_messages"`
-	TasksCreated       int      `json:"tasks_created"`
-	TasksDeduplicated  int      `json:"tasks_deduplicated"`
-	LLMCalls           int      `json:"llm_calls"`
-	WatermarksAdvanced int      `json:"watermarks_advanced"`
-	ImagesSkipped      int      `json:"images_skipped,omitempty"`
-	DurationMS         int64    `json:"duration_ms"`
-	Errors             []string `json:"errors,omitempty"`
-	Summary            string   `json:"summary,omitempty"`
+	RunID                string   `json:"run_id"`
+	Status               string   `json:"status"`
+	Mode                 string   `json:"mode"`
+	Account              string   `json:"account,omitempty"`
+	LookbackHours        int      `json:"lookback_hours,omitempty"`
+	SessionsScanned      int      `json:"sessions_scanned"`
+	SessionsWithNew      int      `json:"sessions_with_new"`
+	SessionsFailed       int      `json:"sessions_failed"`
+	TotalNewMessages     int      `json:"total_new_messages"`
+	TasksCreated         int      `json:"tasks_created"`
+	TasksDeduplicated    int      `json:"tasks_deduplicated"`
+	LLMCalls             int      `json:"llm_calls"`
+	WatermarksAdvanced   int      `json:"watermarks_advanced"`
+	SessionsDeferred     int      `json:"sessions_deferred"`
+	SkippedVoiceMessages int      `json:"skipped_voice_messages"`
+	ImagesSkipped        int      `json:"images_skipped,omitempty"`
+	DurationMS           int64    `json:"duration_ms"`
+	Errors               []string `json:"errors,omitempty"`
+	Summary              string   `json:"summary,omitempty"`
 }
 
 // OrchestratorOptions configures NewOrchestrator.
@@ -423,10 +472,13 @@ type sessionOutcome struct {
 	deduped       int
 	llmCalls      int
 	advanced      bool
+	committed     bool
+	voiceSkipped  int
 	created       []store.Task
 	updated       int
 	imagesSkipped int
 	errMsg        string
+	errCode       string
 }
 
 func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.SyncRun, cfg config.Config, apiKey string, keyErr error) (res *SyncResult, retErr error) {
@@ -479,9 +531,9 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			run.Error = fmt.Sprintf("%d session(s) failed; their watermarks were preserved for retry", res.SessionsFailed)
 		}
 		res.Summary = fmt.Sprintf(
-			"sessions=%d with_new=%d failed=%d messages=%d tasks_created=%d duplicates=%d watermarks_advanced=%d",
-			res.SessionsScanned, res.SessionsWithNew, res.SessionsFailed, res.TotalNewMessages,
-			res.TasksCreated, res.TasksDeduplicated, res.WatermarksAdvanced,
+			"sessions=%d with_new=%d failed=%d deferred=%d messages=%d tasks_created=%d duplicates=%d watermarks_advanced=%d skipped_voice=%d",
+			res.SessionsScanned, res.SessionsWithNew, res.SessionsFailed, res.SessionsDeferred, res.TotalNewMessages,
+			res.TasksCreated, res.TasksDeduplicated, res.WatermarksAdvanced, res.SkippedVoiceMessages,
 		)
 		run.Mode = req.Mode
 		run.Trigger = req.Trigger
@@ -498,26 +550,30 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		run.TasksDeduplicated = res.TasksDeduplicated
 		run.LLMCalls = res.LLMCalls
 		run.WatermarksAdvanced = res.WatermarksAdvanced
+		run.SessionsDeferred = res.SessionsDeferred
+		run.SkippedVoiceMessages = res.SkippedVoiceMessages
 		run.Summary = res.Summary
 		if err := o.store.FinishSyncRun(context.Background(), run); err != nil {
 			o.logger.Error("finish sync run failed", "run_id", run.ID, "error", sanitizeSyncError(err))
 		}
 		o.publish("sync.completed", map[string]any{
-			"run_id":              res.RunID,
-			"status":              res.Status,
-			"mode":                res.Mode,
-			"account":             res.Account,
-			"sessions_scanned":    res.SessionsScanned,
-			"sessions_with_new":   res.SessionsWithNew,
-			"sessions_failed":     res.SessionsFailed,
-			"total_new_messages":  res.TotalNewMessages,
-			"tasks_created":       res.TasksCreated,
-			"tasks_deduplicated":  res.TasksDeduplicated,
-			"llm_calls":           res.LLMCalls,
-			"watermarks_advanced": res.WatermarksAdvanced,
-			"duration_ms":         res.DurationMS,
-			"error":               run.Error,
-			"alert_tasks":         alertTasks,
+			"run_id":                 res.RunID,
+			"status":                 res.Status,
+			"mode":                   res.Mode,
+			"account":                res.Account,
+			"sessions_scanned":       res.SessionsScanned,
+			"sessions_with_new":      res.SessionsWithNew,
+			"sessions_failed":        res.SessionsFailed,
+			"total_new_messages":     res.TotalNewMessages,
+			"tasks_created":          res.TasksCreated,
+			"tasks_deduplicated":     res.TasksDeduplicated,
+			"llm_calls":              res.LLMCalls,
+			"watermarks_advanced":    res.WatermarksAdvanced,
+			"sessions_deferred":      res.SessionsDeferred,
+			"skipped_voice_messages": res.SkippedVoiceMessages,
+			"duration_ms":            res.DurationMS,
+			"error":                  run.Error,
+			"alert_tasks":            alertTasks,
 		})
 	}
 	defer func() {
@@ -600,6 +656,33 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		return res, retErr
 	}
 	sessions = o.filterSessions(sessions, cfg)
+	profile := llm.ContextProfileFor(cfg.LLMBackend)
+	floorTS := now.Unix() - int64(lookback)*3600
+	if floorTS < 0 {
+		floorTS = 0
+	}
+	watermarks, err := o.store.ListWatermarks(ctx, acc.Wxid)
+	if err != nil {
+		retErr = fmt.Errorf("load watermarks: %w", err)
+		finish(retErr)
+		return res, retErr
+	}
+	wmByTalker := make(map[string]*store.Watermark, len(watermarks))
+	for i := range watermarks {
+		w := watermarks[i]
+		wmByTalker[strings.TrimSpace(w.Talker)] = &w
+	}
+	states, err := o.store.ListSessionSyncStates(ctx, acc.Wxid)
+	if err != nil {
+		retErr = fmt.Errorf("load session state: %w", err)
+		finish(retErr)
+		return res, retErr
+	}
+	stateByTalker := make(map[string]*store.SessionSyncState, len(states))
+	for i := range states {
+		st := states[i]
+		stateByTalker[strings.TrimSpace(st.Talker)] = &st
+	}
 
 	// 4. Load existing tasks for prompt context and dedup.
 	allTasks, _, err := o.store.ListTasks(ctx, store.TaskFilter{})
@@ -639,7 +722,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			})
 			if t.Status != "done" {
 				openEntriesByScope[scope] = append(openEntriesByScope[scope], openRefEntry{
-					ref: openTaskRefFromTask(t), updated: t.UpdatedAt,
+					ref: openTaskRefFromTaskProfile(t, profile.DetailPreviewRunes), updated: t.UpdatedAt,
 				})
 			}
 		}
@@ -648,8 +731,12 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	for scope, entries := range openEntriesByScope {
 		// Recently updated same-session open tasks first (stable for ties).
 		sort.SliceStable(entries, func(i, j int) bool { return entries[i].updated > entries[j].updated })
-		if len(entries) > 8 {
-			entries = entries[:8]
+		openCap := profile.MaxSessionOpenTasks
+		if openCap <= 0 {
+			openCap = 8
+		}
+		if len(entries) > openCap {
+			entries = entries[:openCap]
 		}
 		refs := make([]llm.OpenTaskRef, 0, len(entries))
 		for _, e := range entries {
@@ -710,10 +797,6 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 
 	doneSessions := 0
 	totalSessions := len(sessions)
-	floorTS := now.Unix() - int64(lookback)*3600
-	if floorTS < 0 {
-		floorTS = 0
-	}
 
 	updateProgress := func() {
 		resMu.Lock()
@@ -726,20 +809,74 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		progressCounts("analyzing", snapshotTotal, done, failed, tasks, newMsgs)
 	}
 
-	jobs := make(chan wechat.Session)
+	type sessionJob struct {
+		sess         wechat.Session
+		wm           *store.Watermark
+		pendingFloor int64
+	}
+	plannedJobs := make([]sessionJob, 0, len(sessions))
+	if req.Mode == "rescan" {
+		for _, sess := range sessions {
+			var wmCopy *store.Watermark
+			if w := wmByTalker[strings.TrimSpace(sess.Username)]; w != nil {
+				c := *w
+				wmCopy = &c
+			}
+			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy})
+		}
+	} else {
+		candidates := make([]wechat.Session, 0, len(sessions))
+		skippedNoCandidate := 0
+		for _, sess := range sessions {
+			if !sessionHasCandidate(sess, wmByTalker[strings.TrimSpace(sess.Username)]) {
+				skippedNoCandidate++
+				continue
+			}
+			candidates = append(candidates, sess)
+		}
+		res.SessionsScanned += skippedNoCandidate
+		if !hasWatchSessions(cfg.WatchSessions) && cfg.MaxSessions > 0 && len(candidates) > cfg.MaxSessions {
+			selected, deferrals := scheduleFairSessions(candidates, wmByTalker, stateByTalker, cfg.MaxSessions, now, floorTS)
+			if len(deferrals) > 0 {
+				if derr := o.store.MarkSessionsDeferred(ctx, acc.Wxid, deferrals, now); derr != nil {
+					retErr = fmt.Errorf("mark deferred sessions: %w", derr)
+					finish(retErr)
+					return res, retErr
+				}
+			}
+			res.SessionsDeferred = len(candidates) - len(selected)
+			candidates = selected
+		}
+		for _, sess := range candidates {
+			talkerKey := strings.TrimSpace(sess.Username)
+			var wmCopy *store.Watermark
+			if w := wmByTalker[talkerKey]; w != nil {
+				c := *w
+				wmCopy = &c
+			}
+			pending := int64(0)
+			if st := stateByTalker[talkerKey]; st != nil {
+				pending = st.PendingFloorTS
+			}
+			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy, pendingFloor: pending})
+		}
+	}
+
+	jobs := make(chan sessionJob)
 	var wg sync.WaitGroup
 	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for sess := range jobs {
-				talkerKey := strings.TrimSpace(sess.Username)
+			for job := range jobs {
+				talkerKey := strings.TrimSpace(job.sess.Username)
 				scopeKey := dedupScopeKey{account: strings.TrimSpace(acc.Wxid), talker: talkerKey}
 				sessionOpenTasks := append([]llm.OpenTaskRef(nil), openTasksByScope[scopeKey]...)
 				out := o.processSession(
-					ctx, acc.Wxid, acc.AccountDir, sess, req.Mode, floorTS, now, cfg,
+					ctx, acc.Wxid, acc.AccountDir, job.sess, req.Mode, floorTS, now, cfg,
 					accountTasks, existingCandidates, sessionOpenTasks,
 					getExtractor, o.maxPerSess, &imageBudget,
+					job.wm, job.pendingFloor, profile,
 				)
 				resMu.Lock()
 				res.SessionsScanned++
@@ -756,6 +893,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 				res.TasksCreated += out.tasks
 				res.TasksDeduplicated += out.deduped
 				res.LLMCalls += out.llmCalls
+				res.SkippedVoiceMessages += out.voiceSkipped
 				res.ImagesSkipped += out.imagesSkipped
 				tasksUpdated += out.updated
 				if len(out.created) > 0 {
@@ -770,11 +908,11 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			}
 		}()
 	}
-	for _, sess := range sessions {
+	for _, job := range plannedJobs {
 		select {
 		case <-ctx.Done():
 			break
-		case jobs <- sess:
+		case jobs <- job:
 		}
 		if ctx.Err() != nil {
 			break
@@ -873,6 +1011,15 @@ func sessionMatchesAny(patterns []string, s wechat.Session) bool {
 	return false
 }
 
+func hasWatchSessions(watch []string) bool {
+	for _, w := range watch {
+		if strings.TrimSpace(w) != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (o *Orchestrator) filterSessions(sessions []wechat.Session, cfg config.Config) []wechat.Session {
 	ignore := normalizeSessionPatterns(cfg.IgnoreSessions)
 	watch := make(map[string]struct{}, len(cfg.WatchSessions))
@@ -919,12 +1066,9 @@ func (o *Orchestrator) filterSessions(sessions []wechat.Session, cfg config.Conf
 		}
 		out = append(out, s)
 	}
-	if len(watch) == 0 && cfg.MaxSessions > 0 && len(out) > cfg.MaxSessions {
-		out = out[:cfg.MaxSessions]
-	}
-	if len(out) > 500 {
-		out = out[:500]
-	}
+	// Never slice here: held-out sessions must reach the incremental fair
+	// scheduler (retry caps, deferred rotation), and watch_sessions is an
+	// exact allowlist that bypasses max_sessions entirely.
 	return out
 }
 
@@ -967,11 +1111,14 @@ func (o *Orchestrator) processSession(
 	getExtractor func() (TaskExtractor, error),
 	maxMessages int,
 	imageBudget *atomic.Int64,
-) sessionOutcome {
-	var out sessionOutcome
+	wm *store.Watermark,
+	pendingFloor int64,
+	profile llm.ContextProfile,
+) (out sessionOutcome) {
 	out.scanned = true
 	talker := sess.Username
 	if strings.TrimSpace(talker) == "" {
+		out.scanned = false
 		return out
 	}
 	sessionName := sess.DisplayName
@@ -979,13 +1126,47 @@ func (o *Orchestrator) processSession(
 		sessionName = talker
 	}
 	isGroup := sess.IsGroup || strings.HasSuffix(talker, "@chatroom")
+	profile = llm.EffectiveContextProfile(profile)
 
-	wm, err := o.store.GetWatermark(ctx, account, talker)
-	if err != nil {
-		out.failed = true
-		out.errMsg = "load watermark failed"
-		return out
-	}
+	// Persist bounded success/failure coverage state for incremental scans only
+	// (rescan stays isolated from incremental session_sync_state).
+	defer func() {
+		if mode == "rescan" {
+			return
+		}
+		if out.failed {
+			if out.errCode == errCodeCancelled || ctx.Err() != nil {
+				return
+			}
+			code := out.errCode
+			if code == "" {
+				code = errCodeInternal
+			}
+			failFloor := int64(0)
+			noWm := wm == nil || (wm.LastTS <= 0 && wm.LastSeq <= 0)
+			if noWm {
+				failFloor = floorTS
+				if pendingFloor > 0 && (failFloor <= 0 || pendingFloor < failFloor) {
+					failFloor = pendingFloor
+				}
+			}
+			if _, ferr := o.store.FailSessionSync(context.Background(), account, talker, code, now, failFloor); ferr != nil {
+				o.logger.Warn("record session failure failed", "error", sanitizeSyncError(ferr))
+			}
+			return
+		}
+		if out.committed {
+			return
+		}
+		if out.scanned {
+			// Selected session had no fresh messages / was pre-skipped: mark OK
+			// without touching the watermark.
+			if _, cerr := o.store.CommitSessionSync(context.Background(), account, talker, 0, 0, now, 0); cerr != nil {
+				o.logger.Warn("mark session scanned failed", "error", sanitizeSyncError(cerr))
+			}
+		}
+	}()
+
 	// Watermark pre-skip: in incremental mode a session whose newest known
 	// message is strictly older than its saved watermark cannot have fresh
 	// messages. Strict '<' preserves same-second higher-seq messages.
@@ -1009,11 +1190,15 @@ func (o *Orchestrator) processSession(
 		}
 	} else {
 		q.StartTime = floorTS
+		if pendingFloor > 0 && (q.StartTime <= 0 || pendingFloor < q.StartTime) {
+			q.StartTime = pendingFloor
+		}
 	}
 
 	msgs, err := o.wechat.GetMessages(ctx, account, talker, q)
 	if err != nil {
 		out.failed = true
+		out.errCode = errCodeRead
 		out.errMsg = "read messages failed"
 		return out
 	}
@@ -1039,16 +1224,23 @@ func (o *Orchestrator) processSession(
 
 	maxSeq, maxTS := messagePosition(fresh)
 
-	// Rescan guard: a capped Latest window (len == maxMessages) may have skipped
-	// older backlog. Only advance the incremental watermark when the window is
-	// contiguous from the prior watermark (or when no prior watermark exists).
+	// Voice notes (local_type 34) are structurally unreadable here; count them
+	// before any early noise-skip return and commit the count atomically only
+	// inside the incremental watermark-commit transaction.
+	voiceSkipped := 0
+	for _, m := range fresh {
+		if m.Type == 34 {
+			voiceSkipped++
+		}
+	}
+
+	// Rescan guard: a Latest window may skip backlog (even when fewer than
+	// maxMessages rows were returned). Only advance an existing watermark when
+	// the window is contiguous from the prior watermark position.
 	advanceAllowed := true
-	if q.Latest && maxMessages > 0 && len(msgs) >= maxMessages && len(msgs) > 0 &&
-		wm != nil && (wm.LastTS > 0 || wm.LastSeq > 0) {
-		oldest := msgs[0]
+	if q.Latest && wm != nil && (wm.LastTS > 0 || wm.LastSeq > 0) {
+		oldest := fresh[0]
 		if positionAfter(oldest.Time, oldest.Seq, wm.LastTS, wm.LastSeq) {
-			// Window starts after the prior watermark; only allow advancing when
-			// no unprocessed message exists between the watermark and the window.
 			advanceAllowed = false
 			probe := wechat.MessageQuery{Limit: 1, Latest: false}
 			if wm.LastTS > 0 {
@@ -1059,12 +1251,11 @@ func (o *Orchestrator) processSession(
 			}
 			if prev, perr := o.wechat.GetMessages(ctx, account, talker, probe); perr == nil {
 				if len(prev) == 0 {
-					// No message exists after the watermark before the window: the
-					// window is contiguous from the prior watermark.
+					// No unprocessed message exists after the watermark.
 					advanceAllowed = true
 				} else if prev[0].Time == oldest.Time && prev[0].Seq == oldest.Seq {
-					// The very next unprocessed message after the watermark IS the
-					// window's oldest message -> contiguous.
+					// The very next unprocessed message after the watermark IS
+					// the window's oldest message -> contiguous.
 					advanceAllowed = true
 				}
 			}
@@ -1074,21 +1265,38 @@ func (o *Orchestrator) processSession(
 		if !advanceAllowed {
 			return true
 		}
-		changed, aerr := o.store.AdvanceWatermark(ctx, account, talker, seq, ts)
+		if mode == "rescan" {
+			changed, aerr := o.store.AdvanceWatermark(ctx, account, talker, seq, ts)
+			if aerr != nil {
+				out.failed = true
+				out.errCode = errCodeStore
+				out.errMsg = "advance watermark failed"
+				return false
+			}
+			if changed {
+				out.advanced = true
+			}
+			out.committed = true
+			return true
+		}
+		changed, aerr := o.store.CommitSessionSync(ctx, account, talker, seq, ts, now, voiceSkipped)
 		if aerr != nil {
 			out.failed = true
+			out.errCode = errCodeStore
 			out.errMsg = "advance watermark failed"
 			return false
 		}
 		if changed {
 			out.advanced = true
 		}
+		out.committed = true
+		out.voiceSkipped = voiceSkipped
 		return true
 	}
 
 	noiseKeywords := NormalizeNoiseKeywords(cfg.NoiseKeywords)
 	scope := dedupScopeKey{account: strings.TrimSpace(account), talker: strings.TrimSpace(talker)}
-	localCandidates := make([]DedupCandidate, 0)
+	candidateSet := append([]DedupCandidate(nil), existing[scope]...)
 
 	// Resolve merged self aliases once per group session: all configured
 	// aliases (up to 16) participate in local matching; prompt display caps at 8.
@@ -1114,15 +1322,16 @@ func (o *Orchestrator) processSession(
 	}
 
 	// processSuggestions validates, gates, filters, deduplicates and persists
-	// model suggestions. resolve returns the exact evidence message position
-	// (or ok=false to veto the suggestion). It returns false when persistence
+	// model suggestions. resolve returns the exact native evidence line (or
+	// ok=false to veto the suggestion). It returns false when persistence
 	// failed and the caller must preserve the session watermark for retry.
-	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (int64, int64, bool)) bool {
+	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (DigestLineMeta, bool), batchEntries []DigestEntry) bool {
 		for _, sug := range suggestions {
-			sourceSeq, sourceTime, ok := resolve(sug)
+			evidence, ok := resolve(sug)
 			if !ok {
 				continue
 			}
+			sourceSeq, sourceTime := evidence.Msg.Seq, evidence.Msg.Time
 			rawTitle := strings.Join(strings.Fields(redact.Scrub(strings.TrimSpace(sug.Title))), " ")
 			if rawTitle == "" {
 				continue
@@ -1162,23 +1371,14 @@ func (o *Orchestrator) processSession(
 				CreatedAt:        now.Unix(),
 				UpdatedAt:        now.Unix(),
 			}
-			// WeChat-extracted relative deadlines (明天/本周五) anchor on the
-			// evidence message's sourceTime when available.
-			createdRef := time.Time{}
-			if sourceTime > 0 {
-				createdRef = time.Unix(sourceTime, 0).In(now.Location())
-			}
+			// Source anchor is ALWAYS the new native line; relative deadline
+			// calendar resolution is derived separately (new commitment time
+			// wins, otherwise the line that stated the deadline).
+			createdRef := deadlineCalendarReference(sug, evidence.Msg, batchEntries, now.Location())
 			ApplyLeadTimeWithReference(&task, createdRef, now)
 			task.DedupHash = DedupHash(account, talker, task.Title, task.DeadlineDate)
 
-			cands := existing[scope]
-			if len(localCandidates) > 0 {
-				combined := make([]DedupCandidate, 0, len(cands)+len(localCandidates))
-				combined = append(combined, cands...)
-				combined = append(combined, localCandidates...)
-				cands = combined
-			}
-			if IsFuzzyDuplicateAt(task.Title, task.DeadlineDate, cands, now) {
+			if IsFuzzyDuplicateAt(task.Title, task.DeadlineDate, candidateSet, now) {
 				out.deduped++
 				continue
 			}
@@ -1190,16 +1390,15 @@ func (o *Orchestrator) processSession(
 				}
 				// Task persistence failed: preserve this batch's watermark for clean retry.
 				out.failed = true
+				out.errCode = errCodeStore
 				out.errMsg = "save task failed"
 				return false
 			}
-			localCandidates = append(localCandidates, DedupCandidate{
+			candidateSet = append(candidateSet, DedupCandidate{
 				Title: created.Title, DeadlineDate: created.DeadlineDate,
 				Status: created.Status, CompletedAt: created.CompletedAt, UpdatedAt: created.UpdatedAt,
 			})
-			if len(sessionOpenTasks) < 8 {
-				sessionOpenTasks = append(sessionOpenTasks, openTaskRefFromTask(created))
-			}
+			sessionOpenTasks = prependOpenRef(sessionOpenTasks, openTaskRefFromTaskProfile(created, profile.DetailPreviewRunes), profile.MaxSessionOpenTasks)
 			out.tasks++
 			EnrichTask(&created, now)
 			out.created = append(out.created, created)
@@ -1211,7 +1410,8 @@ func (o *Orchestrator) processSession(
 	// Opt-in objective screenshot summarization (vision_enabled defaults false).
 	// Captions live in a side table keyed by the original fresh slice index and
 	// are NEVER written into Message.Content, so OCR text cannot spoof sender
-	// authorship or group ownership evidence.
+	// authorship or group ownership evidence. Pre-watermark messages NEVER enter
+	// vision summarization.
 	imageSummaries := map[int]string{}
 	if cfg.VisionEnabled && !updatesOnly {
 		reader, _ := o.wechat.(ImageReader)
@@ -1228,6 +1428,7 @@ func (o *Orchestrator) processSession(
 				}
 				if ctx.Err() != nil {
 					out.failed = true
+					out.errCode = errCodeCancelled
 					out.errMsg = "sync canceled"
 					return out
 				}
@@ -1239,6 +1440,7 @@ func (o *Orchestrator) processSession(
 				if rerr != nil {
 					if ctx.Err() != nil {
 						out.failed = true
+						out.errCode = errCodeCancelled
 						out.errMsg = "sync canceled"
 						return out
 					}
@@ -1251,6 +1453,7 @@ func (o *Orchestrator) processSession(
 				ex, gerr := getExtractor()
 				if gerr != nil {
 					out.failed = true
+					out.errCode = errCodeLLM
 					out.errMsg = "LLM extractor unavailable: " + sanitizeSyncError(gerr)
 					return out
 				}
@@ -1298,12 +1501,14 @@ func (o *Orchestrator) processSession(
 				if serr != nil {
 					if ctx.Err() != nil {
 						out.failed = true
+						out.errCode = errCodeCancelled
 						out.errMsg = "sync canceled"
 						return out
 					}
 					// Model timeout/network/parse errors fail the session and
 					// preserve the watermark for retry.
 					out.failed = true
+					out.errCode = classifyLLMErrorCode(serr)
 					out.errMsg = "image summary failed: " + sanitizeSyncError(serr)
 					return out
 				}
@@ -1369,7 +1574,7 @@ func (o *Orchestrator) processSession(
 	// Bounded read-only attachment text extraction (DOCX/XLSX/text PDF):
 	// at most 3 attachments per session sync; errors are non-fatal and keep the
 	// original "[文件] <name>" line intact. Skipped in mention-only updates-only
-	// mode (no self-relevance signal).
+	// mode (no self-relevance signal). Pre-watermark messages never enter here.
 	if !updatesOnly && cfg.AttachmentExtractEnabled && strings.TrimSpace(accountDir) != "" {
 		used := 0
 		for i := range kept {
@@ -1413,33 +1618,60 @@ func (o *Orchestrator) processSession(
 			OriginalIndex: kept[i].origIdx,
 		}
 	}
-	batches := chunkDigestEntryBatches(sessionName, isGroup, entries)
+	digestOpts := DigestOptions{
+		MaxLines:     profile.MaxLines,
+		MaxRunes:     llm.DigestBodyMaxRunes(profile),
+		MaxLineRunes: profile.MaxLineRunes,
+	}
+	batches := chunkDigestEntryBatchesWithOptions(sessionName, isGroup, entries, digestOpts)
 	if len(batches) == 0 {
 		advanceTo(maxSeq, maxTS)
 		return out
 	}
+	// Read-only pre-watermark [前文] context runs only AFTER deterministic
+	// noise filtering, group relevance gating and batching, and ONLY for
+	// incremental scans with an existing wmTS > 0 and non-empty fresh work.
+	var preWatermark []wechat.Message
+	if mode != "rescan" && wm != nil && wm.LastTS > 0 && len(fresh) > 0 && profile.PreWatermarkLines > 0 {
+		if reader, ok := o.wechat.(PreWatermarkReader); ok {
+			minTS := wm.LastTS - 72*3600
+			pre, perr := reader.GetMessagesBeforeWatermark(ctx, account, talker, wm.LastTS, wm.LastSeq, minTS, profile.PreWatermarkLines)
+			if perr != nil {
+				out.failed = true
+				if ctx.Err() != nil {
+					out.errCode = errCodeCancelled
+					out.errMsg = "sync canceled"
+				} else {
+					out.errCode = errCodeRead
+					out.errMsg = "load pre-watermark context failed"
+				}
+				return out
+			}
+			preWatermark = pre
+		}
+	}
+	// Prepend pre-watermark read-only [前文] context ONLY to Batch 1's Entries
+	// (never OwnEntries, vision, attachments, mention counts, anchor or support).
+	if len(preWatermark) > 0 {
+		preEntries := buildPreWatermarkEntries(preWatermark)
+		if len(preEntries) > 0 {
+			b := &batches[0]
+			merged := make([]DigestEntry, 0, len(preEntries)+len(b.Entries))
+			merged = append(merged, preEntries...)
+			merged = append(merged, b.Entries...)
+			b.Entries = merged
+			b.OverlapEntries = append(append([]DigestEntry(nil), preEntries...), b.OverlapEntries...)
+			preMsgs := make([]wechat.Message, 0, len(preEntries))
+			for _, e := range preEntries {
+				preMsgs = append(preMsgs, e.Msg)
+			}
+			b.Overlap = append(preMsgs, b.Overlap...)
+		}
+	}
 	openTitles, doneTitles := scopedPromptTitles(accountTasks, account, talker, now, 30, 25)
 
-	for bi, batch := range batches {
-		freshEnd := len(fresh) - 1
-		if len(batch.OwnEntries) > 0 {
-			freshEnd = batch.OwnEntries[len(batch.OwnEntries)-1].OriginalIndex
-			if bi < len(batches)-1 && len(batches[bi+1].OwnEntries) > 0 {
-				nextFirst := batches[bi+1].OwnEntries[0].OriginalIndex
-				if nextFirst-1 >= freshEnd {
-					// Include any noise between this batch and the next kept message.
-					freshEnd = nextFirst - 1
-				}
-			}
-		}
-		if freshEnd < 0 {
-			freshEnd = 0
-		}
-		if freshEnd >= len(fresh) {
-			freshEnd = len(fresh) - 1
-		}
-		batchMaxSeq, batchMaxTS := messagePosition(fresh[:freshEnd+1])
-		digest, metas := BuildDigestEntries(sessionName, isGroup, batch.Entries)
+	for _, batch := range batches {
+		digest, metas := BuildDigestEntries(sessionName, isGroup, batch.Entries, digestOpts)
 		if digest == "" {
 			continue
 		}
@@ -1447,6 +1679,7 @@ func (o *Orchestrator) processSession(
 		for _, meta := range metas {
 			lineIndex[meta.LineNum] = meta
 		}
+		visibleActionable := visibleNativeActionableLines(metas)
 		selfMsgCount, atSelfCount, atAllCount := 0, 0, 0
 		for _, ent := range batch.OwnEntries {
 			m := ent.Msg
@@ -1464,14 +1697,13 @@ func (o *Orchestrator) processSession(
 		ex, err := getExtractor()
 		if err != nil {
 			out.failed = true
+			out.errCode = errCodeLLM
 			out.errMsg = "LLM extractor unavailable: " + sanitizeSyncError(err)
 			return out
 		}
 		out.llmCalls++
-		openSnapshot := append([]llm.OpenTaskRef(nil), sessionOpenTasks...)
-		if len(openSnapshot) > 8 {
-			openSnapshot = openSnapshot[:8]
-		}
+		visibleOpen := llm.RenderableOpenTasks(sessionOpenTasks, profile.MaxSessionOpenTasks)
+		openSnapshot := append([]llm.OpenTaskRef(nil), visibleOpen...)
 		allowedUpdateIDs := make(map[string]struct{}, len(openSnapshot))
 		for _, ref := range openSnapshot {
 			if id := strings.TrimSpace(ref.ID); id != "" {
@@ -1492,10 +1724,12 @@ func (o *Orchestrator) processSession(
 			AtAllCount:         atAllCount,
 			UpdatesOnly:        updatesOnly,
 			SelfRoleProfile:    cfg.SelfRoleProfile,
+			ContextProfile:     profile,
 		})
 		if err != nil {
 			// Critical: LLM failure means DO NOT advance this session's watermark.
 			out.failed = true
+			out.errCode = classifyLLMErrorCode(err)
 			out.errMsg = "LLM extraction failed: " + sanitizeSyncError(err)
 			return out
 		}
@@ -1511,27 +1745,28 @@ func (o *Orchestrator) processSession(
 				// Distinguish malformed task objects/anchors from legitimate
 				// empty results: fail the session and preserve the watermark.
 				out.failed = true
+				out.errCode = errCodeLLM
 				out.errMsg = "LLM extraction failed: malformed group task anchor structure"
 				return out
 			}
 		}
 		if !updatesOnly {
-			resolve := func(sug llm.TaskSuggestion) (int64, int64, bool) {
-				if isGroup {
-					evidence, ok := verifyGroupTaskEvidence(sug, lineIndex, selfNames)
-					if !ok {
-						return 0, 0, false
-					}
-					return evidence.Seq, evidence.Time, true
+			var resolve func(llm.TaskSuggestion) (DigestLineMeta, bool)
+			if isGroup {
+				resolve = func(sug llm.TaskSuggestion) (DigestLineMeta, bool) {
+					return verifyGroupTaskEvidence(sug, lineIndex, selfNames)
 				}
-				return verifyPrivateTaskEvidence(sug, lineIndex, batchMaxSeq, batchMaxTS)
+			} else {
+				resolve = func(sug llm.TaskSuggestion) (DigestLineMeta, bool) {
+					return verifyPrivateTaskEvidence(sug, lineIndex, visibleActionable)
+				}
 			}
-			if !processSuggestions(resp.Tasks, resolve) {
+			if !processSuggestions(resp.Tasks, resolve, batch.Entries) {
 				return out
 			}
 		}
 		if len(resp.Updates) > 0 {
-			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, sessionOpenTasks, now, &out) {
+			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile) {
 				return out
 			}
 		}
@@ -1541,6 +1776,66 @@ func (o *Orchestrator) processSession(
 	// session: advance the session watermark past all fresh messages (including
 	// any trailing noise) as one atomic per-session decision.
 	advanceTo(maxSeq, maxTS)
+	return out
+}
+
+// buildPreWatermarkEntries filters deterministic noise out of pre-watermark
+// context messages and marks the rest as read-only overlap entries.
+func buildPreWatermarkEntries(msgs []wechat.Message) []DigestEntry {
+	out := make([]DigestEntry, 0, len(msgs))
+	for _, m := range msgs {
+		if m.Type == 10000 || m.Type == 10002 || m.Type == 47 {
+			continue
+		}
+		if ClassifyMessage(m) == ClassNoise {
+			continue
+		}
+		out = append(out, DigestEntry{Msg: m, Overlap: true, OriginalIndex: -1})
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Msg.Time != out[j].Msg.Time {
+			return out[i].Msg.Time < out[j].Msg.Time
+		}
+		return out[i].Msg.Seq < out[j].Msg.Seq
+	})
+	return out
+}
+
+// visibleNativeActionableLines returns rendered native (non-[前文])
+// non-error-image actionable lines in display order.
+func visibleNativeActionableLines(metas []DigestLineMeta) []DigestLineMeta {
+	out := make([]DigestLineMeta, 0, len(metas))
+	for _, meta := range metas {
+		if meta.IsOverlap || meta.Kind != ClassActionable || metaIsPureErrorImage(meta) {
+			continue
+		}
+		out = append(out, meta)
+	}
+	sort.SliceStable(out, func(i, j int) bool { return out[i].LineNum < out[j].LineNum })
+	return out
+}
+
+func prependOpenRef(list []llm.OpenTaskRef, ref llm.OpenTaskRef, limit int) []llm.OpenTaskRef {
+	if strings.TrimSpace(ref.ID) == "" {
+		return list
+	}
+	if limit <= 0 {
+		limit = 8
+	}
+	out := make([]llm.OpenTaskRef, 0, len(list)+1)
+	out = append(out, ref)
+	for _, existing := range list {
+		if strings.TrimSpace(existing.ID) == strings.TrimSpace(ref.ID) {
+			continue
+		}
+		out = append(out, existing)
+		if len(out) >= limit {
+			break
+		}
+	}
+	if len(out) > limit {
+		out = out[:limit]
+	}
 	return out
 }
 
@@ -1581,37 +1876,46 @@ func headTailPreview(s string, max int) string {
 }
 
 func openTaskRefFromTask(t store.Task) llm.OpenTaskRef {
+	return openTaskRefFromTaskProfile(t, 120)
+}
+
+func openTaskRefFromTaskProfile(t store.Task, previewRunes int) llm.OpenTaskRef {
+	if previewRunes <= 0 {
+		previewRunes = 120
+	}
 	return llm.OpenTaskRef{
 		ID:            t.ID,
 		Title:         strings.TrimSpace(t.Title),
-		DetailPreview: headTailPreview(t.Detail, 120),
+		DetailPreview: headTailPreview(t.Detail, previewRunes),
 		Deadline:      strings.TrimSpace(t.Deadline),
 	}
 }
 
-// scopedPromptTitles builds bounded account-scoped title lists for the LLM
-// prompt, prioritizing same-session tasks and recently updated entries so
-// cross-account or stale task lists never blow the Ollama num_ctx budget.
+// scopedPromptTitles builds bounded same-session (source_account,
+// source_talker) title lists for the LLM prompt, prioritizing recently
+// updated entries so cross-session, cross-account or stale task lists never
+// leak into the prompt or blow the Ollama num_ctx budget.
 func scopedPromptTitles(tasks []store.Task, account, talker string, now time.Time, maxOpen, maxDone int) ([]string, []string) {
 	type item struct {
 		title   string
-		same    bool
 		updated int64
 		order   int
 	}
 	account = strings.TrimSpace(account)
 	talker = strings.TrimSpace(talker)
+	if talker == "" {
+		return []string{}, []string{}
+	}
 	var open, done []item
 	for i, t := range tasks {
 		if strings.TrimSpace(t.Title) == "" {
 			continue
 		}
-		if sa := strings.TrimSpace(t.SourceAccount); sa != "" && sa != account {
+		if strings.TrimSpace(t.SourceAccount) != account || strings.TrimSpace(t.SourceTalker) != talker {
 			continue
 		}
 		it := item{
 			title:   t.Title,
-			same:    talker != "" && strings.TrimSpace(t.SourceTalker) == talker,
 			updated: t.UpdatedAt,
 			order:   i,
 		}
@@ -1631,9 +1935,6 @@ func scopedPromptTitles(tasks []store.Task, account, talker string, now time.Tim
 		}
 	}
 	less := func(a, b item) bool {
-		if a.same != b.same {
-			return a.same
-		}
 		if a.updated != b.updated {
 			return a.updated > b.updated
 		}
@@ -1807,7 +2108,9 @@ func isSelfClaimMessage(m wechat.Message) bool {
 	}
 	text := m.AuthoredText()
 	if text == "" {
-		text = m.Content
+		// Empty quote replies / non-quote attachments must never fall back to
+		// raw Content (which may embed quoted or forwarded material).
+		return false
 	}
 	if !strings.Contains(text, "我") {
 		return false
@@ -1841,8 +2144,129 @@ func metaIsPureErrorImage(meta DigestLineMeta) bool {
 	return meta.Msg.Type == 3 && strings.TrimSpace(meta.ImageSummary) != "" && isPureImageNoiseSummary(meta.ImageSummary)
 }
 
+// evidenceMessageText returns only the sender-authored text of one message
+// (quote bodies exclude ReferContent; attachment/card display text is not
+// authored plain text).
+func evidenceMessageText(m wechat.Message) string {
+	return strings.TrimSpace(m.AuthoredText())
+}
+
+// hasTimeEvidence reports whether text contains an explicit or relative date
+// / clock expression usable as new deadline evidence.
+func hasTimeEvidence(text string) bool {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return false
+	}
+	// Use a leap-year reference so bare yearless "2月29日" / "02-29" parses as
+	// valid time evidence instead of failing against non-leap 1970.
+	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	if _, _, ok := extractDateFromText(text, ref, ref, "start"); ok {
+		return true
+	}
+	if s, e := extractTimePair(text); s != nil || e != nil {
+		return true
+	}
+	return false
+}
+
+var priorityEvidenceKeywords = []string{
+	"紧急", "加急", "尽快", "马上", "立刻", "立即", "优先", "高优", "重要",
+	"务必", "来不及", "不急", "不着急", "低优先", "抽空", "有空再说",
+	"urgent", "asap", "priority", "high priority", "low priority",
+}
+
+// hasPriorityEvidence reports whether text carries explicit priority/urgency
+// wording justifying a priority mutation.
+func hasPriorityEvidence(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, kw := range priorityEvidenceKeywords {
+		if strings.Contains(lower, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func sameEvidenceMessage(a, b wechat.Message) bool {
+	if a.Time != b.Time || a.Seq != b.Seq {
+		return false
+	}
+	if a.DB != "" && b.DB != "" && a.DB != b.DB {
+		return false
+	}
+	return true
+}
+
+// deadlineCalendarReference chooses the calendar reference for relative
+// deadline parsing without changing the native source anchor: a new time
+// signal on the native evidence line wins; otherwise the calendar date of the
+// line that stated the deadline (e.g. Day-1 [前文]) is used. Falls back to the
+// native line timestamp when no other evidence line exists.
+func deadlineCalendarReference(sug llm.TaskSuggestion, nativeMsg wechat.Message, entries []DigestEntry, loc *time.Location) time.Time {
+	toLocal := func(unix int64) time.Time {
+		t := time.Unix(unix, 0)
+		if loc != nil {
+			t = t.In(loc)
+		}
+		return t
+	}
+	nativeText := evidenceMessageText(nativeMsg)
+	if nativeMsg.Time > 0 && hasTimeEvidence(nativeText) {
+		return toLocal(nativeMsg.Time)
+	}
+	deadlineText := strings.TrimSpace(sug.Deadline)
+	var matchBefore, anyBefore, matchAny, anyRef time.Time
+	for _, ent := range entries {
+		m := ent.Msg
+		if m.Time <= 0 || sameEvidenceMessage(m, nativeMsg) {
+			continue
+		}
+		text := evidenceMessageText(m)
+		if text == "" || !hasTimeEvidence(text) {
+			continue
+		}
+		t := toLocal(m.Time)
+		match := deadlineText != "" && (strings.Contains(text, deadlineText) || strings.Contains(deadlineText, text))
+		before := nativeMsg.Time <= 0 || m.Time <= nativeMsg.Time
+		if match {
+			if matchBefore.IsZero() || (before && t.After(matchBefore)) || (!before && matchBefore.IsZero()) {
+				if before {
+					matchBefore = t
+				} else if matchAny.IsZero() || t.Before(matchAny) {
+					matchAny = t
+				}
+			}
+		}
+		if before {
+			if anyBefore.IsZero() || t.After(anyBefore) {
+				anyBefore = t
+			}
+		} else if anyRef.IsZero() || t.Before(anyRef) {
+			anyRef = t
+		}
+	}
+	switch {
+	case !matchBefore.IsZero():
+		return matchBefore
+	case !matchAny.IsZero():
+		return matchAny
+	case !anyBefore.IsZero():
+		return anyBefore
+	case !anyRef.IsZero():
+		return anyRef
+	case nativeMsg.Time > 0:
+		return toLocal(nativeMsg.Time)
+	default:
+		return time.Time{}
+	}
+}
+
 func groupTaskAnchorStructurallyValid(sug llm.TaskSuggestion, index map[int]DigestLineMeta) bool {
-	if sug.Anchor <= 0 {
+	if sug.AnchorInvalid || sug.Anchor <= 0 {
 		return false
 	}
 	anchor, ok := index[sug.Anchor]
@@ -1853,14 +2277,14 @@ func groupTaskAnchorStructurallyValid(sug llm.TaskSuggestion, index map[int]Dige
 }
 
 // verifyGroupTaskEvidence is the deterministic Go gate for group-chat task
-// suggestions. It returns the exact evidence message to anchor SourceSeq /
+// suggestions. It returns the exact native evidence line to anchor SourceSeq /
 // SourceTime on, or ok=false to veto the suggestion.
-func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, selfNames []string) (wechat.Message, bool) {
-	var zero wechat.Message
+func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, selfNames []string) (DigestLineMeta, bool) {
+	var zero DigestLineMeta
 	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
 		return zero, false
 	}
-	if sug.Anchor <= 0 {
+	if sug.AnchorInvalid || sug.Anchor <= 0 {
 		return zero, false
 	}
 	anchor, ok := index[sug.Anchor]
@@ -1907,19 +2331,19 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 		}
 		for _, sup := range actionableSupports {
 			if isSelfClaimMessage(sup.Msg) {
-				return sup.Msg, true
+				return sup, true
 			}
 			if isIsolatedOthersMention(sup.Msg) {
 				if selfClaim != nil {
-					return selfClaim.Msg, true
+					return *selfClaim, true
 				}
 				continue
 			}
 			if lineHasSelfRelevance(sup.Msg, selfNames) {
-				return sup.Msg, true
+				return sup, true
 			}
 			if selfClaim != nil {
-				return selfClaim.Msg, true
+				return *selfClaim, true
 			}
 		}
 		return zero, false
@@ -1928,35 +2352,51 @@ func verifyGroupTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMet
 	// overrides it, and the task anchors on that claim message.
 	if isIsolatedOthersMention(anchor.Msg) {
 		if selfClaim != nil {
-			return selfClaim.Msg, true
+			return *selfClaim, true
 		}
 		return zero, false
 	}
 	if lineHasSelfRelevance(anchor.Msg, selfNames) {
-		return anchor.Msg, true
+		return anchor, true
 	}
 	// No self-relevance on the anchor (plain group chatter or a quoted
 	// @所有人 that is not authored text): require an explicit self-claim.
 	if selfClaim != nil {
-		return selfClaim.Msg, true
+		return *selfClaim, true
 	}
 	return zero, false
 }
 
-// verifyPrivateTaskEvidence validates private-chat suggestions. Legacy
-// extractors omitting anchor (0) keep batchMaxSeq/batchMaxTS compatibility.
-func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, fallbackSeq, fallbackTS int64) (int64, int64, bool) {
+// verifyPrivateTaskEvidence validates private-chat new task suggestions.
+// Explicit anchors must be positive, native (non-overlap), non-noise and not a
+// pure-error image. A truly omitted JSON anchor is accepted ONLY when the
+// batch has exactly one visible native non-overlap actionable line (never the
+// last batch line blindly).
+func verifyPrivateTaskEvidence(sug llm.TaskSuggestion, index map[int]DigestLineMeta, visibleActionable []DigestLineMeta) (DigestLineMeta, bool) {
+	var zero DigestLineMeta
 	if strings.EqualFold(strings.TrimSpace(sug.Ownership), "other") {
-		return 0, 0, false
+		return zero, false
+	}
+	if sug.AnchorInvalid {
+		return zero, false
+	}
+	if sug.AnchorSet && sug.Anchor <= 0 {
+		return zero, false
 	}
 	if sug.Anchor > 0 {
 		meta, ok := index[sug.Anchor]
 		if !ok || meta.IsOverlap || meta.Kind == ClassNoise || metaIsPureErrorImage(meta) {
-			return 0, 0, false
+			return zero, false
 		}
-		return meta.Msg.Seq, meta.Msg.Time, true
+		return meta, true
 	}
-	return fallbackSeq, fallbackTS, true
+	if sug.Anchor < 0 || sug.AnchorSet {
+		return zero, false
+	}
+	if len(visibleActionable) != 1 {
+		return zero, false
+	}
+	return visibleActionable[0], true
 }
 
 func normalizeUpdatePriority(raw string) string {
@@ -1972,12 +2412,31 @@ func normalizeUpdatePriority(raw string) string {
 	}
 }
 
-// applyTaskUpdates safely appends LLM-provided updates to same-session open
-// todos. Only task IDs present in the exact prompt snapshot (allowedUpdateIDs)
-// are eligible; account/talker/status are re-verified before mutating; group
-// updates anchored on out-of-range or isolated others-mention lines are
-// rejected. Detail text is scrubbed and capped; status is never downgraded and
-// tasks are never deleted.
+func updateDedupCandidate(cands []DedupCandidate, updated store.Task) []DedupCandidate {
+	for i := range cands {
+		if strings.TrimSpace(cands[i].Title) == strings.TrimSpace(updated.Title) {
+			cands[i].DeadlineDate = updated.DeadlineDate
+			cands[i].Status = updated.Status
+			cands[i].CompletedAt = updated.CompletedAt
+			cands[i].UpdatedAt = updated.UpdatedAt
+			return cands
+		}
+	}
+	return append(cands, DedupCandidate{
+		Title: updated.Title, DeadlineDate: updated.DeadlineDate,
+		Status: updated.Status, CompletedAt: updated.CompletedAt, UpdatedAt: updated.UpdatedAt,
+	})
+}
+
+// applyTaskUpdates safely applies LLM-provided updates to same-session open
+// todos. Only task IDs actually rendered in the prompt snapshot
+// (allowedUpdateIDs) are eligible; account/talker/status are re-verified
+// inside the store transaction. Group updates require a strict positive
+// non-overlap non-isolated-other-mention anchor; private updates accept a
+// valid explicit native anchor or (when truly omitted) the unique visible
+// native actionable line. Deadline/priority mutations require matching new
+// evidence on the cited native line. Detail text is scrubbed and capped;
+// status is never downgraded and tasks are never deleted.
 func (o *Orchestrator) applyTaskUpdates(
 	ctx context.Context,
 	account, talker string,
@@ -1985,9 +2444,12 @@ func (o *Orchestrator) applyTaskUpdates(
 	updates []llm.TaskUpdate,
 	allowedUpdateIDs map[string]struct{},
 	index map[int]DigestLineMeta,
-	sessionOpenTasks []llm.OpenTaskRef,
+	visibleActionable []DigestLineMeta,
+	sessionOpenTasks *[]llm.OpenTaskRef,
+	candidateSet *[]DedupCandidate,
 	now time.Time,
 	out *sessionOutcome,
+	profile llm.ContextProfile,
 ) bool {
 	for _, upd := range updates {
 		id := strings.TrimSpace(upd.TaskID)
@@ -1997,6 +2459,10 @@ func (o *Orchestrator) applyTaskUpdates(
 		if _, ok := allowedUpdateIDs[id]; !ok {
 			continue
 		}
+		if upd.AnchorInvalid {
+			continue
+		}
+		var anchorMeta DigestLineMeta
 		if isGroup {
 			// Group updates must reference a valid positive non-overlap batch
 			// line; out-of-range/overlap/isolated others-mention anchors are
@@ -2011,14 +2477,69 @@ func (o *Orchestrator) applyTaskUpdates(
 			if isIsolatedOthersMention(meta.Msg) || metaIsPureErrorImage(meta) {
 				continue
 			}
+			anchorMeta = meta
+		} else {
+			if upd.AnchorSet && upd.Anchor <= 0 {
+				continue
+			}
+			if upd.Anchor > 0 {
+				meta, ok := index[upd.Anchor]
+				if !ok || meta.IsOverlap || meta.Kind == ClassNoise || metaIsPureErrorImage(meta) {
+					continue
+				}
+				anchorMeta = meta
+			} else if upd.Anchor < 0 || upd.AnchorSet {
+				continue
+			} else {
+				// Truly omitted anchor: only the unique visible native
+				// non-overlap actionable line is allowed.
+				if len(visibleActionable) != 1 {
+					continue
+				}
+				anchorMeta = visibleActionable[0]
+			}
 		}
+		anchorTalker := strings.TrimSpace(anchorMeta.Msg.Talker)
+		if anchorTalker != "" && anchorTalker != strings.TrimSpace(talker) {
+			continue
+		}
+		nativeText := evidenceMessageText(anchorMeta.Msg)
+		deadlineAllowed := hasTimeEvidence(nativeText)
+		priorityAllowed := hasPriorityEvidence(nativeText)
+
 		appendDetail := previewRunes(redact.Scrub(strings.TrimSpace(upd.AppendDetail)), 500)
 		deadline := previewRunes(redact.Scrub(strings.TrimSpace(upd.Deadline)), 80)
 		priority := normalizeUpdatePriority(upd.Priority)
+		if deadline != "" && !deadlineAllowed {
+			deadline = ""
+		}
+		if priority != "" && !priorityAllowed {
+			priority = ""
+		}
 		if appendDetail == "" && deadline == "" && priority == "" {
 			continue
 		}
+		var deadlineLT LeadTime
+		deadlineAnchor := time.Time{}
+		if deadline != "" {
+			if anchorMeta.Msg.Time > 0 {
+				deadlineAnchor = time.Unix(anchorMeta.Msg.Time, 0).In(now.Location())
+			}
+			// Parse ONLY the model-provided new deadline text; never re-infer a
+			// deadline from old task fields or fall back to unrelated native text.
+			lt := ParseLeadTime(deadline, "", "", deadlineAnchor, now)
+			if !lt.HasDeadline {
+				deadline = ""
+			} else {
+				deadlineLT = lt
+			}
+		}
+		if appendDetail == "" && deadline == "" && priority == "" {
+			continue
+		}
+		anchorSeq, anchorTS := anchorMeta.Msg.Seq, anchorMeta.Msg.Time
 		var changed bool
+		var updated store.Task
 		updated, err := o.store.UpdateTaskWith(ctx, id, func(task *store.Task) error {
 			changed = false
 			if strings.TrimSpace(task.SourceAccount) != strings.TrimSpace(account) ||
@@ -2026,52 +2547,52 @@ func (o *Orchestrator) applyTaskUpdates(
 				task.Status != "todo" {
 				return errSkipTaskUpdate
 			}
+			if anchorTalker != "" && anchorTalker != strings.TrimSpace(talker) {
+				return errSkipTaskUpdate
+			}
+			contentChanged := false
 			if appendDetail != "" && !strings.Contains(task.Detail, appendDetail) {
 				if strings.TrimSpace(task.Detail) == "" {
 					task.Detail = appendDetail
 				} else {
 					task.Detail = task.Detail + "\n" + appendDetail
 				}
-				changed = true
+				contentChanged = true
 			}
-			if deadline != "" {
-				// Relative deadlines anchor on the anchored message sourceTime
-				// when present, otherwise on sync time.
-				ref := time.Time{}
-				if upd.Anchor > 0 {
-					if meta, ok := index[upd.Anchor]; ok && meta.Msg.Time > 0 {
-						ref = time.Unix(meta.Msg.Time, 0).In(now.Location())
-					}
+			if deadline != "" && deadlineLT.HasDeadline {
+				if task.Deadline != deadline ||
+					task.DeadlineAt != deadlineLT.DeadlineAt ||
+					task.DeadlineDate != deadlineLT.DeadlineDate ||
+					task.DeadlineTime != deadlineLT.DeadlineTime ||
+					task.LeadDays != deadlineLT.LeadDays ||
+					task.LeadCategory != deadlineLT.LeadCategory ||
+					task.EarlyStartDate != deadlineLT.EarlyStartDate {
+					contentChanged = true
 				}
-				lt := ParseLeadTime(deadline, task.Title, task.Detail, ref, now)
-				if lt.HasDeadline {
-					if task.Deadline != deadline ||
-						task.DeadlineAt != lt.DeadlineAt ||
-						task.DeadlineDate != lt.DeadlineDate ||
-						task.DeadlineTime != lt.DeadlineTime ||
-						task.LeadDays != lt.LeadDays ||
-						task.LeadCategory != lt.LeadCategory ||
-						task.EarlyStartDate != lt.EarlyStartDate {
-						changed = true
-					}
-					task.Deadline = deadline
-					task.DeadlineAt = lt.DeadlineAt
-					task.DeadlineDate = lt.DeadlineDate
-					task.DeadlineTime = lt.DeadlineTime
-					task.LeadDays = lt.LeadDays
-					task.LeadCategory = lt.LeadCategory
-					task.EarlyStartDate = lt.EarlyStartDate
-					if task.DedupHash != "" {
-						task.DedupHash = DedupHash(task.SourceAccount, task.SourceTalker, strings.TrimSpace(task.Title), task.DeadlineDate)
-					}
+				task.Deadline = deadline
+				task.DeadlineAt = deadlineLT.DeadlineAt
+				task.DeadlineDate = deadlineLT.DeadlineDate
+				task.DeadlineTime = deadlineLT.DeadlineTime
+				task.LeadDays = deadlineLT.LeadDays
+				task.LeadCategory = deadlineLT.LeadCategory
+				task.EarlyStartDate = deadlineLT.EarlyStartDate
+				if task.DedupHash != "" {
+					task.DedupHash = DedupHash(task.SourceAccount, task.SourceTalker, strings.TrimSpace(task.Title), task.DeadlineDate)
 				}
 			}
 			if priority != "" && task.Priority != priority {
 				task.Priority = priority
-				changed = true
+				contentChanged = true
 			}
-			if !changed {
+			if !contentChanged {
 				return errSkipTaskUpdate
+			}
+			changed = true
+			// Write back the real native evidence line's Seq/Time as the source
+			// anchor for applied updates.
+			if anchorSeq != 0 || anchorTS != 0 {
+				task.SourceSeq = anchorSeq
+				task.SourceTime = anchorTS
 			}
 			return nil
 		})
@@ -2080,14 +2601,41 @@ func (o *Orchestrator) applyTaskUpdates(
 				continue
 			}
 			out.failed = true
+			out.errCode = errCodeStore
 			out.errMsg = "update task failed"
 			return false
 		}
-		for i := range sessionOpenTasks {
-			if sessionOpenTasks[i].ID == updated.ID {
-				sessionOpenTasks[i].DetailPreview = headTailPreview(updated.Detail, 120)
-				sessionOpenTasks[i].Deadline = strings.TrimSpace(updated.Deadline)
+		if !changed {
+			continue
+		}
+		// Refresh the same-session open-task snapshot for subsequent batches.
+		if sessionOpenTasks != nil {
+			list := *sessionOpenTasks
+			var moved llm.OpenTaskRef
+			found := false
+			for _, ref := range list {
+				if ref.ID == updated.ID {
+					moved = ref
+					found = true
+					break
+				}
 			}
+			if found {
+				moved.Title = strings.TrimSpace(updated.Title)
+				moved.DetailPreview = headTailPreview(updated.Detail, profile.DetailPreviewRunes)
+				moved.Deadline = strings.TrimSpace(updated.Deadline)
+				filtered := make([]llm.OpenTaskRef, 0, len(list))
+				for _, ref := range list {
+					if ref.ID == updated.ID {
+						continue
+					}
+					filtered = append(filtered, ref)
+				}
+				*sessionOpenTasks = prependOpenRef(filtered, moved, profile.MaxSessionOpenTasks)
+			}
+		}
+		if candidateSet != nil {
+			*candidateSet = updateDedupCandidate(*candidateSet, updated)
 		}
 		out.updated++
 		EnrichTask(&updated, now)

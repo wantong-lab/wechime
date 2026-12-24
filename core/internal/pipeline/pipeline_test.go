@@ -937,7 +937,7 @@ func TestOrchestratorBatchesDigestAndPreservesBatchWatermark(t *testing.T) {
 			if n == 2 {
 				return nil, errors.New("second batch LLM failure")
 			}
-			return []llm.TaskSuggestion{{Title: fmt.Sprintf("批量任务-%d", n), Detail: "", Deadline: "2026-12-24", Priority: "normal"}}, nil
+			return []llm.TaskSuggestion{{Title: fmt.Sprintf("批量任务-%d", n), Detail: "", Deadline: "2026-12-24", Priority: "normal", Ownership: "self", Anchor: 1}}, nil
 		},
 	}
 	cfg := config.Default()
@@ -978,7 +978,11 @@ func TestOrchestratorBatchesDigestAndPreservesBatchWatermark(t *testing.T) {
 
 	ext.mu.Lock()
 	ext.reply = func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
-		return []llm.TaskSuggestion{{Title: "周末买菜做饭", Detail: "", Deadline: "2026-12-25", Priority: "normal"}}, nil
+		anchor := 1
+		if strings.Contains(req.Digest, "[前文]") {
+			anchor = 3 // first native line after 2 read-only overlap lines
+		}
+		return []llm.TaskSuggestion{{Title: "周末买菜做饭", Detail: "", Deadline: "2026-12-25", Priority: "normal", Ownership: "self", Anchor: anchor}}, nil
 	}
 	ext.mu.Unlock()
 	res2, err := orch.RunSync(ctx, SyncRequest{Mode: "incremental", Now: now})

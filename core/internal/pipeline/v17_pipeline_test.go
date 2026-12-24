@@ -412,46 +412,26 @@ func TestV17ScopedPromptTitlesBoundsPriorityAndPreview(t *testing.T) {
 	})
 
 	open, done := scopedPromptTitles(tasks, "acct1", "talkerA", now, 30, 25)
-	if len(open) != 30 || len(done) != 25 {
-		t.Fatalf("bounded lengths open=%d done=%d, want 30/25", len(open), len(done))
+	if len(open) != 5 || len(done) != 1 {
+		t.Fatalf("same-session title lengths open=%d done=%d, want 5/1", len(open), len(done))
 	}
-	sameCount := 0
 	for _, title := range open {
-		if strings.HasPrefix(title, "同会话") {
-			sameCount++
+		if !strings.HasPrefix(title, "同会话") {
+			t.Fatalf("non-same-session open title leaked: %v", open)
 		}
-		for _, banned := range []string{"其他账号任务"} {
-			if title == banned {
-				t.Fatalf("cross-account title leaked: %v", open)
+	}
+	for _, banned := range []string{"其他账号任务", "手动任务", "他会话"} {
+		for _, title := range open {
+			if title == banned || strings.HasPrefix(title, banned) {
+				t.Fatalf("excluded open title leaked: %v", open)
 			}
 		}
-	}
-	if sameCount != 5 {
-		t.Fatalf("same-session titles priority count = %d, want 5: %v", sameCount, open)
 	}
 	if open[0] == "手动任务" || !strings.HasPrefix(open[0], "同会话") {
 		t.Fatalf("same-session recent title not prioritized: %v", open)
 	}
-	foundDoneSame := false
-	foundManualOpen := false
-	for _, title := range open {
-		if title == "手动任务" {
-			foundManualOpen = true
-		}
-	}
-	if !foundManualOpen {
-		t.Fatalf("manual account-global task missing from open titles: %v", open)
-	}
-	for _, title := range done {
-		if title == "同会话完成" {
-			foundDoneSame = true
-		}
-		if title == "过期已完成" || title == "他账号完成" {
-			t.Fatalf("excluded done title leaked: %v", done)
-		}
-	}
-	if !foundDoneSame {
-		t.Fatalf("recent same-session done missing: %v", done)
+	if len(done) != 1 || done[0] != "同会话完成" {
+		t.Fatalf("same-session done titles wrong: %v", done)
 	}
 
 	// DetailPreview keeps head and tail within 120 runes.

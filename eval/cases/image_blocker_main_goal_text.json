@@ -1,0 +1,85 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "image_blocker_main_goal_text",
+  "category": "image_goal",
+  "description": "Screenshot blocker plus actionable text yields a task whose title is the final main goal and whose detail records the blocker.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请今天下午五点前完成堡垒机续期，否则一直登录失败",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "image_summary",
+      "match": "联系人甲",
+      "response": {
+        "summary": "截图显示堡垒机账号已过期，登录失败，错误码 0x52"
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "截图显示堡垒机账号已过期"
+      ],
+      "response": {
+        "tasks": [
+          {
+            "title": "完成堡垒机续期",
+            "detail": "当前卡点：账号已过期登录失败（错误码 0x52），今天下午五点前处理",
+            "deadline": "2026-12-23 17:00",
+            "priority": "high",
+            "ownership": "self",
+            "anchor": 2
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "堡垒机续期"
+        ],
+        "title_not_contains": [
+          "登录失败",
+          "账号过期"
+        ],
+        "detail_contains": [
+          "登录失败",
+          "0x52"
+        ],
+        "deadline_date": "2026-12-23",
+        "deadline_time": "17:00",
+        "priority": "high",
+        "source_talker": "contact_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:50:01+08:00"
+      }
+    ],
+    "llm_calls": 2
+  }
+}

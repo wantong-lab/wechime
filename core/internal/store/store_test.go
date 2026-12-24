@@ -45,7 +45,7 @@ func TestOpenMigratesIdempotentlyAndUsesWAL(t *testing.T) {
 		t.Fatalf("foreign_keys = %d err=%v", fk, err)
 	}
 	var count int
-	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 2 {
+	if err := st.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 3 {
 		t.Fatalf("migrations count = %d err=%v", count, err)
 	}
 	if err := st.Close(); err != nil {
@@ -66,7 +66,7 @@ func TestOpenMigratesIdempotentlyAndUsesWAL(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer st2.Close()
-	if err := st2.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 2 {
+	if err := st2.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil || count != 3 {
 		t.Fatalf("migrations count after reopen = %d err=%v", count, err)
 	}
 	// Closed store operations return ErrClosed.
