@@ -158,6 +158,7 @@ for key in ("deferred_sessions", "skipped_voice_total"):
 	)
 	assert value >= 0, f"coverage {key} must be >= 0: {data}"
 assert not re.search(r"(?i)\b[0-9a-f]{64}\b", raw), "raw key leaked in /v1/sync/coverage"
+assert not re.search(r"\bsk-[A-Za-z0-9_-]{8,}", raw), "API key leaked in /v1/sync/coverage"
 PY
 	echo "e2e: OK GET /v1/sync/coverage (ok=true, integer deferred_sessions/skipped_voice_total)"
 else

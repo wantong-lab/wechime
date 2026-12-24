@@ -117,8 +117,8 @@ test-all:
 eval-llm:
 	@command -v go >/dev/null 2>&1 || { echo "error: go toolchain not found" >&2; exit 1; }
 	@test -d "$(EVAL_RUNNER_DIR)" || { echo "error: $(EVAL_RUNNER_DIR) not found; offline eval runner is not present in this tree" >&2; exit 1; }
-	@test -d "$(EVAL_CASES_DIR)" || { echo "error: $(EVAL_CASES_DIR) not found" >&2; exit 1; }
-	cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases ../$(EVAL_CASES_DIR) $(EVAL_ARGS)
+	@test -d "$(abspath $(EVAL_CASES_DIR))" || { echo "error: $(EVAL_CASES_DIR) not found" >&2; exit 1; }
+	cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases "$(abspath $(EVAL_CASES_DIR))" $(EVAL_ARGS)
 
 # Explicit opt-in live LLM eval. Reads EVAL_LLM_BASE_URL / EVAL_LLM_MODEL /
 # EVAL_LLM_API_KEY from the environment; values are never echoed or placed on
@@ -126,18 +126,19 @@ eval-llm:
 eval-llm-live:
 	@command -v go >/dev/null 2>&1 || { echo "error: go toolchain not found" >&2; exit 1; }
 	@test -d "$(EVAL_RUNNER_DIR)" || { echo "error: $(EVAL_RUNNER_DIR) not found; offline eval runner is not present in this tree" >&2; exit 1; }
-	@test -d "$(EVAL_CASES_DIR)" || { echo "error: $(EVAL_CASES_DIR) not found" >&2; exit 1; }
+	@test -d "$(abspath $(EVAL_CASES_DIR))" || { echo "error: $(EVAL_CASES_DIR) not found" >&2; exit 1; }
 	@test -n "$$EVAL_LLM_BASE_URL" || { echo "error: EVAL_LLM_BASE_URL is not set (eval-llm-live is explicit opt-in; nothing was sent)" >&2; exit 1; }
 	@test -n "$$EVAL_LLM_MODEL" || { echo "error: EVAL_LLM_MODEL is not set (eval-llm-live is explicit opt-in; nothing was sent)" >&2; exit 1; }
 	@test -n "$$EVAL_LLM_API_KEY" || { echo "error: EVAL_LLM_API_KEY is not set (eval-llm-live is explicit opt-in; nothing was sent)" >&2; exit 1; }
 	@printf 'eval-llm-live: explicit opt-in live LLM eval (EVAL_LLM_* env inherited; values never printed)\n'
-	cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases ../$(EVAL_CASES_DIR) --live $(EVAL_ARGS)
+	cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases "$(abspath $(EVAL_CASES_DIR))" --live $(EVAL_ARGS)
 
 # Skips cleanly on trees where the offline eval runner or cases do not exist.
+# Never forwards EVAL_ARGS (or --live) so test-all stays strictly offline.
 test-eval:
-	@if [ -d "$(EVAL_RUNNER_DIR)" ] && [ -d "$(EVAL_CASES_DIR)" ]; then \
+	@if [ -d "$(EVAL_RUNNER_DIR)" ] && [ -d "$(abspath $(EVAL_CASES_DIR))" ]; then \
 		printf 'eval: running offline deterministic eval cases\n'; \
-		cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases ../$(EVAL_CASES_DIR) $(EVAL_ARGS); \
+		cd "$(CORE_DIR)" && CGO_ENABLED=0 go run ./cmd/eval-runner --cases "$(abspath $(EVAL_CASES_DIR))"; \
 	else \
 		printf 'eval: skipped offline eval (%s or %s not present in this tree)\n' "$(EVAL_RUNNER_DIR)" "$(EVAL_CASES_DIR)"; \
 	fi
