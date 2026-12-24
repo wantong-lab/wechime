@@ -115,12 +115,54 @@ echo "e2e: OK socket mode is 0600"
 # 3. Direct UDS health check via curl.
 curl --silent --show-error --fail --max-time 5 \
 	--unix-socket "$SOCKET_PATH" "http://localhost/v1/health" > "$TMP_ROOT/health.json"
-python3 - "$TMP_ROOT/health.json" <<'PY'
+CORE_VERSION="$(python3 - "$TMP_ROOT/health.json" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1], encoding="utf-8"))
 assert isinstance(data, dict) and data, "health response must be a non-empty JSON object"
+version = data.get("version")
+print(version if isinstance(version, str) else "")
 PY
-echo "e2e: OK GET /v1/health over UDS"
+)" || { echo "e2e: FAIL /v1/health returned malformed JSON" >&2; exit 1; }
+echo "e2e: OK GET /v1/health over UDS (version ${CORE_VERSION:-unknown})"
+
+# 3a. Read-only sync coverage endpoint (added in v1.8.0). Gate the strict
+# assertion on the /v1/health version so pre-1.8.0 daemons stay supported.
+if python3 - "$CORE_VERSION" <<'PY'
+import re, sys
+parts = [int(n) for n in re.findall(r"\d+", sys.argv[1])[:3]]
+while len(parts) < 3:
+	parts.append(0)
+sys.exit(0 if tuple(parts) >= (1, 8, 0) else 1)
+PY
+then
+	if ! COVERAGE_STATUS="$(curl --silent --show-error --output "$TMP_ROOT/coverage.json" --write-out '%{http_code}' --max-time 5 \
+		--unix-socket "$SOCKET_PATH" "http://localhost/v1/sync/coverage")"; then
+		echo "e2e: FAIL GET /v1/sync/coverage request failed over UDS" >&2
+		exit 1
+	fi
+	if [ "$COVERAGE_STATUS" != "200" ]; then
+		echo "e2e: FAIL GET /v1/sync/coverage returned HTTP $COVERAGE_STATUS, want 200" >&2
+		cat "$TMP_ROOT/coverage.json" >&2 || true
+		exit 1
+	fi
+	python3 - "$TMP_ROOT/coverage.json" <<'PY'
+import json, re, sys
+raw = open(sys.argv[1], encoding="utf-8").read()
+data = json.loads(raw)
+assert isinstance(data, dict), f"coverage response must be a JSON object: {data}"
+assert data.get("ok") is True, f"coverage ok != true: {data}"
+for key in ("deferred_sessions", "skipped_voice_total"):
+	value = data.get(key)
+	assert isinstance(value, int) and not isinstance(value, bool), (
+		f"coverage {key} must be an integer: {data}"
+	)
+	assert value >= 0, f"coverage {key} must be >= 0: {data}"
+assert not re.search(r"(?i)\b[0-9a-f]{64}\b", raw), "raw key leaked in /v1/sync/coverage"
+PY
+	echo "e2e: OK GET /v1/sync/coverage (ok=true, integer deferred_sessions/skipped_voice_total)"
+else
+	echo "e2e: SKIP GET /v1/sync/coverage (core-daemon version ${CORE_VERSION:-unknown} < 1.8.0; endpoint added in v1.8.0)"
+fi
 
 # 3b. Invalid WeChat image ID must be rejected with HTTP 400 over UDS.
 IMG_STATUS="$(curl --silent --show-error --output "$TMP_ROOT/image-invalid.json" --write-out '%{http_code}' --max-time 5 \
@@ -184,7 +226,7 @@ fi
 echo "e2e: OK SSE hello event received"
 
 # 5. Drive wx-todo-mcp over stdio JSON-RPC.
-python3 - "$MCP_BIN" "$WX_HOME" <<'PY'
+python3 - "$MCP_BIN" "$WX_HOME" "$TMP_ROOT/health.json" <<'PY'
 import json
 import os
 import re
@@ -193,7 +235,7 @@ import subprocess
 import sys
 import time
 
-mcp_bin, wx_home = sys.argv[1:3]
+mcp_bin, wx_home, direct_health_path = sys.argv[1:4]
 
 env = dict(os.environ)
 env["WX_TODO_HOME"] = wx_home
@@ -213,6 +255,7 @@ proc = subprocess.Popen(
 buffer = b""
 next_id = 0
 HEX_SECRET_RE = re.compile(r"\b[0-9a-fA-F]{64}\b")
+API_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
 
 
 def read_line(timeout=20.0):
@@ -324,8 +367,10 @@ try:
         },
     )
     assert init.get("protocolVersion") == "2025-06-18", f"protocolVersion: {init}"
-    assert isinstance(init.get("serverInfo"), dict) and init["serverInfo"].get("name"), init
-    print("e2e: OK MCP initialize handshake")
+    server_info = init.get("serverInfo")
+    assert isinstance(server_info, dict) and server_info.get("name") == "wx-todo-studio", init
+    assert server_info.get("version") == "1.8.0", f"unexpected MCP serverInfo.version: {init}"
+    print("e2e: OK MCP initialize handshake (serverInfo 1.8.0)")
 
     # notifications/initialized (no response expected)
     send({"jsonrpc": "2.0", "method": "notifications/initialized"}, expect_response=False)
@@ -354,10 +399,23 @@ try:
     assert len(tools) == len(expected), f"tools/list exposed {len(tools)} tools, want {len(expected)}"
     print(f"e2e: OK MCP tools/list exposes all {len(expected)} tools")
 
-    # core_health
+    # core_health: must succeed cleanly and pass through v1.8 coverage fields
+    # exactly as reported by the daemon while staying free of raw secrets.
     _, health_text = call_tool("core_health")
     health = text_json(health_text)
     assert isinstance(health, dict) and health, f"unexpected health: {health_text}"
+    assert health.get("ok") is True, f"core_health ok != true: {health_text}"
+    assert health.get("status") == "ok", f"core_health status != ok: {health_text}"
+    assert isinstance(health.get("version"), str) and health["version"], f"core_health missing version: {health_text}"
+    assert not HEX_SECRET_RE.search(health_text), "raw key leaked in core_health"
+    assert not API_SECRET_RE.search(health_text), "API key leaked in core_health"
+    direct_health = json.load(open(direct_health_path, encoding="utf-8"))
+    for key in ("last_run_sessions_deferred", "deferred_sessions", "skipped_voice_total"):
+        if key in direct_health:
+            assert key in health, f"core_health dropped {key}: {health_text}"
+            assert health[key] == direct_health[key], (
+                f"core_health changed {key}: got {health[key]!r}, want {direct_health[key]!r}"
+            )
     print("e2e: OK MCP core_health")
 
     # wechat_status: hermetic home has no real WeChat data, so an error result
@@ -374,7 +432,6 @@ try:
     # chat_search / chat_history / contact_query: hermetic home has no
     # decrypted WeChat data, so they must degrade cleanly with available=false
     # (zero crashes, zero raw secret leaks).
-    API_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
     search_result, search_text = raw_tool_call("chat_search", {"q": "测试", "limit": 5})
     assert not search_result.get("isError"), f"chat_search should degrade cleanly: {search_text}"
     assert not HEX_SECRET_RE.search(search_text), "raw key leaked in chat_search"
