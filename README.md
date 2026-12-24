@@ -4,14 +4,14 @@
 
 # WeChime
 
-**macOS 本地只读微信 4.x 待办工作台 · 复古 QQ 2007 三窗联动 · Go 纯净核心 · 8 工具 MCP**
+**macOS 本地只读微信 4.x 待办工作台 · 复古 QQ 2007 三窗联动 · Go 纯净核心 · 11 工具 MCP**
 
-*Local, read-only macOS WeChat 4.x to-do studio · Retro QQ 2007 three-window host · Pure-Go core · 8-tool MCP*
+*Local, read-only macOS WeChat 4.x to-do studio · Retro QQ 2007 three-window host · Pure-Go core · 11-tool MCP*
 
 [![macOS](https://img.shields.io/badge/macOS-Apple%20Silicon%20%2F%20Intel-1F6FEB?style=flat-square&logo=apple&logoColor=white)](#quick-start)
 [![Go](https://img.shields.io/badge/Go-1.24%2B%20%C2%B7%20CGO__ENABLED%3D0-00ADD8?style=flat-square&logo=go&logoColor=white)](#architecture)
 [![Tauri 2 + React 19](https://img.shields.io/badge/Desktop-Tauri%202%20%2B%20React%2019-24C8DB?style=flat-square&logo=tauri&logoColor=white)](#capabilities)
-[![MCP · 8 Tools](https://img.shields.io/badge/MCP-8%20Tools-8250DF?style=flat-square)](#mcp)
+[![MCP · 11 Tools](https://img.shields.io/badge/MCP-11%20Tools-8250DF?style=flat-square)](#mcp)
 [![Strictly Read-Only](https://img.shields.io/badge/WeChat-Strictly%20Read--Only-1A7F37?style=flat-square)](#security)
 [![MIT License](https://img.shields.io/badge/License-MIT-D29922?style=flat-square)](LICENSE)
 
@@ -66,10 +66,10 @@
 
 | 能力支柱 | 关键特性 |
 | :--- | :--- |
-| **🛡️ 本地只读微信 4.x 引擎**<br/>`Go 1.24+` · `CGO_ENABLED=0` | 纯 Go 并行 **SQLCipher 4** 解密（AES-256-CBC + HMAC-SHA512 页校验）；先复制 `.db` / `-wal` / `-shm` 到私有临时快照，再以 `mode=ro` 只读打开并强制清理；`zstd` 解压、`Name2Id` / `real_sender_id` 发言人归属、`local_type=49` 引用 / 文件 / 链接 / 合并转发卡片解码；每会话安全水位线，LLM 失败或取消绝不推进。 |
-| **🧠 多后端 AI 提取与智能降噪** | 统一接入 **Ollama**（本地）/ **DeepSeek** / **OpenAI 兼容** 后端；确定性噪声过滤（单字确认、非文本事件、公众号 / 系统账号）；`strict` / `balanced` / `relaxed` 提取严格度与自定义 `noise_keywords`；字符多重集无损去重（`Similarity >= 0.68`）与 DDL 提前量规则（7 天 / 3 天）；离线优先、免 `sudo` 的 V2 图片密钥推导与可选多模态识图（`vision_enabled` 默认关闭）。 |
-| **🖥️ 复古 QQ 2007 三窗工作台**<br/>`Tauri 2` · `React 19` · `TypeScript` | `Main`（1160×740）三栏主工作台、`Floating`（380×600）置顶浮窗与 `EdgePill`（148×42）边缘悬浮球实时联动；三层 **Token + Skin + Chrome Slot** 主题架构（完整 `qq-2007` 主题）；粘滞便签任务卡、KPI 条、「待办小蓝」伙伴面板；`Cmd+K` 命令面板（IME 安全）、`Cmd+Shift+T` 全局热键、`Cmd+Z` 批量撤销；只读「查看原话」回溯、图片灯箱与四页签设置中心。 |
-| **🔌 AI Agent 生态**<br/>`MCP` · `Apple 提醒事项` | 独立 `wx-todo-mcp` stdio MCP 服务器暴露 **8 个工具**，仅经 `0600` UDS 访问 Core，输出递归脱敏；可选 **Apple 提醒事项**单向同步（`reminders_enabled` 默认关闭，固定 AppleScript，零 TCP 端口）；每用户 `launchd` LaunchAgent 后台常驻（`com.wxtodostudio.core`）。 |
+| **🛡️ 本地只读微信 4.x 引擎**<br/>`Go 1.24+` · `CGO_ENABLED=0` | 纯 Go 并行 **SQLCipher 4** 解密（AES-256-CBC + HMAC-SHA512 页校验）；先复制 `.db` / `-wal` / `-shm` 到私有临时快照，再以 `mode=ro` 只读打开并强制清理；`TimeStamp` 分片时间裁剪与水位前置跳过；`zstd` 解压、`Name2Id` / `real_sender_id` 与 `chat_room.ext_buffer` 群昵称还原、`local_type=49` 引用 / 文件 / 链接 / 合并转发卡片解码；纯 Go 有界抽取 DOCX / XLSX / 文本 PDF 附件正文；每会话安全水位线，LLM 失败或取消绝不推进。 |
+| **🧠 多后端 AI 提取与智能降噪** | 统一接入 **Ollama**（本地）/ **DeepSeek** / **OpenAI 兼容** 后端；同会话已有未完成待办上下文感知（同事件步骤合并、补充进展自动追加更新而非重复建卡）；确定性噪声过滤、`strict` / `balanced` / `relaxed` 提取严格度与自定义 `noise_keywords`；字符多重集无损去重（`Similarity >= 0.68`）与 DDL 提前量规则（7 天 / 3 天）；离线优先、免 `sudo` 的 V2 图片密钥推导与可选多模态识图（`vision_enabled` 默认关闭）。 |
+| **🖥️ 复古 QQ 2007 三窗工作台**<br/>`Tauri 2` · `React 19` · `TypeScript` | `Main`（1160×740）三栏主工作台、`Floating`（380×600）置顶浮窗与 `EdgePill`（148×42）边缘悬浮球实时联动；三层 **Token + Skin + Chrome Slot** 主题架构（完整 `qq-2007` 主题）；粘滞便签任务卡、KPI 条、「待办小蓝」伙伴面板；`Cmd+K` 命令面板（IME 安全）、`Cmd+Shift+T` 全局热键、`Cmd+Z` 批量撤销；只读「查看原话」与跨会话「查聊天」全文检索、图片灯箱与四页签设置中心。 |
+| **🔌 AI Agent 生态**<br/>`MCP` · `Apple 提醒事项` | 独立 `wx-todo-mcp` stdio MCP 服务器暴露 **11 个工具**（8 个待办/状态 + 3 个只读微信聊天检索），仅经 `0600` UDS 访问 Core，输出递归脱敏；可选 **Apple 提醒事项**单向同步（`reminders_enabled` 默认关闭，固定 AppleScript，零 TCP 端口）；每用户 `launchd` LaunchAgent 后台常驻（`com.wxtodostudio.core`）。 |
 
 ---
 
@@ -82,7 +82,7 @@ flowchart LR
     WX["微信 4.x 本地数据（只读快照）"]
     CORE["core-daemon（Go · 0600 UDS）"]
     APP["Tauri 2 三窗桌面端（Main · Float · EdgePill）"]
-    MCP["wx-todo-mcp（8 工具 stdio）"]
+    MCP["wx-todo-mcp（11 工具 stdio）"]
     REM["Apple 提醒事项（可选单向）"]
     KEY["macOS Keychain（密钥与 API Key）"]
     LLM["LLM 后端（Ollama / DeepSeek / OpenAI 兼容）"]
@@ -196,6 +196,9 @@ ops/launchd/uninstall_agent.sh           # 卸载并移除 plist（保留用户�
 | `core_health` | 检查 UDS 连通性与 `core-daemon` 版本 |
 | `todo_context` | 只读回溯待办对应的微信上下文（`before` / `after` 0–20，默认 5 / 3） |
 | `todo_digest` | 生成按过期 / 今日 / 临期 / 后续 / 今日完成分组的 Markdown 简报 |
+| `chat_search` | 只读跨会话 / 单会话检索本地微信消息（关键词、群/联系人、发送人、时间窗） |
+| `chat_history` | 只读按锚点序号（`anchor_seq`）或时间窗拉取指定会话的完整对话上下文 |
+| `contact_query` | 只读查询联系人与群聊信息（支持按需返回群成员真实群昵称） |
 
 <details>
 <summary><b>MCP 客户端一键接入（Claude Code / Codex / Antigravity）</b></summary>
