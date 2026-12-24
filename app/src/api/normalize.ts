@@ -1,5 +1,8 @@
 import type {
   BulkTaskResult,
+  ChatHistoryResponse,
+  ChatSearchResponse,
+  ChatSearchResultItem,
   ContextAttachment,
   ContextCard,
   ContextCardKind,
@@ -368,6 +371,7 @@ export function normalizeConfig(rawInput: unknown): CoreConfig {
     remindersListName:
       str(pick(raw, 'reminders_list_name', 'remindersListName'), '').trim().slice(0, 64) ||
       DEFAULT_REMINDERS_LIST_NAME,
+    attachmentExtractEnabled: bool(pick(raw, 'attachment_extract_enabled', 'attachmentExtractEnabled'), true),
   };
 }
 
@@ -508,6 +512,73 @@ export function normalizeTaskContext(rawInput: unknown): TaskContextResponse {
     taskId: str(pick(raw, 'task_id', 'taskId', 'id'), ''),
     talker: str(pick(raw, 'talker', 'chat_id', 'chatId'), ''),
     talkerName: str(pick(raw, 'talker_name', 'talkerName', 'chat_name', 'chatName'), ''),
+    messages: list.map((item) => normalizeSenderContent(asRecord(item))),
+  };
+}
+
+function normalizeChatSearchResultItem(raw: Raw): ChatSearchResultItem {
+  const base = normalizeSenderContent(raw);
+  const talker = str(pick(raw, 'talker', 'talker_id', 'talkerId', 'chat_id', 'chatId', 'username'), '').trim();
+  const talkerName = str(
+    pick(raw, 'talker_name', 'talkerName', 'chat_name', 'chatName', 'session_name', 'sessionName', 'group_name', 'groupName', 'name'),
+    '',
+  ).trim();
+  const explicitGroup = pick(raw, 'is_group', 'isGroup', 'group');
+  const item: ChatSearchResultItem = {
+    talker,
+    talkerName,
+    isGroup: explicitGroup === undefined ? talker.endsWith('@chatroom') : bool(explicitGroup, false),
+    seq: base.seq,
+    time: base.time,
+    timeIso: base.timeIso,
+    sender: base.sender,
+    senderName: base.senderName,
+    isSelf: base.isSelf,
+    content: base.content,
+  };
+  if (base.msgType !== undefined) item.msgType = base.msgType;
+  if (base.appMsgType !== undefined) item.appMsgType = base.appMsgType;
+  if (base.imageId !== undefined) item.imageId = base.imageId;
+  if (base.imageAvailable !== undefined) item.imageAvailable = base.imageAvailable;
+  if (base.quote) item.quote = base.quote;
+  if (base.attachment) item.attachment = base.attachment;
+  if (base.card) item.card = base.card;
+  return item;
+}
+
+export function normalizeChatSearch(rawInput: unknown): ChatSearchResponse {
+  const raw = asRecord(rawInput);
+  const list = Array.isArray(raw.results)
+    ? raw.results
+    : Array.isArray(raw.items)
+      ? raw.items
+      : Array.isArray(rawInput)
+        ? rawInput
+        : [];
+  const results = list.map((item) => normalizeChatSearchResultItem(asRecord(item)));
+  const availableRaw = pick(raw, 'available');
+  const totalRaw = pick(raw, 'total_matched', 'totalMatched', 'total');
+  return {
+    available: availableRaw === undefined ? true : bool(availableRaw, true),
+    reason: str(pick(raw, 'reason', 'message', 'detail'), ''),
+    totalMatched: Math.max(0, Math.round(totalRaw === undefined ? results.length : num(totalRaw, results.length))),
+    truncated: bool(pick(raw, 'truncated', 'is_truncated', 'isTruncated'), false),
+    results,
+  };
+}
+
+export function normalizeChatHistory(rawInput: unknown): ChatHistoryResponse {
+  const raw = asRecord(rawInput);
+  const list = Array.isArray(raw.messages) ? raw.messages : [];
+  const talker = str(pick(raw, 'talker', 'talker_id', 'talkerId', 'chat_id', 'chatId'), '').trim();
+  const explicitGroup = pick(raw, 'is_group', 'isGroup', 'group');
+  const availableRaw = pick(raw, 'available');
+  return {
+    available: availableRaw === undefined ? true : bool(availableRaw, true),
+    reason: str(pick(raw, 'reason', 'message', 'detail'), ''),
+    talker,
+    talkerName: str(pick(raw, 'talker_name', 'talkerName', 'chat_name', 'chatName', 'name'), '').trim(),
+    isGroup: explicitGroup === undefined ? talker.endsWith('@chatroom') : bool(explicitGroup, false),
     messages: list.map((item) => normalizeSenderContent(asRecord(item))),
   };
 }

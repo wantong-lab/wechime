@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useState, type MouseEvent } from 'react';
+import { useCallback, useEffect, useRef, useState, type MouseEvent } from 'react';
 import { parseCoreError, type CoreClient } from '../../api/client';
 import type {
+  ChatHistoryResponse,
   ContextAttachment,
   ContextCard,
   ContextCardKind,
@@ -14,9 +15,11 @@ import { useAppStore } from '../../stores/appStore';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { formatContextTime } from '../../utils/format';
 
+type ContextData = TaskContextResponse | ChatHistoryResponse;
+
 type LoadState =
   | { status: 'loading'; context: null; error: null }
-  | { status: 'ready'; context: TaskContextResponse; error: null }
+  | { status: 'ready'; context: ContextData; error: null }
   | { status: 'error'; context: null; error: string };
 
 export interface CachedWechatImage {
@@ -435,10 +438,19 @@ function ContextImageAttachment({
  */
 export function TaskContextModal() {
   const task = useAppStore((state) => state.contextTask);
+  const historyTarget = useAppStore((state) => state.contextHistoryTarget);
   const closeTaskContext = useAppStore((state) => state.closeTaskContext);
   const [state, setState] = useState<LoadState>({ status: 'loading', context: null, error: null });
   const [reloadTick, setReloadTick] = useState(0);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
+  const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  const historyMode = task === null && historyTarget !== null;
+  const modeKey = task
+    ? `task:${task.id}`
+    : historyTarget
+      ? `history:${historyTarget.talker}:${historyTarget.anchorSeq ?? ''}:${historyTarget.title ?? ''}`
+      : '';
 
   const retry = useCallback(() => {
     setReloadTick((tick) => tick + 1);
@@ -446,10 +458,10 @@ export function TaskContextModal() {
 
   useEffect(() => {
     setLightbox(null);
-  }, [task?.id]);
+  }, [modeKey]);
 
   useEffect(() => {
-    if (!task) return;
+    if (!task && !historyTarget) return;
     const onKey = (event: globalThis.KeyboardEvent): void => {
       if (event.key !== 'Escape') return;
       if (event.isComposing || event.keyCode === 229) return;
@@ -463,15 +475,22 @@ export function TaskContextModal() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [task, lightbox, closeTaskContext]);
+  }, [task, historyTarget, lightbox, closeTaskContext]);
 
   useEffect(() => {
-    if (!task) return;
+    if (!task && !historyTarget) return;
     let cancelled = false;
     setState({ status: 'loading', context: null, error: null });
     const client = getActiveProvider().client;
-    client
-      .getTaskContext(task.id, { before: 5, after: 3 })
+    const request: Promise<ContextData> = task
+      ? client.getTaskContext(task.id, { before: 5, after: 3 })
+      : client.getChatHistory({
+          talker: historyTarget!.talker,
+          anchorSeq: historyTarget!.anchorSeq,
+          before: 8,
+          after: 8,
+        });
+    request
       .then((context) => {
         if (!cancelled) setState({ status: 'ready', context, error: null });
       })
@@ -483,9 +502,24 @@ export function TaskContextModal() {
     return () => {
       cancelled = true;
     };
-  }, [task, reloadTick]);
+  }, [task, historyTarget, reloadTick]);
 
-  if (!task) return null;
+  // Bring the anchored message into view once a history/task transcript loads.
+  useEffect(() => {
+    if (state.status !== 'ready') return;
+    const container = bodyRef.current;
+    if (!container) return;
+    const anchor = container.querySelector<HTMLElement>('.qq-chat-msg.is-anchor');
+    if (anchor && typeof anchor.scrollIntoView === 'function') {
+      try {
+        anchor.scrollIntoView({ block: 'center' });
+      } catch {
+        // non-layout test environments may not implement scrollIntoView options
+      }
+    }
+  }, [state]);
+
+  if (!task && !historyTarget) return null;
 
   const closeOnBackdrop = (event: MouseEvent<HTMLDivElement>): void => {
     if (event.target === event.currentTarget) closeTaskContext();
@@ -493,8 +527,13 @@ export function TaskContextModal() {
 
   const context = state.status === 'ready' ? state.context : null;
   const messages = context?.messages ?? [];
-  const talkerName = context?.talkerName || task.chatName || '微信会话';
-  const talker = context?.talker ?? '';
+  const talkerName = context?.talkerName || historyTarget?.talkerName || task?.chatName || '微信会话';
+  const talker = context?.talker ?? historyTarget?.talker ?? '';
+  const historyTitle = historyTarget?.title?.trim() || '聊天记录上下文';
+  const infoTitle = task ? task.title : historyTitle;
+  const headerTitle = task ? `查看原话 · ${talkerName}` : `${historyTitle} · ${talkerName}`;
+  const anchorFallbackSeq =
+    historyMode && historyTarget?.anchorSeq !== undefined ? historyTarget.anchorSeq : null;
 
   return (
     <>
@@ -510,7 +549,7 @@ export function TaskContextModal() {
             <span className="qq-context-modal__title-icon" aria-hidden="true">
               <Glyph name="chat" size={15} />
             </span>
-            <span className="qq-context-modal__title">查看原话 · {talkerName}</span>
+            <span className="qq-context-modal__title">{headerTitle}</span>
             <button
               type="button"
               className="qq-context-modal__close"
@@ -523,20 +562,31 @@ export function TaskContextModal() {
           </header>
 
           <div className="qq-context-modal__info">
-            <div className="qq-context-modal__task-title" title={task.title}>
-              {task.title}
+            <div className="qq-context-modal__task-title" title={infoTitle}>
+              {infoTitle}
             </div>
             <div className="qq-context-modal__meta">
               <span className="qq-context-modal__readonly" title="只读查看：不会修改微信数据，也不会发送任何消息">
                 <Glyph name="shield" size={11} />
                 只读记录
               </span>
-              {task.platform !== 'wechat' ? <span className="qq-context-modal__source">手动创建待办</span> : null}
-              {task.senderName ? <span className="qq-context-modal__sender">发送者：{task.senderName}</span> : null}
+              {task ? (
+                <>
+                  {task.platform !== 'wechat' ? <span className="qq-context-modal__source">手动创建待办</span> : null}
+                  {task.senderName ? <span className="qq-context-modal__sender">发送者：{task.senderName}</span> : null}
+                </>
+              ) : (
+                <>
+                  <span className="qq-context-modal__source">{historyTarget?.talkerName || talkerName}</span>
+                  {historyTarget?.anchorSeq !== undefined ? (
+                    <span className="qq-context-modal__sender">定位消息 #{historyTarget.anchorSeq}</span>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
 
-          <div className="qq-context-modal__body">
+          <div className="qq-context-modal__body" ref={bodyRef}>
             {state.status === 'loading' ? (
               <div className="qq-context-state" role="status" aria-live="polite">
                 <Glyph name="sync" size={22} className="qq-spin" />
@@ -579,6 +629,8 @@ export function TaskContextModal() {
               <ol className="qq-chat-log" aria-label="微信聊天记录">
                 {messages.map((message, index) => {
                   const self = message.isSelf;
+                  const isAnchor =
+                    message.isAnchor || (anchorFallbackSeq !== null && message.seq === anchorFallbackSeq);
                   const displayName = self ? '我' : message.senderName || message.sender || '未知成员';
                   const isImage = message.msgType === 3;
                   const quote =
@@ -605,7 +657,7 @@ export function TaskContextModal() {
                   const showBody = bodyText.trim() !== '';
                   const msgClass = [
                     'qq-chat-msg',
-                    message.isAnchor ? 'is-anchor' : '',
+                    isAnchor ? 'is-anchor' : '',
                     self ? 'is-self' : '',
                     isImage ? 'is-image' : '',
                     quote ? 'is-quote' : '',
@@ -618,7 +670,7 @@ export function TaskContextModal() {
                     <li
                       key={`${message.seq}-${index}`}
                       className={msgClass}
-                      data-anchor={message.isAnchor ? 'true' : 'false'}
+                      data-anchor={isAnchor ? 'true' : 'false'}
                       data-self={self ? 'true' : 'false'}
                       data-seq={message.seq}
                       data-msg-type={message.msgType ?? ''}
@@ -626,7 +678,7 @@ export function TaskContextModal() {
                     >
                       <div className="qq-chat-msg__head">
                         <span className="qq-chat-msg__sender">{displayName}</span> <span className="qq-chat-msg__time">{formatContextTime(message)}</span>
-                        {message.isAnchor ? (
+                        {isAnchor ? (
                           <>
                             {' '}
                             <span className="qq-chat-msg__badge">命中原话</span>

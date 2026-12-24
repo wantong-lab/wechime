@@ -45,6 +45,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   const setSearchQuery = useAppStore((state) => state.setSearchQuery);
   const createTask = useAppStore((state) => state.createTask);
   const openTaskContext = useAppStore((state) => state.openTaskContext);
+  const openChatSearch = useAppStore((state) => state.openChatSearch);
   const copyDailyDigest = useAppStore((state) => state.copyDailyDigest);
 
   const [query, setQuery] = useState('');
@@ -186,6 +187,17 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
           focusComposer();
         },
       },
+      {
+        key: 'act:chatsearch',
+        label: '检索微信聊天记录（查聊天）',
+        hint: '只读检索本地已解密的微信聊天记录并查看上下文',
+        icon: 'search',
+        keywords: 'chatsearch 查聊天 检索 搜索 聊天记录 上下文 历史 wechat chat',
+        run: () => {
+          onClose();
+          openChatSearch();
+        },
+      },
     ];
 
     // For non-empty queries the quick-create option is the explicit
@@ -199,7 +211,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       out.push(makeCreateItem(trimmed, 'create:query', '快速新建'));
     }
     return out;
-  }, [query, tasks, syncing, onClose, createTask, focusComposer, runSync, setActiveView, toggleFloat, togglePill, copyDailyDigest]);
+  }, [query, tasks, syncing, onClose, createTask, focusComposer, runSync, setActiveView, toggleFloat, togglePill, copyDailyDigest, openChatSearch]);
 
   const safeActive = items.length === 0 ? -1 : Math.max(0, Math.min(activeIndex, items.length - 1));
 

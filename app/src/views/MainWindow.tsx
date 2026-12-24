@@ -5,6 +5,7 @@ import type { BuddyMood, BuddyQuickAction, ToolbarAction, ToolbarActionId } from
 import { useClock } from '../components/common/useClock';
 import { ToastStack } from '../components/common/ToastStack';
 import { CommandPalette } from '../components/command/CommandPalette';
+import { ChatSearchModal } from '../components/chat/ChatSearchModal';
 import { TaskContextModal } from '../components/context/TaskContextModal';
 import { TaskWorkspace } from '../components/workspace/TaskWorkspace';
 import { SettingsTab } from '../components/workspace/SettingsTab';
@@ -64,6 +65,7 @@ export function MainWindow() {
   const hostStatus = useAppStore((state) => state.hostStatus);
   const floatVisible = useAppStore((state) => state.floatVisible);
   const pillVisible = useAppStore((state) => state.pillVisible);
+  const chatSearchOpen = useAppStore((state) => state.chatSearchOpen);
 
   const setActiveView = useAppStore((state) => state.setActiveView);
   const openSettings = useAppStore((state) => state.openSettings);
@@ -300,6 +302,7 @@ export function MainWindow() {
 
       <ToastStack />
       <TaskContextModal />
+      {chatSearchOpen ? <ChatSearchModal /> : null}
       {paletteOpen ? <CommandPalette onClose={() => setPaletteOpen(false)} /> : null}
     </div>
   );

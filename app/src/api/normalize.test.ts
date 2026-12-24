@@ -212,6 +212,7 @@ describe('normalizeConfig', () => {
       visionMaxImagesPerSync: 6,
       remindersEnabled: false,
       remindersListName: '微信待办',
+      attachmentExtractEnabled: true,
     });
     expect('apiKey' in config).toBe(false);
   });
@@ -635,6 +636,7 @@ describe('other normalizers', () => {
       visionMaxImagesPerSync: 6,
       remindersEnabled: false,
       remindersListName: '微信待办',
+      attachmentExtractEnabled: true,
     });
 
     const ws = normalizeWechatStatus({

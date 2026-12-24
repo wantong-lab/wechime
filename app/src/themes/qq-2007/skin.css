@@ -7089,3 +7089,436 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   font-weight: 700;
   box-shadow: inset 0 1px 0 #ffffff, 0 1px 2px rgba(24, 72, 132, 0.12);
 }
+
+
+/* ==========================================================================
+   v1.5 — Read-only「查聊天」search modal + attachment extraction toggle
+   ========================================================================== */
+
+.qq-btn--chatsearch {
+  flex-shrink: 0;
+}
+
+.qq-attachment-box {
+  margin-top: 7px;
+  background: #f7fbff;
+}
+
+.qq-attachment-box .qq-extract-box__label {
+  flex: 1 1 240px;
+}
+
+.qq-attachment-box .qq-form-hint {
+  overflow-wrap: anywhere;
+}
+
+.qq-attachment-box .qq-inline-switch {
+  flex-shrink: 0;
+}
+
+.qq-chatsearch-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 87;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 18px;
+  background: rgba(8, 28, 62, 0.42);
+  backdrop-filter: blur(1.5px);
+}
+
+.qq-chatsearch-modal {
+  width: min(580px, 100%);
+  height: min(560px, calc(100vh - 36px));
+  display: flex;
+  flex-direction: column;
+  border-radius: 7px;
+  border: 1px solid #174c9d;
+  background: #fcfeff;
+  box-shadow: var(--qq-shadow-window);
+  overflow: hidden;
+  animation: qq-modal-in 0.14s ease-out;
+}
+
+.qq-chatsearch__titlebar {
+  height: 30px;
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 6px 0 9px;
+  background: var(--qq-grad-titlebar);
+  border-bottom: 1px solid #164793;
+  color: #ffffff;
+  text-shadow: 0 1px 1px rgba(6, 26, 64, 0.55);
+}
+
+.qq-chatsearch__title-icon {
+  display: grid;
+  place-items: center;
+  flex-shrink: 0;
+}
+
+.qq-chatsearch__title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.2px;
+}
+
+.qq-chatsearch__safe-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid rgba(134, 222, 160, 0.65);
+  background: rgba(24, 104, 58, 0.55);
+  color: #eafff1;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 16px;
+  white-space: nowrap;
+  text-shadow: none;
+}
+
+.qq-chatsearch__filters {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #cfe2f7;
+  background: linear-gradient(180deg, #f8fbff 0%, #e9f4ff 100%);
+  box-shadow: inset 0 1px 0 #ffffff;
+}
+
+.qq-chatsearch__filter-row {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.qq-chatsearch__field {
+  flex: 1 1 150px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.qq-chatsearch__field--keyword {
+  flex: 1.4 1 180px;
+}
+
+.qq-chatsearch__field-label {
+  font-size: 10px;
+  font-weight: 700;
+  line-height: 1.2;
+  color: #3e6594;
+}
+
+.qq-chatsearch__input {
+  height: 27px;
+  min-width: 0;
+  padding: 0 7px;
+  font-size: 12px;
+}
+
+.qq-chatsearch__submit {
+  flex-shrink: 0;
+  height: 27px;
+  padding: 0 10px;
+  gap: 4px;
+}
+
+.qq-chatsearch__ranges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.qq-chatsearch__range-label {
+  margin-right: 1px;
+  font-size: 10px;
+  font-weight: 700;
+  color: #55789f;
+  white-space: nowrap;
+}
+
+.qq-chatsearch__pill {
+  height: 22px;
+  padding: 0 8px;
+  border-radius: 11px;
+  border: 1px solid #a9c8ea;
+  background: linear-gradient(180deg, #ffffff 0%, #eaf3ff 100%);
+  box-shadow: inset 0 1px 0 #ffffff;
+  color: #245a9a;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 20px;
+  white-space: nowrap;
+  cursor: pointer;
+  transition: background var(--qq-t-fast) ease, border-color var(--qq-t-fast) ease, color var(--qq-t-fast) ease;
+}
+
+.qq-chatsearch__pill:hover {
+  border-color: #6fa4e2;
+  color: #164478;
+}
+
+.qq-chatsearch__pill.is-active {
+  border-color: #1856ae;
+  background: linear-gradient(180deg, #5aa0f2 0%, #2d76d6 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 1px 1px rgba(20, 60, 110, 0.2);
+  text-shadow: 0 1px 1px rgba(8, 34, 78, 0.45);
+}
+
+.qq-chatsearch__pill:focus-visible,
+.qq-chatsearch__submit:focus-visible,
+.qq-chatsearch-item__ctx:focus-visible {
+  outline: 2px solid #3584e6;
+  outline-offset: 1px;
+}
+
+.qq-chatsearch__body {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 8px 10px 10px;
+  background: linear-gradient(180deg, #fbfdff 0%, #f3f9ff 100%);
+}
+
+.qq-chatsearch-state {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 180px;
+  padding: 16px 12px;
+  text-align: center;
+  color: #54769b;
+  font-size: 12px;
+}
+
+.qq-chatsearch-state--error {
+  color: #a9263a;
+}
+
+.qq-chatsearch-state__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #1c4478;
+  overflow-wrap: anywhere;
+}
+
+.qq-chatsearch-state--error .qq-chatsearch-state__title {
+  color: #a9263a;
+}
+
+.qq-chatsearch-state__hint {
+  margin: 0;
+  max-width: 400px;
+  font-size: 11px;
+  line-height: 1.5;
+  color: #6b89ab;
+  overflow-wrap: anywhere;
+}
+
+.qq-chatsearch__summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 2px 8px;
+  margin: 0 1px 6px;
+  font-size: 10.5px;
+  font-weight: 600;
+  color: #55789f;
+}
+
+.qq-chatsearch__summary-truncated {
+  color: #9a6a12;
+}
+
+.qq-chatsearch__list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.qq-chatsearch-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px solid #cfe2f7;
+  background: #ffffff;
+  box-shadow: 0 1px 1px rgba(20, 60, 110, 0.05);
+}
+
+.qq-chatsearch-item:hover {
+  border-color: #a9c8ea;
+}
+
+.qq-chatsearch-item__head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 5px;
+  font-size: 11px;
+  line-height: 1.3;
+  color: #1f63c4;
+}
+
+.qq-chatsearch-item__kind {
+  flex-shrink: 0;
+  padding: 0 4px;
+  border-radius: 3px;
+  border: 1px solid #a9c8e8;
+  background: #eef6ff;
+  color: #1d5ba8;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 15px;
+  white-space: nowrap;
+}
+
+.qq-chatsearch-item__talker {
+  font-weight: 700;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.qq-chatsearch-item__sep {
+  color: #7fa2c8;
+  flex-shrink: 0;
+}
+
+.qq-chatsearch-item__sender {
+  color: #35618f;
+  font-weight: 600;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.qq-chatsearch-item__time {
+  font-family: var(--qq-font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  color: #4b78b4;
+  white-space: nowrap;
+}
+
+.qq-chatsearch-item__ctx {
+  margin-left: auto;
+  flex-shrink: 0;
+  height: 22px;
+  padding: 0 6px;
+  gap: 3px;
+}
+
+.qq-chatsearch-item__content {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #183a63;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.qq-chatsearch-mark {
+  padding: 0 1px;
+  border-radius: 2px;
+  background: #fff1a8;
+  color: inherit;
+}
+
+.qq-chatsearch-item__badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 3px;
+}
+
+.qq-chatsearch-badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  padding: 0 5px;
+  border-radius: 3px;
+  border: 1px solid #c4dcf4;
+  background: #f4f9ff;
+  color: #2c5c96;
+  font-size: 9.5px;
+  font-weight: 700;
+  line-height: 16px;
+}
+
+.qq-chatsearch-badge--image {
+  border-color: #b7d4b8;
+  background: #eefaf0;
+  color: #1c7a42;
+}
+
+.qq-chatsearch-badge--quote {
+  border-color: #d2c4ee;
+  background: #f5f1ff;
+  color: #5a3d9c;
+}
+
+.qq-chatsearch-badge--file {
+  border-color: #e2c98f;
+  background: #fff8e8;
+  color: #7a560d;
+}
+
+.qq-chatsearch-badge--card {
+  border-color: #b6d8e8;
+  background: #edf8fd;
+  color: #1e6182;
+}
+
+.qq-chatsearch__foot {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 5px 9px;
+  border-top: 1px solid #cfe2f7;
+  background: linear-gradient(180deg, #eef6ff 0%, #dcebff 100%);
+  font-size: 10px;
+  color: #4f7096;
+}
+
+.qq-chatsearch__foot-safe {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  font-weight: 600;
+  line-height: 1.4;
+  color: #1c7a42;
+  overflow-wrap: anywhere;
+}
