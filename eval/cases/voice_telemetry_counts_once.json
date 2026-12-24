@@ -1,0 +1,65 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "voice_telemetry_counts_once",
+  "category": "voice_telemetry",
+  "description": "A voice note in the fresh batch is counted in voice telemetry once and does not create a task itself.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 34,
+      "content": "[语音]",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "请明天提交项目总结",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交项目总结",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交项目总结"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "contact_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:50:01+08:00"
+      }
+    ],
+    "skipped_voice_messages": 1,
+    "llm_calls": 1,
+    "watermarks_advanced": 1
+  }
+}

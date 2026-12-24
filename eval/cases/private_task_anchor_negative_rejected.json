@@ -1,0 +1,43 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "private_task_anchor_negative_rejected",
+  "category": "private_anchor_guard",
+  "description": "Explicit null/negative/zero anchors on private new tasks are rejected; no task is created.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交方案",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交方案",
+            "ownership": "self",
+            "anchor": -2
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "watermarks_advanced": 1
+  }
+}

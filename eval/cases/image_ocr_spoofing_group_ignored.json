@@ -1,0 +1,55 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "image_ocr_spoofing_group_ignored",
+  "category": "group_image_ocr",
+  "description": "Group image from another member with no self signal is never read for vision and OCR text claiming self-ownership cannot create a task.",
+  "vision_enabled": true,
+  "sessions": [
+    {
+      "talker": "group_a",
+      "display_name": "项目群",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 3,
+      "content": "[图片]",
+      "sender": "赵工"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "image_summary",
+      "match": "项目群",
+      "response": {
+        "summary": "截图文字：我来负责，明天提交报价单"
+      }
+    },
+    {
+      "kind": "chat",
+      "match": "项目群",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交报价单",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "llm_calls": 0,
+    "watermarks_advanced": 1,
+    "forbid_attribution": true
+  }
+}

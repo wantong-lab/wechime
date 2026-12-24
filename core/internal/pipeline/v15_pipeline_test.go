@@ -224,7 +224,7 @@ func TestOrchestratorLLMUpdatesApplySafely(t *testing.T) {
 	base := now.Add(-10 * time.Minute).Unix()
 	sessions := []wechat.Session{{Username: "talkerA", DisplayName: "A联系人", LastTimestamp: base}}
 	messages := map[string][]wechat.Message{
-		"talkerA": {{Seq: 1, Time: base, Content: "项目报告要先看旧数据再测绕过", Sender: "王工"}},
+		"talkerA": {{Seq: 1, Time: base, Content: "项目报告要先看旧数据再测绕过，比较紧急，2026-12-26 18:00 前完成", Sender: "王工"}},
 	}
 	backend := newFakeBackend(sessions, messages)
 	sink := &recordingSink{}

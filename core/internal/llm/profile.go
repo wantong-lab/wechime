@@ -1,0 +1,114 @@
+package llm
+
+import "strings"
+
+// ContextProfile bounds digest rendering, prompt context and generation for
+// one backend family. Wide profiles are used for cloud OpenAI-compatible /
+// DeepSeek endpoints; the conservative profile preserves the local Ollama
+// context budget.
+type ContextProfile struct {
+	Backend              string `json:"-"`
+	MaxLines             int    `json:"max_lines"`
+	MaxRunes             int    `json:"max_runes"`
+	MaxLineRunes         int    `json:"max_line_runes"`
+	PreWatermarkLines    int    `json:"pre_watermark_lines"`
+	MaxSessionOpenTasks  int    `json:"max_session_open_tasks"`
+	DetailPreviewRunes   int    `json:"detail_preview_runes"`
+	MaxPromptDigestRunes int    `json:"max_prompt_digest_runes"`
+	MaxOutputTokens      int    `json:"max_output_tokens"`
+}
+
+// Canonical backend names shared with config and llm client normalization.
+const (
+	BackendOllama           = "ollama"
+	BackendDeepSeek         = "deepseek"
+	BackendOpenAICompatible = "openai_compatible"
+)
+
+// Ollama extraction options are frozen for local models.
+const (
+	OllamaNumPredict = 512
+	OllamaNumCtx     = 4096
+)
+
+// ConservativeContextProfile is the local Ollama budget (also the zero-value
+// fallback so callers that omit a profile keep the frozen 24/3200/240 limits).
+func ConservativeContextProfile() ContextProfile {
+	return ContextProfile{
+		Backend:              BackendOllama,
+		MaxLines:             24,
+		MaxRunes:             3200,
+		MaxLineRunes:         240,
+		PreWatermarkLines:    4,
+		MaxSessionOpenTasks:  8,
+		DetailPreviewRunes:   120,
+		MaxPromptDigestRunes: 6000,
+		MaxOutputTokens:      OllamaNumPredict,
+	}
+}
+
+// WideContextProfile is the cloud OpenAI-compatible / DeepSeek budget.
+func WideContextProfile(backend string) ContextProfile {
+	return ContextProfile{
+		Backend:              backend,
+		MaxLines:             80,
+		MaxRunes:             16000,
+		MaxLineRunes:         600,
+		PreWatermarkLines:    12,
+		MaxSessionOpenTasks:  20,
+		DetailPreviewRunes:   300,
+		MaxPromptDigestRunes: 24000,
+		MaxOutputTokens:      4096,
+	}
+}
+
+// ContextProfileFor returns the canonical profile for backend (lowercase/trim
+// normalized). openai_compatible and deepseek map to the wide profile; ollama
+// and unknown/empty values map to the conservative profile.
+func ContextProfileFor(backend string) ContextProfile {
+	b := strings.ToLower(strings.TrimSpace(backend))
+	switch b {
+	case BackendOpenAICompatible, BackendDeepSeek:
+		return WideContextProfile(b)
+	case BackendOllama, "", "local_ollama":
+		return ConservativeContextProfile()
+	default:
+		return ConservativeContextProfile()
+	}
+}
+
+// EffectiveContextProfile fills any zero-valued fields of p from the
+// conservative profile and returns a consistent profile.
+func EffectiveContextProfile(p ContextProfile) ContextProfile {
+	def := ConservativeContextProfile()
+	if strings.TrimSpace(p.Backend) == "" {
+		p.Backend = def.Backend
+	} else {
+		p.Backend = strings.ToLower(strings.TrimSpace(p.Backend))
+	}
+	if p.MaxLines <= 0 {
+		p.MaxLines = def.MaxLines
+	}
+	if p.MaxRunes <= 0 {
+		p.MaxRunes = def.MaxRunes
+	}
+	if p.MaxLineRunes <= 0 {
+		p.MaxLineRunes = def.MaxLineRunes
+	}
+	if p.PreWatermarkLines <= 0 {
+		p.PreWatermarkLines = def.PreWatermarkLines
+	}
+	if p.MaxSessionOpenTasks <= 0 {
+		p.MaxSessionOpenTasks = def.MaxSessionOpenTasks
+	}
+	if p.DetailPreviewRunes <= 0 {
+		p.DetailPreviewRunes = def.DetailPreviewRunes
+	}
+	if p.MaxPromptDigestRunes <= 0 {
+		p.MaxPromptDigestRunes = def.MaxPromptDigestRunes
+	}
+	if p.MaxOutputTokens <= 0 {
+		p.MaxOutputTokens = def.MaxOutputTokens
+	}
+	return p
+}

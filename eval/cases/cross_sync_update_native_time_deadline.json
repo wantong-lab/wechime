@@ -1,0 +1,90 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "cross_sync_update_native_time_deadline",
+  "category": "private_update_guard",
+  "description": "Update anchored on a native Day-2 line with new time and urgency evidence applies deadline and priority with correct calendar resolution.",
+  "lookback_hours": 72,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:00:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "明天下午三点交合同",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:00:00+08:00",
+      "content": "明天上午我处理，比较紧急",
+      "sender": "联系人甲"
+    }
+  ],
+  "pre_watermark": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "明天下午三点交合同",
+      "sender": "联系人甲"
+    }
+  ],
+  "watermarks": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00"
+    }
+  ],
+  "seed_tasks": [
+    {
+      "title": "提交合同",
+      "detail": "旧",
+      "deadline": "2026-12-26 18:00",
+      "source_talker": "contact_a",
+      "source_talker_name": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [],
+        "updates": [
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "改到次日上午优先处理",
+            "deadline": "明天上午",
+            "priority": "high",
+            "anchor": 2
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "updates": [
+      {
+        "seed": 0,
+        "append_contains": [
+          "改到次日上午优先处理"
+        ],
+        "deadline_date": "2026-12-24",
+        "deadline_time_empty": true,
+        "priority": "high",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:00:00+08:00"
+      }
+    ]
+  }
+}

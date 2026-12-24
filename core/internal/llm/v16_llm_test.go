@@ -108,10 +108,11 @@ func TestV16ParseEvidenceFieldsAndNormalization(t *testing.T) {
 	if len(t0.Support) != 2 || t0.Support[0] != 3 || t0.Support[1] != 4 {
 		t.Fatalf("task support normalized = %v", t0.Support)
 	}
-	if resp.Tasks[1].Ownership != "" || resp.Tasks[1].Anchor != 0 {
-		t.Fatalf("invalid evidence not cleared: %+v", resp.Tasks[1])
+	if resp.Tasks[1].Ownership != "" || resp.Tasks[1].Anchor != -2 || !resp.Tasks[1].AnchorSet || !resp.Tasks[1].AnchorInvalid {
+		t.Fatalf("invalid negative anchor not preserved/marked: %+v", resp.Tasks[1])
 	}
-	if len(resp.Updates) != 2 || resp.Updates[0].Anchor != 7 || resp.Updates[1].Anchor != 0 {
+	if len(resp.Updates) != 2 || resp.Updates[0].Anchor != 7 || resp.Updates[1].Anchor != -1 ||
+		!resp.Updates[1].AnchorSet || !resp.Updates[1].AnchorInvalid {
 		t.Fatalf("updates = %+v", resp.Updates)
 	}
 	// Legacy payload without evidence fields stays compatible.
@@ -119,8 +120,27 @@ func TestV16ParseEvidenceFieldsAndNormalization(t *testing.T) {
 	if err != nil || len(legacy.Tasks) != 1 || legacy.Tasks[0].Ownership != "" || legacy.Tasks[0].Anchor != 0 || len(legacy.Tasks[0].Support) != 0 {
 		t.Fatalf("legacy parse = %+v %v", legacy, err)
 	}
+	if legacy.Tasks[0].AnchorSet || legacy.Tasks[0].AnchorInvalid {
+		t.Fatalf("omitted legacy anchor must be truly omitted: %+v", legacy.Tasks[0])
+	}
 	if len(legacy.Updates) != 1 || legacy.Updates[0].Anchor != 0 {
 		t.Fatalf("legacy update = %+v", legacy.Updates)
+	}
+	if legacy.Updates[0].AnchorSet || legacy.Updates[0].AnchorInvalid {
+		t.Fatalf("omitted legacy update anchor must be truly omitted: %+v", legacy.Updates[0])
+	}
+	// Explicit 0 / null anchors are marked invalid instead of silently omitted.
+	for _, raw := range []string{
+		`{"tasks":[{"title":"零锚点","anchor":0}]}`,
+		`{"tasks":[{"title":"空锚点","anchor":null}]}`,
+	} {
+		parsed, perr := ParseExtractResponse(raw)
+		if perr != nil || len(parsed.Tasks) != 1 {
+			t.Fatalf("parse explicit anchor %s: %+v %v", raw, parsed, perr)
+		}
+		if !parsed.Tasks[0].AnchorSet || !parsed.Tasks[0].AnchorInvalid {
+			t.Fatalf("explicit anchor %s not marked invalid: %+v", raw, parsed.Tasks[0])
+		}
 	}
 }
 

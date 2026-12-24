@@ -1,0 +1,61 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "rescan",
+  "id": "rescan_gap_preserves_watermark",
+  "category": "rescan_gap",
+  "description": "Rescan must not advance an existing watermark across a small gap even when far fewer than 200 messages are involved.",
+  "lookback_hours": 3,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T07:11:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T06:59:00+08:00",
+      "content": "旧消息内容",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T06:59:30+08:00",
+      "content": "间隙消息不应跳过",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 3,
+      "time": "2026-12-23T07:10:00+08:00",
+      "content": "请提交整改报告",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 4,
+      "time": "2026-12-23T07:11:00+08:00",
+      "content": "补充说明材料",
+      "sender": "联系人甲"
+    }
+  ],
+  "watermarks": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T06:59:00+08:00"
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "sessions_scanned": 1,
+    "sessions_failed": 0,
+    "watermarks_advanced": 0,
+    "watermarks_unchanged": [
+      "contact_a"
+    ]
+  }
+}

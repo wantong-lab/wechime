@@ -25,7 +25,7 @@ import (
 	"wx-todo-studio/core/internal/wechat"
 )
 
-const version = "1.7.0"
+const version = "1.8.0"
 
 type managerConfigProvider struct {
 	m *config.Manager

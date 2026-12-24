@@ -1,0 +1,60 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "private_update_anchor_omitted_multi_rejected",
+  "category": "private_update_guard",
+  "description": "Omitted private update anchor is rejected when the batch has multiple visible native actionable lines.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:01+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交方案",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "另外后天提交预算表",
+      "sender": "联系人甲"
+    }
+  ],
+  "seed_tasks": [
+    {
+      "title": "提交方案",
+      "detail": "旧",
+      "source_talker": "contact_a",
+      "source_talker_name": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [],
+        "updates": [
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "不应写入"
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "unchanged_seeds": [
+      0
+    ],
+    "watermarks_advanced": 1
+  }
+}

@@ -1,0 +1,69 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "group_at_other_self_claim_supported",
+  "category": "group_own",
+  "description": "Group @other request followed by an explicit self-claim is anchored on the self-claim native line, not the others-mention line.",
+  "sessions": [
+    {
+      "talker": "group_a",
+      "display_name": "项目群",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请明天提交报价单 @成员乙",
+      "sender": "赵工",
+      "has_other_mention": true,
+      "at_others": "成员乙"
+    },
+    {
+      "talker": "group_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "我来处理报价单",
+      "is_self": true
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群",
+      "response": {
+        "tasks": [
+          {
+            "title": "处理报价单",
+            "detail": "按群内请求处理",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 2,
+            "support": [
+              1
+            ]
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "处理报价单"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "group_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:50:01+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

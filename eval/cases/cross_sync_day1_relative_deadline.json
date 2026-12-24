@@ -1,0 +1,83 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "cross_sync_day1_relative_deadline",
+  "category": "cross_sync_prewatermark",
+  "description": "Day-1 [前文] states a relative deadline; Day-2 native line only commits. Deadline resolves on Day-1 calendar while source anchor stays the Day-2 native line.",
+  "lookback_hours": 72,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:00:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "明天下午三点前把合同发我",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:00:00+08:00",
+      "content": "好的，我来处理",
+      "sender": "联系人甲"
+    }
+  ],
+  "pre_watermark": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "明天下午三点前把合同发我",
+      "sender": "联系人甲",
+      "is_self": true
+    }
+  ],
+  "watermarks": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交合同",
+            "detail": "按前文约定在今天下午三点前发出",
+            "deadline": "明天 15:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 2,
+            "reason": "基于前文约定"
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交合同"
+        ],
+        "deadline_date": "2026-12-23",
+        "deadline_time": "15:00",
+        "source_talker": "contact_a",
+        "source_seq": 2,
+        "source_time": "2026-12-23T09:00:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

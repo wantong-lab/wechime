@@ -83,10 +83,10 @@ func TestOrchestratorNoiseKeywordsAndStrictness(t *testing.T) {
 	}
 	ext := &fakeExtractor{reply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
 		return []llm.TaskSuggestion{
-			{Title: "提交项目报告", Detail: "明天", Deadline: "2026-12-24", Priority: "high"},
-			{Title: "拼多多砍价 AD 优惠券", Detail: "", Deadline: "", Priority: "normal"},
-			{Title: "ad 推广任务", Detail: "", Deadline: "", Priority: "low"},
-			{Title: "考试报名", Detail: "周五", Deadline: "2026-12-25", Priority: "normal"},
+			{Title: "提交项目报告", Detail: "明天", Deadline: "2026-12-24", Priority: "high", Ownership: "self", Anchor: 1},
+			{Title: "拼多多砍价 AD 优惠券", Detail: "", Deadline: "", Priority: "normal", Ownership: "self", Anchor: 1},
+			{Title: "ad 推广任务", Detail: "", Deadline: "", Priority: "low", Ownership: "self", Anchor: 1},
+			{Title: "考试报名", Detail: "周五", Deadline: "2026-12-25", Priority: "normal", Ownership: "self", Anchor: 2},
 		}, nil
 	}}
 	cfg := config.Default()

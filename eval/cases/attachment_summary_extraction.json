@@ -1,0 +1,74 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "attachment_summary_extraction",
+  "category": "attachment",
+  "description": "A DOCX attachment summary is extracted, scrubbed and rendered into the digest; the task anchors on the file message.",
+  "attachment_extract_enabled": true,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "type": 49,
+      "app_msg_type": 6,
+      "content": "[文件] 合同修订说明.docx",
+      "sender": "联系人甲",
+      "attachment": {
+        "file_name": "合同修订说明.docx",
+        "file_ext": "docx"
+      }
+    }
+  ],
+  "attachment_files": [
+    {
+      "name": "合同修订说明.docx",
+      "content": "请于明天下午五点前提交盖章版合同，逾期视为放弃。"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "附件正文摘要",
+        "盖章版合同"
+      ],
+      "response": {
+        "tasks": [
+          {
+            "title": "提交盖章版合同",
+            "detail": "按附件说明明天下午五点前提交",
+            "deadline": "2026-12-24 17:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "盖章版合同"
+        ],
+        "deadline_date": "2026-12-24",
+        "deadline_time": "17:00",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "llm_calls": 1
+  }
+}

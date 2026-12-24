@@ -1,0 +1,406 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "prompt_wide_450rune_50lines",
+  "category": "wide_profile",
+  "description": "Wide openai_compatible profile keeps a 450-rune message intact and fits a 50-line actionable thread in a single extraction batch.",
+  "llm_backend": "openai_compatible",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:49+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "长消息起点甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲甲长消息终点",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:50:01+08:00",
+      "content": "第02行标记：请明天提交材料02",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 3,
+      "time": "2026-12-23T09:50:02+08:00",
+      "content": "第03行标记：请明天提交材料03",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 4,
+      "time": "2026-12-23T09:50:03+08:00",
+      "content": "第04行标记：请明天提交材料04",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 5,
+      "time": "2026-12-23T09:50:04+08:00",
+      "content": "第05行标记：请明天提交材料05",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 6,
+      "time": "2026-12-23T09:50:05+08:00",
+      "content": "第06行标记：请明天提交材料06",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 7,
+      "time": "2026-12-23T09:50:06+08:00",
+      "content": "第07行标记：请明天提交材料07",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 8,
+      "time": "2026-12-23T09:50:07+08:00",
+      "content": "第08行标记：请明天提交材料08",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 9,
+      "time": "2026-12-23T09:50:08+08:00",
+      "content": "第09行标记：请明天提交材料09",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 10,
+      "time": "2026-12-23T09:50:09+08:00",
+      "content": "第10行标记：请明天提交材料10",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 11,
+      "time": "2026-12-23T09:50:10+08:00",
+      "content": "第11行标记：请明天提交材料11",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 12,
+      "time": "2026-12-23T09:50:11+08:00",
+      "content": "第12行标记：请明天提交材料12",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 13,
+      "time": "2026-12-23T09:50:12+08:00",
+      "content": "第13行标记：请明天提交材料13",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 14,
+      "time": "2026-12-23T09:50:13+08:00",
+      "content": "第14行标记：请明天提交材料14",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 15,
+      "time": "2026-12-23T09:50:14+08:00",
+      "content": "第15行标记：请明天提交材料15",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 16,
+      "time": "2026-12-23T09:50:15+08:00",
+      "content": "第16行标记：请明天提交材料16",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 17,
+      "time": "2026-12-23T09:50:16+08:00",
+      "content": "第17行标记：请明天提交材料17",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 18,
+      "time": "2026-12-23T09:50:17+08:00",
+      "content": "第18行标记：请明天提交材料18",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 19,
+      "time": "2026-12-23T09:50:18+08:00",
+      "content": "第19行标记：请明天提交材料19",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 20,
+      "time": "2026-12-23T09:50:19+08:00",
+      "content": "第20行标记：请明天提交材料20",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 21,
+      "time": "2026-12-23T09:50:20+08:00",
+      "content": "第21行标记：请明天提交材料21",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 22,
+      "time": "2026-12-23T09:50:21+08:00",
+      "content": "第22行标记：请明天提交材料22",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 23,
+      "time": "2026-12-23T09:50:22+08:00",
+      "content": "第23行标记：请明天提交材料23",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 24,
+      "time": "2026-12-23T09:50:23+08:00",
+      "content": "第24行标记：请明天提交材料24",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 25,
+      "time": "2026-12-23T09:50:24+08:00",
+      "content": "第25行标记：请明天提交材料25",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 26,
+      "time": "2026-12-23T09:50:25+08:00",
+      "content": "第26行标记：请明天提交材料26",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 27,
+      "time": "2026-12-23T09:50:26+08:00",
+      "content": "第27行标记：请明天提交材料27",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 28,
+      "time": "2026-12-23T09:50:27+08:00",
+      "content": "第28行标记：请明天提交材料28",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 29,
+      "time": "2026-12-23T09:50:28+08:00",
+      "content": "第29行标记：请明天提交材料29",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 30,
+      "time": "2026-12-23T09:50:29+08:00",
+      "content": "第30行标记：请明天提交材料30",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 31,
+      "time": "2026-12-23T09:50:30+08:00",
+      "content": "第31行标记：请明天提交材料31",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 32,
+      "time": "2026-12-23T09:50:31+08:00",
+      "content": "第32行标记：请明天提交材料32",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 33,
+      "time": "2026-12-23T09:50:32+08:00",
+      "content": "第33行标记：请明天提交材料33",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 34,
+      "time": "2026-12-23T09:50:33+08:00",
+      "content": "第34行标记：请明天提交材料34",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 35,
+      "time": "2026-12-23T09:50:34+08:00",
+      "content": "第35行标记：请明天提交材料35",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 36,
+      "time": "2026-12-23T09:50:35+08:00",
+      "content": "第36行标记：请明天提交材料36",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 37,
+      "time": "2026-12-23T09:50:36+08:00",
+      "content": "第37行标记：请明天提交材料37",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 38,
+      "time": "2026-12-23T09:50:37+08:00",
+      "content": "第38行标记：请明天提交材料38",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 39,
+      "time": "2026-12-23T09:50:38+08:00",
+      "content": "第39行标记：请明天提交材料39",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 40,
+      "time": "2026-12-23T09:50:39+08:00",
+      "content": "第40行标记：请明天提交材料40",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 41,
+      "time": "2026-12-23T09:50:40+08:00",
+      "content": "第41行标记：请明天提交材料41",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 42,
+      "time": "2026-12-23T09:50:41+08:00",
+      "content": "第42行标记：请明天提交材料42",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 43,
+      "time": "2026-12-23T09:50:42+08:00",
+      "content": "第43行标记：请明天提交材料43",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 44,
+      "time": "2026-12-23T09:50:43+08:00",
+      "content": "第44行标记：请明天提交材料44",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 45,
+      "time": "2026-12-23T09:50:44+08:00",
+      "content": "第45行标记：请明天提交材料45",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 46,
+      "time": "2026-12-23T09:50:45+08:00",
+      "content": "第46行标记：请明天提交材料46",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 47,
+      "time": "2026-12-23T09:50:46+08:00",
+      "content": "第47行标记：请明天提交材料47",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 48,
+      "time": "2026-12-23T09:50:47+08:00",
+      "content": "第48行标记：请明天提交材料48",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 49,
+      "time": "2026-12-23T09:50:48+08:00",
+      "content": "第49行标记：请明天提交材料49",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 50,
+      "time": "2026-12-23T09:50:49+08:00",
+      "content": "第50行标记：请明天提交材料50",
+      "sender": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "require": [
+        "长消息起点",
+        "长消息终点",
+        "第50行标记"
+      ],
+      "response": {
+        "tasks": [
+          {
+            "title": "处理长消息任务",
+            "detail": "长内容完整可见",
+            "deadline": "2026-12-24",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "处理长消息任务"
+        ],
+        "deadline_date": "2026-12-24",
+        "source_talker": "contact_a",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "llm_calls": 1,
+    "watermarks_advanced": 1
+  }
+}

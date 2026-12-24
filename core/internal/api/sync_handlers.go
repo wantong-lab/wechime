@@ -1,9 +1,12 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"wx-todo-studio/core/internal/pipeline"
 	"wx-todo-studio/core/internal/store"
@@ -78,4 +81,78 @@ func (s *Server) handleListSyncRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "runs": runs})
+}
+
+// activeSyncAccount resolves the configured active WeChat account, falling
+// back to the primary discovered account.
+func (s *Server) activeSyncAccount(ctx context.Context) string {
+	if s.opts.Config != nil {
+		if wx := strings.TrimSpace(s.opts.Config.Current().WeChatAccount); wx != "" {
+			return wx
+		}
+	}
+	if s.opts.WeChat != nil {
+		if acc, err := s.opts.WeChat.ResolveAccount(""); err == nil && acc != nil {
+			return strings.TrimSpace(acc.Wxid)
+		}
+	}
+	return ""
+}
+
+func (s *Server) handleSyncCoverage(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	account := s.activeSyncAccount(r.Context())
+	cov, err := s.opts.Store.GetSyncCoverage(r.Context(), account)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to load sync coverage")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":                         true,
+		"account":                    account,
+		"deferred_sessions":          cov.DeferredSessions,
+		"failed_sessions":            cov.FailedSessions,
+		"oldest_deferred_at":         cov.OldestDeferredAt,
+		"skipped_voice_total":        cov.SkippedVoiceTotal,
+		"last_run_sessions_deferred": cov.LastRunSessionsDeferred,
+		"last_run_skipped_voice":     cov.LastRunSkippedVoice,
+	})
+}
+
+func (s *Server) handleGetSyncRun(w http.ResponseWriter, r *http.Request) {
+	if s.opts.Store == nil {
+		writeError(w, http.StatusServiceUnavailable, "store unavailable")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeError(w, http.StatusBadRequest, "invalid sync run id")
+		return
+	}
+	run, err := s.opts.Store.GetSyncRun(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "sync run not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, "failed to load sync run")
+		return
+	}
+	// Return the canonical run envelope plus top-level run fields so both
+	// nested and flat read-only consumers see terminal counters.
+	resp := map[string]any{"ok": true, "run": run}
+	if raw, merr := json.Marshal(run); merr == nil {
+		var flat map[string]any
+		if json.Unmarshal(raw, &flat) == nil {
+			for k, v := range flat {
+				if _, exists := resp[k]; !exists {
+					resp[k] = v
+				}
+			}
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }

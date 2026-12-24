@@ -1,0 +1,68 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "truncation_always_fails_preserves_watermark",
+  "category": "llm_resilience",
+  "description": "Repeated finish_reason=length failures surface as a retryable session failure and preserve the previous watermark.",
+  "llm_retries": 1,
+  "lookback_hours": 72,
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:00:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00",
+      "content": "旧消息已经处理",
+      "sender": "联系人甲"
+    },
+    {
+      "talker": "contact_a",
+      "seq": 2,
+      "time": "2026-12-23T09:00:00+08:00",
+      "content": "请明天提交续期报告",
+      "sender": "联系人甲"
+    }
+  ],
+  "watermarks": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-22T10:00:00+08:00"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "sequence": [
+        {
+          "finish_reason": "length",
+          "content": {
+            "tasks": []
+          }
+        },
+        {
+          "finish_reason": "length",
+          "content": {
+            "tasks": []
+          }
+        }
+      ]
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "sessions_failed": 1,
+    "watermarks_advanced": 0,
+    "llm_calls": 1,
+    "watermarks_unchanged": [
+      "contact_a"
+    ]
+  }
+}

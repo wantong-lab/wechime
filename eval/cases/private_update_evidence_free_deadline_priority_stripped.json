@@ -1,0 +1,66 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "private_update_evidence_free_deadline_priority_stripped",
+  "category": "private_update_guard",
+  "description": "Cited native line without new time or urgency evidence strips deadline/priority mutations while keeping appended detail and source writeback.",
+  "sessions": [
+    {
+      "talker": "contact_a",
+      "display_name": "联系人甲",
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "contact_a",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "请确认一下材料内容",
+      "sender": "联系人甲"
+    }
+  ],
+  "seed_tasks": [
+    {
+      "title": "提交材料",
+      "detail": "旧",
+      "deadline": "2026-12-26 18:00",
+      "source_talker": "contact_a",
+      "source_talker_name": "联系人甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "联系人甲",
+      "response": {
+        "tasks": [],
+        "updates": [
+          {
+            "task_id": "__SEED_0__",
+            "append_detail": "材料已确认",
+            "deadline": "2026-12-30 12:00",
+            "priority": "high",
+            "anchor": 1
+          }
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "tasks": [],
+    "updates": [
+      {
+        "seed": 0,
+        "append_contains": [
+          "材料已确认"
+        ],
+        "deadline_unchanged": true,
+        "priority": "normal",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "watermarks_advanced": 1
+  }
+}

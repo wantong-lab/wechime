@@ -267,6 +267,16 @@ func (s *Service) GetMessages(ctx context.Context, wxid, talker string, q Messag
 	return r.GetMessages(ctx, talker, q)
 }
 
+// GetMessagesBeforeWatermark reads read-only pre-watermark context messages
+// for a talker in the resolved account.
+func (s *Service) GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]Message, error) {
+	r, _, err := s.ReaderFor(wxid)
+	if err != nil {
+		return nil, err
+	}
+	return r.GetMessagesBeforeWatermark(ctx, talker, wmTS, wmSeq, minTS, limit)
+}
+
 // DecryptAccount snapshots and decrypts the core databases of an account.
 // wxid empty selects the primary (largest) account. opts.Wxid is used when
 // the wxid argument is empty.

@@ -980,6 +980,87 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 	return out, nil
 }
 
+// GetMessagesBeforeWatermark returns up to limit messages whose exact compound
+// position is at or before (wmTS, wmSeq), restricted to create_time >= minTS.
+// The compound upper bound is pushed into SQL before LIMIT for both epoch-ms
+// sort_seq and small sort_seq tables; results are merged and sorted globally
+// ascending by (Time, Seq) before taking the trailing limit messages.
+func (r *Reader) GetMessagesBeforeWatermark(ctx context.Context, talkerID string, wmTS, wmSeq, minTS int64, limit int) ([]Message, error) {
+	talkerID = strings.TrimSpace(talkerID)
+	if talkerID == "" {
+		return nil, ErrInvalidTalker
+	}
+	if wmTS <= 0 || limit <= 0 {
+		return []Message{}, nil
+	}
+	if minTS <= 0 {
+		minTS = wmTS - 72*3600
+	}
+	allDBs := r.messageDBs()
+	if len(allDBs) == 0 {
+		return nil, ErrNotDecrypted
+	}
+	msgDBs := r.filterMessageDBsByTimeRange(ctx, allDBs, MessageQuery{StartTime: minTS, EndTime: wmTS})
+	table := "Msg_" + md5Hex(talkerID)
+	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
+	out := []Message{}
+	for _, mdb := range msgDBs {
+		lease, err := r.borrowShard(ctx, mdb.path)
+		if err != nil {
+			if errors.Is(err, ErrNotDecrypted) {
+				continue
+			}
+			return nil, err
+		}
+		if !lease.shard.msgTables[table] {
+			lease.release()
+			continue
+		}
+		tm := lease.shard.tableMetaFor(ctx, table)
+		var clause string
+		var args []any
+		if tm.epochSort {
+			parts := make([]string, 0, 2)
+			if minTS > 0 {
+				parts = append(parts, "sort_seq >= ?")
+				args = append(args, minTS*1000)
+			}
+			parts = append(parts, "(create_time < ? OR (create_time = ? AND sort_seq <= ?))")
+			args = append(args, wmTS, wmTS, wmSeq)
+			clause = " WHERE " + strings.Join(parts, " AND ")
+		} else {
+			parts := make([]string, 0, 2)
+			if minTS > 0 {
+				parts = append(parts, "create_time >= ?")
+				args = append(args, minTS)
+			}
+			parts = append(parts, "(create_time < ? OR (create_time = ? AND sort_seq <= ?))")
+			args = append(args, wmTS, wmTS, wmSeq)
+			clause = " WHERE " + strings.Join(parts, " AND ")
+		}
+		msgs, qerr := r.queryMessagesSQLWithMeta(ctx, lease.shard.db, table, talkerID, isChatroom, mdb.rel,
+			clause, args, "DESC", limit, shardSQLMeta(lease.shard, tm, tm.epochSort))
+		lease.release()
+		if qerr != nil {
+			return nil, qerr
+		}
+		out = append(out, msgs...)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Time != out[j].Time {
+			return out[i].Time < out[j].Time
+		}
+		if out[i].Seq != out[j].Seq {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].DB < out[j].DB
+	})
+	if len(out) > limit {
+		out = out[len(out)-limit:]
+	}
+	return out, nil
+}
+
 // shardStartTime returns the shard's TimeStamp start time through the cached
 // shard handle so the TimeStamp query runs once per file version instead of
 // re-opening every message_*.db on every GetMessages call.

@@ -12,38 +12,41 @@ import (
 
 // SyncRun records one sync execution.
 type SyncRun struct {
-	ID                 string `json:"id"`
-	Mode               string `json:"mode"`
-	Trigger            string `json:"trigger"`
-	Status             string `json:"status"`
-	Account            string `json:"account,omitempty"`
-	LookbackHours      int    `json:"lookback_hours,omitempty"`
-	StartedAt          int64  `json:"started_at"`
-	FinishedAt         int64  `json:"finished_at,omitempty"`
-	DurationMS         int64  `json:"duration_ms,omitempty"`
-	SessionsScanned    int    `json:"sessions_scanned"`
-	SessionsWithNew    int    `json:"sessions_with_new"`
-	SessionsFailed     int    `json:"sessions_failed"`
-	TotalNewMessages   int    `json:"total_new_messages"`
-	TasksCreated       int    `json:"tasks_created"`
-	TasksDeduplicated  int    `json:"tasks_deduplicated"`
-	LLMCalls           int    `json:"llm_calls"`
-	WatermarksAdvanced int    `json:"watermarks_advanced"`
-	Error              string `json:"error,omitempty"`
-	Summary            string `json:"summary,omitempty"`
+	ID                   string `json:"id"`
+	Mode                 string `json:"mode"`
+	Trigger              string `json:"trigger"`
+	Status               string `json:"status"`
+	Account              string `json:"account,omitempty"`
+	LookbackHours        int    `json:"lookback_hours,omitempty"`
+	StartedAt            int64  `json:"started_at"`
+	FinishedAt           int64  `json:"finished_at,omitempty"`
+	DurationMS           int64  `json:"duration_ms,omitempty"`
+	SessionsScanned      int    `json:"sessions_scanned"`
+	SessionsWithNew      int    `json:"sessions_with_new"`
+	SessionsFailed       int    `json:"sessions_failed"`
+	TotalNewMessages     int    `json:"total_new_messages"`
+	TasksCreated         int    `json:"tasks_created"`
+	TasksDeduplicated    int    `json:"tasks_deduplicated"`
+	LLMCalls             int    `json:"llm_calls"`
+	WatermarksAdvanced   int    `json:"watermarks_advanced"`
+	SessionsDeferred     int    `json:"sessions_deferred"`
+	SkippedVoiceMessages int    `json:"skipped_voice_messages"`
+	Error                string `json:"error,omitempty"`
+	Summary              string `json:"summary,omitempty"`
 }
 
 const syncRunColumns = `id, mode, trigger_type, status, account, lookback_hours,
 	started_at, finished_at, duration_ms, sessions_scanned, sessions_with_new,
 	sessions_failed, total_new_messages, tasks_created, tasks_deduplicated,
-	llm_calls, watermarks_advanced, error, summary`
+	llm_calls, watermarks_advanced, sessions_deferred, skipped_voice_messages, error, summary`
 
 func scanSyncRun(sc scanner) (SyncRun, error) {
 	var r SyncRun
 	err := sc.Scan(&r.ID, &r.Mode, &r.Trigger, &r.Status, &r.Account, &r.LookbackHours,
 		&r.StartedAt, &r.FinishedAt, &r.DurationMS, &r.SessionsScanned, &r.SessionsWithNew,
 		&r.SessionsFailed, &r.TotalNewMessages, &r.TasksCreated, &r.TasksDeduplicated,
-		&r.LLMCalls, &r.WatermarksAdvanced, &r.Error, &r.Summary)
+		&r.LLMCalls, &r.WatermarksAdvanced, &r.SessionsDeferred, &r.SkippedVoiceMessages,
+		&r.Error, &r.Summary)
 	return r, err
 }
 
@@ -77,11 +80,12 @@ func (s *Store) CreateSyncRun(ctx context.Context, in SyncRun) (SyncRun, error) 
 	}
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		_, err := tx.ExecContext(ctx, `INSERT INTO sync_runs (`+syncRunColumns+`) VALUES `+
-			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			r.ID, r.Mode, r.Trigger, r.Status, r.Account, r.LookbackHours,
 			r.StartedAt, r.FinishedAt, r.DurationMS, r.SessionsScanned, r.SessionsWithNew,
 			r.SessionsFailed, r.TotalNewMessages, r.TasksCreated, r.TasksDeduplicated,
-			r.LLMCalls, r.WatermarksAdvanced, r.Error, r.Summary,
+			r.LLMCalls, r.WatermarksAdvanced, r.SessionsDeferred, r.SkippedVoiceMessages,
+			r.Error, r.Summary,
 		)
 		if err != nil {
 			return fmt.Errorf("store: create sync run: %w", err)
@@ -115,11 +119,13 @@ func (s *Store) FinishSyncRun(ctx context.Context, r SyncRun) error {
 			status=?, account=?, lookback_hours=?, finished_at=?, duration_ms=?,
 			sessions_scanned=?, sessions_with_new=?, sessions_failed=?, total_new_messages=?,
 			tasks_created=?, tasks_deduplicated=?, llm_calls=?, watermarks_advanced=?,
+			sessions_deferred=?, skipped_voice_messages=?,
 			error=?, summary=?
 			WHERE id=?`,
 			r.Status, r.Account, r.LookbackHours, r.FinishedAt, r.DurationMS,
 			r.SessionsScanned, r.SessionsWithNew, r.SessionsFailed, r.TotalNewMessages,
 			r.TasksCreated, r.TasksDeduplicated, r.LLMCalls, r.WatermarksAdvanced,
+			r.SessionsDeferred, r.SkippedVoiceMessages,
 			r.Error, r.Summary, r.ID,
 		)
 		if err != nil {

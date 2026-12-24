@@ -104,7 +104,7 @@ func ollamaImageSummaryFormat() map[string]any {
 	}
 }
 
-func (c *Client) buildImageSummaryPayload(model, mime, system, user, imageBase64 string) any {
+func (c *Client) buildImageSummaryPayload(model, mime, system, user, imageBase64, tokenField string) any {
 	if c.backend == "ollama" {
 		return map[string]any{
 			"model":      model,
@@ -122,11 +122,14 @@ func (c *Client) buildImageSummaryPayload(model, mime, system, user, imageBase64
 			},
 		}
 	}
+	if tokenField != "max_completion_tokens" {
+		tokenField = "max_tokens"
+	}
 	dataURL := "data:" + mime + ";base64," + imageBase64
 	return map[string]any{
 		"model":           model,
 		"temperature":     0.0,
-		"max_tokens":      512,
+		tokenField:        512,
 		"response_format": map[string]any{"type": "json_object"},
 		"messages": []map[string]any{
 			{"role": "system", "content": system},
@@ -172,15 +175,31 @@ func (c *Client) SummarizeImage(ctx context.Context, req ImageSummaryRequest) (s
 	}
 	system := ImageSummarySystemPrompt
 	user := BuildImageSummaryUserPrompt(req)
-	body := c.buildImageSummaryPayload(model, mime, system, user, req.ImageBase64)
+	tokenField := "max_tokens"
+	if c.backend == "ollama" {
+		tokenField = ""
+	}
+	triedCompletion := false
 
 	var lastErr error
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		content, err := c.doChat(ctx, body)
-		if err == nil {
+		body := c.buildImageSummaryPayload(model, mime, system, user, req.ImageBase64, tokenField)
+		content, finishReason, err := c.doChat(ctx, body)
+		if err != nil && c.backend != "ollama" && tokenField == "max_tokens" && !triedCompletion && isMaxCompletionTokensRejection(err) {
+			tokenField = "max_completion_tokens"
+			triedCompletion = true
+			attempt--
+			continue
+		}
+		if err == nil && isTruncatedFinishReason(finishReason) {
+			lastErr = ErrTruncatedResponse
+			if attempt == c.maxAttempts {
+				break
+			}
+		} else if err == nil {
 			summary, perr := ParseImageSummary(content)
 			if perr == nil {
 				return sanitizeImageSummaryText(summary), nil

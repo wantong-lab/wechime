@@ -9,6 +9,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/wechat"
 )
 
@@ -162,9 +163,9 @@ func normalizeAckText(s string) string {
 // otherwise.
 func messageClassText(m wechat.Message) string {
 	if m.Quote != nil {
-		if body := wechat.QuoteReplyBody(m.Content, m.Quote); body != "" {
-			return body
-		}
+		// A quote reply with an empty authored body must not fall back to the
+		// raw Content (which embeds the quoted ReferContent).
+		return wechat.QuoteReplyBody(m.Content, m.Quote)
 	}
 	return m.Content
 }
@@ -441,13 +442,15 @@ func collapseDigestText(s string) string {
 // (<= 80 runes) quote snippet so a long quote can never truncate the reply.
 func formatDigestMessageText(m wechat.Message, maxLineRunes int) (string, bool) {
 	if m.Quote != nil {
-		body := collapseDigestText(wechat.QuoteReplyBody(m.Content, m.Quote))
-		rawQuote := collapseDigestText(m.Quote.ReferContent)
+		// Scrub secrets BEFORE any truncation, on both the authored reply body
+		// and the quoted ReferContent.
+		body := collapseDigestText(redact.Scrub(wechat.QuoteReplyBody(m.Content, m.Quote)))
+		rawQuote := collapseDigestText(redact.Scrub(m.Quote.ReferContent))
 		quote := rawQuote
 		if r := []rune(quote); len(r) > maxQuoteSnippetRunes {
 			quote = string(r[:maxQuoteSnippetRunes-1]) + "…"
 		}
-		sender := collapseDigestText(m.Quote.ReferSender)
+		sender := collapseDigestText(redact.Scrub(m.Quote.ReferSender))
 		if sender == "" {
 			sender = "对方"
 		}
@@ -475,7 +478,7 @@ func formatDigestMessageText(m wechat.Message, maxLineRunes int) (string, bool) 
 		}
 		return combined, true
 	}
-	text := collapseDigestText(m.Content)
+	text := collapseDigestText(redact.Scrub(m.Content))
 	if text == "" {
 		return "", false
 	}
@@ -512,10 +515,10 @@ func classifyDigestEntry(ent DigestEntry) MessageClass {
 // side-table ImageSummary when present (never mutating Msg.Content).
 func formatDigestEntryText(ent DigestEntry, maxLineRunes int) (string, bool) {
 	if ent.Msg.Type == 3 && strings.TrimSpace(ent.ImageSummary) != "" {
-		summary := collapseDigestText(ent.ImageSummary)
+		summary := collapseDigestText(redact.Scrub(ent.ImageSummary))
 		if summary != "" {
 			text := "[图片摘要: " + summary + "]"
-			if base := collapseDigestText(ent.Msg.Content); base != "" &&
+			if base := collapseDigestText(redact.Scrub(ent.Msg.Content)); base != "" &&
 				!placeholderOnlyRe.MatchString(base) && !strings.EqualFold(base, "[图片]") {
 				text = base + " " + text
 			}
@@ -595,7 +598,10 @@ func BuildDigest(sessionName string, isGroup bool, msgs []wechat.Message, opts .
 }
 
 // BuildDigestEntries formats entries (including read-only [前文] overlap lines)
-// and returns both the digest text and the structured 1-based line index.
+// and returns both the digest text and the structured 1-based line index. The
+// returned index covers ONLY lines actually rendered in the digest; line
+// numbers are renumbered consecutively after whole-line trimming and MaxRunes
+// never cuts a line or UTF-8 sequence mid-way.
 func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry, opts ...DigestOptions) (string, []DigestLineMeta) {
 	if len(entries) == 0 {
 		return "", nil
@@ -607,7 +613,6 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 	name := digestSessionName(sessionName)
 	type candidate struct {
 		ent     DigestEntry
-		cls     MessageClass
 		overlap bool
 	}
 	cands := make([]candidate, 0, len(entries))
@@ -617,7 +622,7 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 			continue
 		}
 		idx := len(cands)
-		cands = append(cands, candidate{ent: ent, cls: classifyDigestEntry(ent), overlap: ent.Overlap})
+		cands = append(cands, candidate{ent: ent, overlap: ent.Overlap})
 		if !ent.Overlap {
 			nonOverlapIdx = append(nonOverlapIdx, idx)
 		}
@@ -640,19 +645,50 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 		}
 		cands = kept
 	}
+	// Render provisional lines to measure the rune budget. If the body exceeds
+	// MaxRunes, drop leading WHOLE lines (oldest / [前文] context first) and
+	// never slice inside a line or a UTF-8 sequence.
 	lines := make([]string, 0, len(cands))
-	metas := make([]DigestLineMeta, 0, len(cands))
-	overlapRunes := 0
 	for i, c := range cands {
-		lineNum := i + 1
-		line, cls, ok := renderDigestEntry(lineNum, c.ent, name, isGroup, o.Location, o.MaxLineRunes)
+		line, _, ok := renderDigestEntry(i+1, c.ent, name, isGroup, o.Location, o.MaxLineRunes)
 		if !ok {
 			continue
 		}
 		lines = append(lines, line)
-		if c.overlap {
-			overlapRunes += utf8.RuneCountInString(line) + 1
+	}
+	trimCount := 0
+	for len(lines)-trimCount > 1 && o.MaxRunes > 0 {
+		total := 0
+		for i := trimCount; i < len(lines); i++ {
+			total += utf8.RuneCountInString(lines[i])
+			if i > trimCount {
+				total++
+			}
 		}
+		if total <= o.MaxRunes {
+			break
+		}
+		trimCount++
+	}
+	if trimCount > 0 {
+		if trimCount >= len(cands) {
+			trimCount = len(cands) - 1
+		}
+		cands = cands[trimCount:]
+	}
+	// Re-render kept candidates with final consecutive line numbers and build
+	// metas only for lines actually displayed.
+	bodyLines := make([]string, 0, len(cands))
+	metas := make([]DigestLineMeta, 0, len(cands))
+	lineNum := 0
+	for _, c := range cands {
+		nextNum := lineNum + 1
+		line, cls, ok := renderDigestEntry(nextNum, c.ent, name, isGroup, o.Location, o.MaxLineRunes)
+		if !ok {
+			continue
+		}
+		lineNum = nextNum
+		bodyLines = append(bodyLines, line)
 		metas = append(metas, DigestLineMeta{
 			LineNum:       lineNum,
 			Msg:           c.ent.Msg,
@@ -663,16 +699,10 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 			OriginalIndex: c.ent.OriginalIndex,
 		})
 	}
-	body := strings.Join(lines, "\n")
-	allowedRunes := o.MaxRunes
-	if allowedRunes > 0 && overlapRunes > 0 {
-		allowedRunes += overlapRunes
+	if len(bodyLines) == 0 {
+		return "", nil
 	}
-	if allowedRunes > 0 {
-		if r := []rune(body); len(r) > allowedRunes {
-			body = "…" + string(r[len(r)-allowedRunes+1:])
-		}
-	}
+	body := strings.Join(bodyLines, "\n")
 	kind := "私聊"
 	if isGroup {
 		kind = "群聊"
@@ -699,19 +729,37 @@ func chunkDigestBatches(sessionName string, isGroup bool, msgs []wechat.Message)
 	return chunkDigestEntryBatches(sessionName, isGroup, entries)
 }
 
-// chunkDigestEntryBatches partitions entries into chronological batches that
-// each fit inside the digest line/rune bounds without dropping any whole
-// message. Batches after the first are prefixed with up to 2 read-only [前文]
-// trailing entries from the previous batch so cross-boundary request/reply
-// pairs stay connected without advancing watermarks or allowing tasks on
-// overlap lines. Both batching and final construction render through the same
-// renderDigestEntry helper.
+// chunkDigestEntryBatches partitions entries into chronological digest batches
+// using the conservative defaults. It wraps chunkDigestEntryBatchesWithOptions.
 func chunkDigestEntryBatches(sessionName string, isGroup bool, entries []DigestEntry) []DigestBatch {
+	return chunkDigestEntryBatchesWithOptions(sessionName, isGroup, entries, DigestOptions{
+		MaxLines:     digestDefaultMaxLines,
+		MaxRunes:     digestDefaultMaxRunes,
+		MaxLineRunes: digestDefaultMaxLineRunes,
+		Location:     time.Local,
+	})
+}
+
+// chunkDigestEntryBatchesWithOptions partitions entries into chronological
+// batches that each fit inside the configured digest line/rune bounds without
+// dropping any whole message. Batches after the first are prefixed with up to
+// 2 read-only [前文] trailing entries from the previous batch so
+// cross-boundary request/reply pairs stay connected without advancing
+// watermarks or allowing tasks on overlap lines. Both batching and final
+// construction render through the same renderDigestEntry helper.
+func chunkDigestEntryBatchesWithOptions(sessionName string, isGroup bool, entries []DigestEntry, opts DigestOptions) []DigestBatch {
 	if len(entries) == 0 {
 		return nil
 	}
+	o := DigestOptions{
+		MaxLines:     digestDefaultMaxLines,
+		MaxRunes:     digestDefaultMaxRunes,
+		MaxLineRunes: digestDefaultMaxLineRunes,
+		Location:     time.Local,
+	}
+	opts.applyDefaults(&o)
 	name := digestSessionName(sessionName)
-	batches := make([]DigestBatch, 0, (len(entries)+digestDefaultMaxLines-1)/digestDefaultMaxLines)
+	batches := make([]DigestBatch, 0, (len(entries)+o.MaxLines-1)/o.MaxLines)
 	var cur []DigestEntry
 	cost := 0
 	flush := func() {
@@ -728,14 +776,14 @@ func chunkDigestEntryBatches(sessionName string, isGroup bool, entries []DigestE
 		cost = 0
 	}
 	for _, ent := range entries {
-		text, ok := formatDigestEntryText(ent, digestDefaultMaxLineRunes)
+		text, ok := formatDigestEntryText(ent, o.MaxLineRunes)
 		lc := 0
 		if ok {
 			cls := classifyDigestEntry(ent)
-			rendered := renderDigestLine(0, ent.Msg, name, isGroup, time.Local, text, cls, false)
+			rendered := renderDigestLine(0, ent.Msg, name, isGroup, o.Location, text, cls, false)
 			lc = utf8.RuneCountInString(rendered) + digestLinePrefixBudget
 		}
-		if len(cur) > 0 && (len(cur) >= digestDefaultMaxLines || (lc > 0 && cost+lc > digestDefaultMaxRunes)) {
+		if len(cur) > 0 && (len(cur) >= o.MaxLines || (lc > 0 && cost+lc > o.MaxRunes)) {
 			flush()
 		}
 		cur = append(cur, ent)

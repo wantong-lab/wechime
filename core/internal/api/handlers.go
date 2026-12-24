@@ -23,6 +23,8 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/tasks/{id}/context", s.handleTaskContext)
 	mux.HandleFunc("POST /v1/sync", s.handleStartSync)
 	mux.HandleFunc("GET /v1/sync/runs", s.handleListSyncRuns)
+	mux.HandleFunc("GET /v1/sync/runs/{id}", s.handleGetSyncRun)
+	mux.HandleFunc("GET /v1/sync/coverage", s.handleSyncCoverage)
 	mux.HandleFunc("GET /v1/wechat/status", s.handleWeChatStatus)
 	mux.HandleFunc("GET /v1/wechat/sessions", s.handleWeChatSessions)
 	mux.HandleFunc("POST /v1/wechat/decrypt", s.handleWeChatDecrypt)
@@ -94,14 +96,24 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if uptime < 0 {
 		uptime = 0
 	}
+	deferredSessions := 0
+	lastRunDeferred := 0
+	if s.opts.Store != nil {
+		if cov, err := s.opts.Store.GetSyncCoverage(r.Context(), s.activeSyncAccount(r.Context())); err == nil {
+			deferredSessions = cov.DeferredSessions
+			lastRunDeferred = cov.LastRunSessionsDeferred
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":           true,
-		"status":       "ok",
-		"version":      s.opts.Version,
-		"started_at":   s.startedAt.Unix(),
-		"uptime_sec":   int64(uptime.Seconds()),
-		"sync_running": syncRunning,
-		"time":         now.Unix(),
+		"ok":                         true,
+		"status":                     "ok",
+		"version":                    s.opts.Version,
+		"started_at":                 s.startedAt.Unix(),
+		"uptime_sec":                 int64(uptime.Seconds()),
+		"sync_running":               syncRunning,
+		"time":                       now.Unix(),
+		"deferred_sessions":          deferredSessions,
+		"last_run_sessions_deferred": lastRunDeferred,
 	})
 }
 

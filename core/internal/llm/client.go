@@ -33,13 +33,18 @@ var (
 	// ErrMalformedResponse indicates structurally malformed task objects in an
 	// otherwise valid JSON response (retryable; preserves watermark on failure).
 	ErrMalformedResponse = fmt.Errorf("%w: malformed task objects", ErrInvalidResponse)
+	// ErrTruncatedResponse indicates the model stopped on a length/finish_reason
+	// limit before emitting complete JSON (retryable; preserves watermark).
+	ErrTruncatedResponse = fmt.Errorf("%w: response truncated", ErrInvalidResponse)
 )
 
-// HTTPStatusError reports a non-2xx HTTP response without including response
-// bodies (which could echo chat content).
+// HTTPStatusError reports a non-2xx HTTP response without exposing response
+// bodies (which could echo chat content or secrets). bodyHint is bounded and
+// only used for protocol negotiation (e.g. max_tokens fallback).
 type HTTPStatusError struct {
 	Backend    string
 	StatusCode int
+	bodyHint   string
 }
 
 func (e *HTTPStatusError) Error() string {
@@ -95,6 +100,9 @@ type ExtractRequest struct {
 	// SelfRoleProfile is optional non-secret user background rendered only in
 	// the user prompt background-data block (never in ownership rules).
 	SelfRoleProfile string
+	// ContextProfile bounds prompt context; the client always overrides it
+	// with the profile of its normalized backend.
+	ContextProfile ContextProfile
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision
@@ -129,6 +137,44 @@ type TaskSuggestion struct {
 	Ownership string `json:"ownership,omitempty"` // "self" | "other"
 	Anchor    int    `json:"anchor,omitempty"`    // 1-based digest line number
 	Support   []int  `json:"support,omitempty"`   // up to 2 supporting line numbers
+	// Reason is a short optional model self-check note (<=120 runes) kept only
+	// for diagnostics/eval; it is never persisted, returned to the UI or logged.
+	Reason string `json:"reason,omitempty"`
+	// AnchorSet distinguishes an explicitly provided JSON anchor (including
+	// 0/null/negative) from a truly omitted field. AnchorInvalid marks explicit
+	// null/non-integer/negative/zero anchors instead of clamping them to 0.
+	AnchorSet     bool `json:"-"`
+	AnchorInvalid bool `json:"-"`
+}
+
+// UnmarshalJSON tracks anchor field presence/validity explicitly.
+func (t *TaskSuggestion) UnmarshalJSON(data []byte) error {
+	type plain TaskSuggestion
+	var aux struct {
+		*plain
+		AnchorRaw json.RawMessage `json:"anchor"`
+	}
+	aux.plain = (*plain)(t)
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	t.Anchor, t.AnchorSet, t.AnchorInvalid = decodeAnchorRaw(aux.AnchorRaw)
+	return nil
+}
+
+func decodeAnchorRaw(raw json.RawMessage) (int, bool, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return 0, false, false
+	}
+	if bytes.Equal(trimmed, []byte("null")) {
+		return 0, true, true
+	}
+	var n int
+	if err := json.Unmarshal(trimmed, &n); err != nil {
+		return 0, true, true
+	}
+	return n, true, n <= 0
 }
 
 // TaskUpdate is one LLM-requested append/update to an existing same-session
@@ -139,6 +185,24 @@ type TaskUpdate struct {
 	Deadline     string `json:"deadline"`
 	Priority     string `json:"priority"`
 	Anchor       int    `json:"anchor,omitempty"` // 1-based digest line number
+	// AnchorSet/AnchorInvalid mirror TaskSuggestion's explicit presence gate.
+	AnchorSet     bool `json:"-"`
+	AnchorInvalid bool `json:"-"`
+}
+
+// UnmarshalJSON tracks anchor field presence/validity explicitly.
+func (u *TaskUpdate) UnmarshalJSON(data []byte) error {
+	type plain TaskUpdate
+	var aux struct {
+		*plain
+		AnchorRaw json.RawMessage `json:"anchor"`
+	}
+	aux.plain = (*plain)(u)
+	if err := json.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	u.Anchor, u.AnchorSet, u.AnchorInvalid = decodeAnchorRaw(aux.AnchorRaw)
+	return nil
 }
 
 // ExtractResponse is the structured extraction result. It stays backward
@@ -345,10 +409,12 @@ func (c *Client) ExtractTasksWithUpdates(ctx context.Context, req ExtractRequest
 	if c.backend == "deepseek" && c.apiKey == "" {
 		return ExtractResponse{}, ErrMissingAPIKey
 	}
+	req.ContextProfile = ContextProfileFor(c.backend)
 	system := SystemPromptFor(req.Strictness)
 	user := BuildUserPrompt(req)
-	body := c.buildChatPayload(system, user)
-	return c.doExtract(ctx, body)
+	return c.doExtract(ctx, func(tokenField string) any {
+		return c.buildChatPayload(system, user, tokenField)
+	})
 }
 
 // Extract is an alias for ExtractTasksWithUpdates.
@@ -387,38 +453,60 @@ func (c *Client) ExtractFromImage(ctx context.Context, req ImageExtractRequest) 
 	}
 	system := SystemPromptFor(req.Strictness)
 	user := BuildImageUserPrompt(req)
-	body := c.buildImageChatPayload(model, mime, system, user, req.ImageBase64)
-	resp, err := c.doExtract(ctx, body)
+	resp, err := c.doExtract(ctx, func(tokenField string) any {
+		return c.buildImageChatPayload(model, mime, system, user, req.ImageBase64, tokenField)
+	})
 	if err != nil {
 		return nil, err
 	}
 	return resp.Tasks, nil
 }
 
-func (c *Client) doExtract(ctx context.Context, body any) (ExtractResponse, error) {
+type chatPayloadBuilder func(tokenField string) any
+
+func (c *Client) doExtract(ctx context.Context, build chatPayloadBuilder) (ExtractResponse, error) {
+	tokenField := "max_tokens"
+	if c.backend == "ollama" {
+		tokenField = ""
+	}
+	triedCompletion := false
 	var lastErr error
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
 			return ExtractResponse{}, err
 		}
-		content, err := c.doChat(ctx, body)
-		retry := false
-		if err == nil {
+		content, finishReason, err := c.doChat(ctx, build(tokenField))
+		if err != nil {
+			if c.backend != "ollama" && tokenField == "max_tokens" && !triedCompletion && isMaxCompletionTokensRejection(err) {
+				// Endpoint rejects max_tokens and asks for max_completion_tokens:
+				// retry with the alternate field ONLY (never send both) without
+				// consuming the retry budget.
+				tokenField = "max_completion_tokens"
+				triedCompletion = true
+				attempt--
+				continue
+			}
+			lastErr = err
+			if !isRetryable(ctx, err) || attempt == c.maxAttempts {
+				break
+			}
+		} else if isTruncatedFinishReason(finishReason) {
+			// Never treat a truncated response as an empty task list.
+			lastErr = ErrTruncatedResponse
+			if attempt == c.maxAttempts {
+				break
+			}
+		} else {
 			resp, perr := ParseExtractResponse(content)
 			if perr == nil {
 				return resp, nil
 			}
 			lastErr = perr
-			// A structurally malformed answer (e.g. a non-empty tasks array whose
-			// objects lack titles) is retried within the attempt budget; a final
-			// failure is returned so the orchestrator preserves the watermark.
-			retry = errors.Is(perr, ErrMalformedResponse)
-		} else {
-			lastErr = err
-			retry = isRetryable(ctx, err)
-		}
-		if !retry || attempt == c.maxAttempts {
-			break
+			// Malformed/truncated JSON is retried within the bounded attempts.
+			retry := errors.Is(perr, ErrMalformedResponse) || errors.Is(perr, ErrInvalidResponse)
+			if !retry || attempt == c.maxAttempts {
+				break
+			}
 		}
 		delay := time.Duration(150*attempt*attempt) * time.Millisecond
 		timer := time.NewTimer(delay)
@@ -433,6 +521,26 @@ func (c *Client) doExtract(ctx context.Context, body any) (ExtractResponse, erro
 		lastErr = ErrInvalidResponse
 	}
 	return ExtractResponse{}, lastErr
+}
+
+func isTruncatedFinishReason(reason string) bool {
+	switch strings.ToLower(strings.TrimSpace(reason)) {
+	case "length", "max_tokens", "max_output_tokens":
+		return true
+	default:
+		return false
+	}
+}
+
+func isMaxCompletionTokensRejection(err error) bool {
+	var se *HTTPStatusError
+	if !errors.As(err, &se) {
+		return false
+	}
+	if se.StatusCode != 400 && se.StatusCode != 422 {
+		return false
+	}
+	return strings.Contains(strings.ToLower(se.bodyHint), "max_completion_tokens")
 }
 
 func ollamaTaskFormat() map[string]any {
@@ -451,6 +559,7 @@ func ollamaTaskFormat() map[string]any {
 						"ownership": map[string]any{"type": "string", "enum": []string{"self", "other"}},
 						"anchor":    map[string]any{"type": "integer"},
 						"support":   map[string]any{"type": "array", "items": map[string]any{"type": "integer"}},
+						"reason":    map[string]any{"type": "string"},
 					},
 					"required": []string{"title", "detail", "deadline", "priority"},
 				},
@@ -474,7 +583,7 @@ func ollamaTaskFormat() map[string]any {
 	}
 }
 
-func (c *Client) buildChatPayload(system, user string) any {
+func (c *Client) buildChatPayload(system, user, tokenField string) any {
 	messages := []map[string]string{
 		{"role": "system", "content": system},
 		{"role": "user", "content": user},
@@ -487,22 +596,26 @@ func (c *Client) buildChatPayload(system, user string) any {
 			"format":     ollamaTaskFormat(),
 			"options": map[string]any{
 				"temperature": c.temperature,
-				"num_predict": 512,
-				"num_ctx":     4096,
+				"num_predict": OllamaNumPredict,
+				"num_ctx":     OllamaNumCtx,
 			},
 			"messages": messages,
 		}
 	}
+	if tokenField != "max_completion_tokens" {
+		tokenField = "max_tokens"
+	}
+	profile := ContextProfileFor(c.backend)
 	return map[string]any{
 		"model":           c.model,
 		"temperature":     c.temperature,
-		"max_tokens":      1024,
+		tokenField:        profile.MaxOutputTokens,
 		"response_format": map[string]any{"type": "json_object"},
 		"messages":        messages,
 	}
 }
 
-func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64 string) any {
+func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64, tokenField string) any {
 	if c.backend == "ollama" {
 		return map[string]any{
 			"model":      model,
@@ -511,8 +624,8 @@ func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64 st
 			"format":     ollamaTaskFormat(),
 			"options": map[string]any{
 				"temperature": c.temperature,
-				"num_predict": 512,
-				"num_ctx":     8192,
+				"num_predict": OllamaNumPredict,
+				"num_ctx":     OllamaNumCtx,
 			},
 			"messages": []map[string]any{
 				{"role": "system", "content": system},
@@ -521,10 +634,14 @@ func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64 st
 		}
 	}
 	dataURL := "data:" + mime + ";base64," + imageBase64
+	if tokenField != "max_completion_tokens" {
+		tokenField = "max_tokens"
+	}
+	profile := ContextProfileFor(c.backend)
 	return map[string]any{
 		"model":           model,
 		"temperature":     c.temperature,
-		"max_tokens":      1024,
+		tokenField:        profile.MaxOutputTokens,
 		"response_format": map[string]any{"type": "json_object"},
 		"messages": []map[string]any{
 			{"role": "system", "content": system},
@@ -536,44 +653,46 @@ func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64 st
 	}
 }
 
-func (c *Client) doChat(ctx context.Context, payload any) (string, error) {
+func (c *Client) doChat(ctx context.Context, payload any) (string, string, error) {
 	data, err := json.Marshal(payload)
 	if err != nil {
-		return "", errors.New("llm: encode request failed")
+		return "", "", errors.New("llm: encode request failed")
 	}
 	content, err := c.doJSON(ctx, http.MethodPost, c.chatURL, data)
 	if err != nil {
-		return "", err
+		return "", "", err
 	}
 	if c.backend == "ollama" {
 		var resp struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
-			Response string `json:"response"`
+			Response   string `json:"response"`
+			DoneReason string `json:"done_reason"`
 		}
 		if err := json.Unmarshal(content, &resp); err != nil {
-			return "", errors.New("llm: decode ollama response failed")
+			return "", "", errors.New("llm: decode ollama response failed")
 		}
 		if resp.Message.Content != "" {
-			return resp.Message.Content, nil
+			return resp.Message.Content, resp.DoneReason, nil
 		}
-		return resp.Response, nil
+		return resp.Response, resp.DoneReason, nil
 	}
 	var resp struct {
 		Choices []struct {
 			Message struct {
 				Content string `json:"content"`
 			} `json:"message"`
+			FinishReason string `json:"finish_reason"`
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(content, &resp); err != nil {
-		return "", errors.New("llm: decode chat response failed")
+		return "", "", errors.New("llm: decode chat response failed")
 	}
 	if len(resp.Choices) == 0 {
-		return "", ErrInvalidResponse
+		return "", "", ErrInvalidResponse
 	}
-	return resp.Choices[0].Message.Content, nil
+	return resp.Choices[0].Message.Content, resp.Choices[0].FinishReason, nil
 }
 
 func (c *Client) doJSON(ctx context.Context, method, url string, body []byte) ([]byte, error) {
@@ -619,7 +738,11 @@ func (c *Client) doJSON(ctx context.Context, method, url string, body []byte) ([
 		return nil, errors.New("llm: response too large")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, &HTTPStatusError{Backend: c.backend, StatusCode: resp.StatusCode}
+		hint := respBody
+		if len(hint) > 4096 {
+			hint = hint[:4096]
+		}
+		return nil, &HTTPStatusError{Backend: c.backend, StatusCode: resp.StatusCode, bodyHint: string(hint)}
 	}
 	return respBody, nil
 }
@@ -898,9 +1021,6 @@ func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
 		if u.TaskID == "" {
 			continue
 		}
-		if u.Anchor < 0 {
-			u.Anchor = 0
-		}
 		u.AppendDetail = strings.TrimSpace(u.AppendDetail)
 		if r := []rune(u.AppendDetail); len(r) > 500 {
 			u.AppendDetail = string(r[:500])
@@ -959,8 +1079,9 @@ func normalizeSuggestions(in []TaskSuggestion) []TaskSuggestion {
 		default:
 			t.Ownership = ""
 		}
-		if t.Anchor < 0 {
-			t.Anchor = 0
+		t.Reason = strings.Join(strings.Fields(strings.TrimSpace(t.Reason)), " ")
+		if r := []rune(t.Reason); len(r) > 120 {
+			t.Reason = string(r[:120])
 		}
 		if len(t.Support) > 0 {
 			seen := make(map[int]struct{}, 2)
