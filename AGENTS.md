@@ -40,3 +40,11 @@ Mandatory development workflow & role boundaries:
    - Audit both the new diff AND verify against `docs/FEATURE_MAP.md` that no existing feature invariant (read-only WeChat boundary, 0600 UDS, Keychain stdin, watermark safety, IME guard, secret redaction, UI overflow/clipping) was regressed.
 3. **Final sign-off (Architect)**:
    - Re-verify confirmed findings, run cross-module contract checks, and confirm all `FEATURE_MAP.md` master gates pass before merging to `main`.
+
+## 4. Frontend UI/UX & Copywriting Rules (MUST FOLLOW)
+
+**前端开发领域**：
+- 不要在页面上写业务规则约束，不要写对于用户体验而言没有用的废话文案。
+- 页面只呈现能帮助用户完成当前任务、理解当前数据或决定下一步操作的信息；业务规则应通过控件限制（如 `maxLength`、禁用态、互斥切换）、字段级校验、提交前确认和失败反馈体现，不得以常驻说明文字堆在页面、面板、表单或弹窗中。
+- 重复标题、重复按钮含义、实现细节、接口约束和对当前操作没有帮助的解释一律删除。
+- Claude Code 开发前端页面/表单/弹窗与 Grok 审查前端改动时，必须将本节作为必检项执行。
