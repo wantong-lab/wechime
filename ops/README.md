@@ -3,8 +3,10 @@
 ## 1. macOS `launchd` LaunchAgent (`ops/launchd/`)
 
 `com.wxtodostudio.core` runs `core-daemon` as a **per-user** LaunchAgent
-(never root) with `RunAtLoad`, `KeepAlive`, `ProcessType=Background`, and logs
-under `~/Library/Application Support/wx-todo-studio/logs/`.
+(never root) with `RunAtLoad`, `KeepAlive`, `ProcessType=Standard` (normal
+scheduling and I/O priority for low-latency local desktop RPC; no
+`LowPriorityIO`), and logs under
+`~/Library/Application Support/wx-todo-studio/logs/`.
 
 ```sh
 # Build first (from repo root)

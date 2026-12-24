@@ -138,6 +138,11 @@ type Service struct {
 	// share the maps read-only, avoiding a full contact.db reload per request.
 	contactCacheMu sync.RWMutex
 	contactCache   map[string]*contactCacheSnapshot
+
+	// shardCache holds ref-counted read-only message_<N>.db handles keyed by
+	// absolute path and validated by (size, mtimeNS). Readers created by
+	// NewReader share it; Service.Close closes idle handles on shutdown.
+	shardCache *shardCache
 }
 
 // NewService constructs a Service, defaulting paths from WX_TODO_HOME.
@@ -184,6 +189,7 @@ func NewService(opts ServiceOptions) *Service {
 		autoKeyNow:    nowFn,
 		autoDeriveFn:  DeriveV2ImageKeyOffline,
 		contactCache:  make(map[string]*contactCacheSnapshot),
+		shardCache:    newShardCache(),
 	}
 }
 
@@ -208,11 +214,24 @@ func (s *Service) ResolveAccount(wxid string) (*Account, error) {
 // signature matches the cached copy.
 func (s *Service) NewReader(wxid string) *Reader {
 	r := &Reader{
-		Root:     filepath.Join(s.decryptedRoot, wxid),
-		SelfWxid: wxid,
+		Root:       filepath.Join(s.decryptedRoot, wxid),
+		SelfWxid:   wxid,
+		shardCache: s.shardCache,
 	}
 	s.attachContactCache(r)
 	return r
+}
+
+// finalizePlainInstall cleans up stale SQLite sidecars left by the previous
+// file version and invalidates any cached shard handle so the freshly
+// installed plaintext file (and any old inode FD) is picked up immediately.
+func (s *Service) finalizePlainInstall(plainPath string) {
+	if s == nil || strings.TrimSpace(plainPath) == "" {
+		return
+	}
+	_ = os.Remove(plainPath + "-wal")
+	_ = os.Remove(plainPath + "-shm")
+	s.invalidateShard(plainPath)
 }
 
 // ReaderFor resolves wxid (or primary account when empty) and returns its reader.
@@ -618,6 +637,7 @@ func (s *Service) decryptAttempt(ctx context.Context, acc *Account, db DBFile, p
 			return res, 0, err
 		}
 		plainSize := tmp
+		s.finalizePlainInstall(plainPath)
 		res.Status = "decrypted"
 		res.Bytes = plainSize
 		if s.state != nil {
@@ -707,6 +727,7 @@ func (s *Service) decryptAttempt(ctx context.Context, acc *Account, db DBFile, p
 	}
 	workInstalled = true
 	_ = os.Chmod(plainPath, 0o600)
+	s.finalizePlainInstall(plainPath)
 	plainSize := wi.Size()
 	if s.state != nil {
 		if err := s.state.UpsertDecryptState(ctx, stateFor(acc.Wxid, db.Rel, sig, plainPath, plainSize, "decrypted", s.now())); err != nil {

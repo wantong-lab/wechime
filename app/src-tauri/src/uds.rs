@@ -17,6 +17,7 @@ use tokio::time::{timeout_at, Instant};
 
 pub const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
+pub const SEARCH_TIMEOUT: Duration = Duration::from_secs(60);
 pub const LONG_TIMEOUT: Duration = Duration::from_secs(120);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -73,7 +74,8 @@ pub fn socket_path() -> PathBuf {
     app_home_dir().join("core.sock")
 }
 
-/// Longer timeout for endpoints that decrypt DBs / call LLMs synchronously.
+/// Longer timeout for endpoints that decrypt DBs, sync/derive keys, call LLMs
+/// or run bounded chat search synchronously.
 pub fn request_timeout(method: &str, path: &str) -> Duration {
     let upper = method.to_ascii_uppercase();
     let path_only = path.split('?').next().unwrap_or(path);
@@ -83,9 +85,13 @@ pub fn request_timeout(method: &str, path: &str) -> Duration {
             | ("POST", "/v1/wechat/decrypt")
             | ("POST", "/v1/wechat/keys/import-legacy")
             | ("POST", "/v1/llm/test")
+            | ("POST", "/v1/reminders/sync")
+            | ("POST", "/v1/wechat/image-key/auto")
     );
     if is_long {
         LONG_TIMEOUT
+    } else if matches!((upper.as_str(), path_only), ("GET", "/v1/chat/search")) {
+        SEARCH_TIMEOUT
     } else {
         DEFAULT_TIMEOUT
     }
@@ -324,8 +330,20 @@ mod tests {
     fn timeout_policy_marks_long_running_endpoints() {
         assert_eq!(request_timeout("POST", "/v1/sync"), LONG_TIMEOUT);
         assert_eq!(request_timeout("POST", "/v1/wechat/decrypt"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/wechat/keys/import-legacy"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/llm/test"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/reminders/sync"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/wechat/image-key/auto"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("post", "/v1/reminders/sync"), LONG_TIMEOUT);
+        assert_eq!(request_timeout("GET", "/v1/chat/search"), SEARCH_TIMEOUT);
+        assert_eq!(request_timeout("GET", "/v1/chat/search?q=周报&limit=30"), SEARCH_TIMEOUT);
+        assert_eq!(request_timeout("get", "/v1/chat/search"), SEARCH_TIMEOUT);
+        assert_eq!(SEARCH_TIMEOUT, Duration::from_secs(60));
         assert_eq!(request_timeout("GET", "/v1/health"), DEFAULT_TIMEOUT);
         assert_eq!(request_timeout("POST", "/v1/tasks"), DEFAULT_TIMEOUT);
+        assert_eq!(request_timeout("POST", "/v1/chat/search"), DEFAULT_TIMEOUT);
+        assert_eq!(request_timeout("GET", "/v1/reminders/sync"), DEFAULT_TIMEOUT);
+        assert_eq!(request_timeout("GET", "/v1/wechat/image-key/auto"), DEFAULT_TIMEOUT);
     }
 
     #[tokio::test]

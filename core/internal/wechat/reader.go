@@ -116,6 +116,10 @@ type Reader struct {
 	contacts    map[string]contactEntry
 	strangers   map[string]contactEntry
 	roomMembers map[string]map[string]string
+
+	// shardCache is the Service-level read-only message shard cache. It is nil
+	// for standalone NewReader roots, which open temporary handles per borrow.
+	shardCache *shardCache
 }
 
 // NewReader creates a reader for a decrypted account directory.
@@ -922,21 +926,25 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 	if len(allDBs) == 0 {
 		return nil, ErrNotDecrypted
 	}
-	msgDBs := filterMessageDBsByTimeRange(ctx, allDBs, q)
+	msgDBs := r.filterMessageDBsByTimeRange(ctx, allDBs, q)
 	table := "Msg_" + md5Hex(talkerID)
 	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
 	out := []Message{}
 
 	for _, mdb := range msgDBs {
-		db, err := openReadOnly(mdb.path)
+		lease, err := r.borrowShard(ctx, mdb.path)
 		if err != nil {
 			if errors.Is(err, ErrNotDecrypted) {
 				continue
 			}
 			return nil, err
 		}
-		msgs, err := r.queryMessages(ctx, db, table, talkerID, isChatroom, mdb.rel, q)
-		_ = db.Close()
+		if !lease.shard.msgTables[table] {
+			lease.release()
+			continue
+		}
+		msgs, err := r.queryMessages(ctx, lease.shard, table, talkerID, isChatroom, mdb.rel, q)
+		lease.release()
 		if err != nil {
 			return nil, err
 		}
@@ -963,27 +971,23 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 	return out, nil
 }
 
-func queryShardStartTime(ctx context.Context, path string) int64 {
-	db, err := openReadOnly(path)
+// shardStartTime returns the shard's TimeStamp start time through the cached
+// shard handle so the TimeStamp query runs once per file version instead of
+// re-opening every message_*.db on every GetMessages call.
+func (r *Reader) shardStartTime(ctx context.Context, path string) int64 {
+	lease, err := r.borrowShard(ctx, path)
 	if err != nil {
 		return 0
 	}
-	defer db.Close()
-	var raw any
-	if err := db.QueryRowContext(ctx, "SELECT timestamp FROM TimeStamp LIMIT 1").Scan(&raw); err != nil {
-		return 0
-	}
-	ts := asInt64(raw)
-	if ts < 0 {
-		return 0
-	}
+	ts := lease.shard.startTime
+	lease.release()
 	return ts
 }
 
 // filterMessageDBsByTimeRange prunes message shards whose TimeStamp-derived
 // [StartTime, EndTime) window cannot overlap the requested create_time range.
 // Shards with an unknown StartTime (0) are always included for safety.
-func filterMessageDBsByTimeRange(ctx context.Context, dbs []messageDB, q MessageQuery) []messageDB {
+func (r *Reader) filterMessageDBsByTimeRange(ctx context.Context, dbs []messageDB, q MessageQuery) []messageDB {
 	if len(dbs) == 0 {
 		return dbs
 	}
@@ -991,7 +995,7 @@ func filterMessageDBsByTimeRange(ctx context.Context, dbs []messageDB, q Message
 		return dbs
 	}
 	for i := range dbs {
-		dbs[i].startTime = queryShardStartTime(ctx, dbs[i].path)
+		dbs[i].startTime = r.shardStartTime(ctx, dbs[i].path)
 	}
 	sort.SliceStable(dbs, func(i, j int) bool {
 		if dbs[i].startTime != dbs[j].startTime {
@@ -1041,7 +1045,7 @@ func (r *Reader) shardsForRange(ctx context.Context, startTime, endTime int64) [
 	if len(all) == 0 {
 		return nil
 	}
-	pruned := filterMessageDBsByTimeRange(ctx, all, MessageQuery{
+	pruned := r.filterMessageDBsByTimeRange(ctx, all, MessageQuery{
 		StartTime: startTime,
 		EndTime:   endTime,
 	})
@@ -1076,7 +1080,7 @@ func loadMessageTableNames(ctx context.Context, db *sql.DB) (map[string]bool, er
 	return out, nil
 }
 
-func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel string, q MessageQuery) ([]Message, error) {
+func (r *Reader) queryMessages(ctx context.Context, sh *cachedShard, table, talkerID string, isChatroom bool, rel string, q MessageQuery) ([]Message, error) {
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 6)
 	if q.WatermarkTS > 0 {
@@ -1107,7 +1111,9 @@ func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID 
 	if q.Limit > 0 {
 		limit = q.Limit
 	}
-	return r.queryMessagesSQL(ctx, db, table, talkerID, isChatroom, rel, clause, args, order, limit)
+	tm := sh.tableMetaFor(ctx, table)
+	return r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, rel, clause, args, order, limit,
+		shardSQLMeta(sh, tm, false))
 }
 
 var msgTableNameRe = regexp.MustCompile(`^Msg_[0-9a-f]{32}$`)
@@ -1262,6 +1268,9 @@ type messageSQLMeta struct {
 	idMap          map[int64]string
 	idMapLoaded    bool
 	orderBySortSeq bool
+	hasRealSender  bool
+	hasPackedInfo  bool
+	columnsLoaded  bool
 }
 
 // queryMessagesSQL executes one bounded message query against an already-open
@@ -1293,8 +1302,12 @@ func (r *Reader) queryMessagesSQLWithMeta(ctx context.Context, db *sql.DB, table
 	if order != "DESC" {
 		order = "ASC"
 	}
-	hasRealSender := hasColumn(ctx, db, table, "real_sender_id")
-	hasPackedInfo := hasColumn(ctx, db, table, "packed_info_data")
+	hasRealSender := meta.hasRealSender
+	hasPackedInfo := meta.hasPackedInfo
+	if !meta.columnsLoaded {
+		hasRealSender = hasColumn(ctx, db, table, "real_sender_id")
+		hasPackedInfo = hasColumn(ctx, db, table, "packed_info_data")
+	}
 	cols := "sort_seq, create_time, local_type, message_content, compress_content, status, source"
 	if hasRealSender {
 		cols += ", real_sender_id"

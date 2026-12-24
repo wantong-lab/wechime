@@ -100,9 +100,12 @@ awk '/^--- rendered plist begin ---$/{flag=1;next}/^--- rendered plist end ---$/
 plutil -lint "$RENDERED" >/dev/null || fail "rendered plist failed plutil -lint"
 assert_not_contains "$(cat "$RENDERED")" "<stuff>" "rendered plist unescaped xml"
 assert_contains "$(cat "$RENDERED")" "&amp; tools/core-daemon" "rendered plist escaped binary path"
-for key in RunAtLoad KeepAlive ProcessType Background StandardOutPath StandardErrorPath; do
+for key in RunAtLoad KeepAlive ProcessType StandardOutPath StandardErrorPath; do
 	assert_contains "$(cat "$RENDERED")" "$key" "rendered plist key $key"
 done
+assert_eq "$(plutil -extract ProcessType raw -o - "$RENDERED")" "Standard" "rendered plist ProcessType"
+assert_not_contains "$(cat "$RENDERED")" "LowPriorityIO" "rendered plist LowPriorityIO absent"
+assert_not_contains "$(cat "$RENDERED")" "<string>Background</string>" "rendered plist ProcessType not Background"
 assert_not_contains "$(cat "$RENDERED")" "{{" "rendered plist has unsubstituted tokens"
 pass "install_agent.sh --dry-run renders valid XML-escaped plist with zero side effects"
 
@@ -170,7 +173,8 @@ assert_eq "$(plutil -extract EnvironmentVariables.WX_TODO_HOME raw -o - "$PLIST_
 assert_eq "$(plutil -extract EnvironmentVariables.HOME raw -o - "$PLIST_PATH")" "$HOME" "plist HOME"
 assert_eq "$(plutil -extract RunAtLoad raw -o - "$PLIST_PATH")" "true" "plist RunAtLoad"
 assert_eq "$(plutil -extract KeepAlive raw -o - "$PLIST_PATH")" "true" "plist KeepAlive"
-assert_eq "$(plutil -extract ProcessType raw -o - "$PLIST_PATH")" "Background" "plist ProcessType"
+assert_eq "$(plutil -extract ProcessType raw -o - "$PLIST_PATH")" "Standard" "plist ProcessType"
+assert_not_contains "$(cat "$PLIST_PATH")" "LowPriorityIO" "installed plist LowPriorityIO absent"
 assert_eq "$(plutil -extract StandardOutPath raw -o - "$PLIST_PATH")" "$REAL_HOME/logs/core.stdout.log" "plist stdout log"
 assert_eq "$(plutil -extract StandardErrorPath raw -o - "$PLIST_PATH")" "$REAL_HOME/logs/core.stderr.log" "plist stderr log"
 [ -d "$REAL_HOME/logs" ] || fail "install did not create log directory"

@@ -2,9 +2,7 @@ package wechat
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"os"
 	"sort"
 	"strings"
@@ -427,53 +425,40 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 		scanCap = maxSearchBroadScanPerTalker
 	}
 
-	// Resolve overlapping shards once (newest first) and open each database
-	// once, preloading message tables and Name2Id for reuse across all talkers.
+	// Resolve overlapping shards once (newest first) and borrow each cached
+	// read-only handle once, reusing preloaded Msg_ table names, Name2Id and
+	// per-table metadata across all talkers.
 	shardList := r.shardsForRange(ctx, q.StartTime, q.EndTime)
 	type searchShard struct {
-		rel            string
-		db             *sql.DB
-		existingTables map[string]bool
-		idMap          map[int64]string
-		epochSort      map[string]bool
+		lease *shardLease
+		sh    *cachedShard
+		rel   string
 	}
 	shards := make([]searchShard, 0, len(shardList))
 	defer func() {
 		for _, sh := range shards {
-			_ = sh.db.Close()
+			sh.lease.release()
 		}
 	}()
 	for _, mdb := range shardList {
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		db, err := openReadOnly(mdb.path)
+		lease, err := r.borrowShard(ctx, mdb.path)
 		if err != nil {
 			if errors.Is(err, ErrNotDecrypted) {
 				continue
 			}
-			return nil, err
-		}
-		tables, err := loadMessageTableNames(ctx, db)
-		if err != nil {
-			_ = db.Close()
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return nil, ctxErr
 			}
-			return nil, fmt.Errorf("inspect message tables in %s: %w", mdb.rel, err)
-		}
-		idMap := loadName2Id(ctx, db)
-		if err := ctx.Err(); err != nil {
-			_ = db.Close()
 			return nil, err
 		}
-		shards = append(shards, searchShard{
-			rel:            mdb.rel,
-			db:             db,
-			existingTables: tables,
-			idMap:          idMap,
-			epochSort:      make(map[string]bool),
-		})
+		if len(lease.shard.msgTables) == 0 {
+			lease.release()
+			continue
+		}
+		shards = append(shards, searchShard{lease: lease, sh: lease.shard, rel: mdb.rel})
 	}
 
 	// Push time-range and keyword filters into SQLite. Rows with any
@@ -517,22 +502,17 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 	}
 
 	queryShard := func(sh *searchShard, table, talkerID string, isChatroom bool, order string, limit int) ([]Message, error) {
-		if !sh.existingTables[table] {
+		if !sh.sh.msgTables[table] {
 			return nil, nil
 		}
-		epochSort, ok := sh.epochSort[table]
-		if !ok {
-			epochSort = usesEpochMillisSortSeq(ctx, sh.db, table)
-			sh.epochSort[table] = epochSort
+		tm := sh.sh.tableMetaFor(ctx, table)
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
+		epochSort := tm.epochSort
 		clause, args := buildSearchClause(epochSort)
-		return r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
-			clause, args, order, limit, messageSQLMeta{
-				skipTableCheck: true,
-				idMap:          sh.idMap,
-				idMapLoaded:    true,
-				orderBySortSeq: epochSort,
-			})
+		return r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
+			clause, args, order, limit, shardSQLMeta(sh.sh, tm, epochSort))
 	}
 
 	var matches []Message

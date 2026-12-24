@@ -203,6 +203,9 @@ func run() int {
 		logger.Warn("orchestrator shutdown incomplete", "error", err.Error())
 	}
 	cancelOrch()
+	if err := wechatSvc.Close(); err != nil {
+		logger.Warn("wechat service close failed", "error", err.Error())
+	}
 	if err := st.Close(); err != nil {
 		logger.Warn("store close failed", "error", err.Error())
 	}

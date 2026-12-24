@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 )
 
@@ -17,6 +18,13 @@ const (
 	// KeychainService is the generic-password service used for all app secrets.
 	KeychainService = "com.wxtodostudio.core"
 	llmKeyAccount   = "llm-api-key"
+
+	// keychainPositiveTTL bounds how long a found Keychain value is served from
+	// the process-local read cache.
+	keychainPositiveTTL = 60 * time.Second
+	// keychainNegativeTTL bounds how long a not-found result is cached so an
+	// external CLI tool (key-helper) saving a key is picked up within 5s.
+	keychainNegativeTTL = 5 * time.Second
 )
 
 type cliResult struct {
@@ -58,23 +66,85 @@ func (execRunner) Run(ctx context.Context, name string, stdin []byte, args ...st
 	return cliResult{stdout: out.Bytes(), stderr: errBuf.Bytes(), exitCode: code, err: err}
 }
 
+// keychainCacheEntry is one process-local Keychain read cache entry. found
+// distinguishes a cached value from a negative (not-found) lookup.
+type keychainCacheEntry struct {
+	value     string
+	found     bool
+	expiresAt time.Time
+}
+
 // KeychainStore stores secrets in the macOS login Keychain via the `security`
 // CLI (find-generic-password / add-generic-password / delete-generic-password).
 // Errors never include command arguments, which may contain secret values.
+// A bounded process-local read cache (positive 60s / negative 5s TTL) avoids
+// spawning `security` on every read; all writes refresh or invalidate it.
 type KeychainStore struct {
 	service      string
 	runner       commandRunner
 	mu           sync.Mutex
 	keychainPath string // test-only override; production uses the default Keychain
+	now          func() time.Time
+	cache        map[string]keychainCacheEntry
 }
 
 // NewKeychainStore creates a macOS Keychain-backed secret store.
 func NewKeychainStore() *KeychainStore {
-	return &KeychainStore{service: KeychainService, runner: execRunner{}}
+	return &KeychainStore{
+		service: KeychainService,
+		runner:  execRunner{},
+		now:     time.Now,
+		cache:   make(map[string]keychainCacheEntry),
+	}
 }
 
 func newKeychainStoreWithRunner(r commandRunner) *KeychainStore {
-	return &KeychainStore{service: KeychainService, runner: r}
+	return &KeychainStore{
+		service: KeychainService,
+		runner:  r,
+		now:     time.Now,
+		cache:   make(map[string]keychainCacheEntry),
+	}
+}
+
+func (k *KeychainStore) currentTime() time.Time {
+	if k.now != nil {
+		return k.now()
+	}
+	return time.Now()
+}
+
+// cacheLookup and friends require k.mu to be held.
+func (k *KeychainStore) cacheLookup(account string) (keychainCacheEntry, bool) {
+	if k.cache == nil {
+		return keychainCacheEntry{}, false
+	}
+	entry, ok := k.cache[account]
+	if !ok {
+		return keychainCacheEntry{}, false
+	}
+	if !k.currentTime().Before(entry.expiresAt) {
+		delete(k.cache, account)
+		return keychainCacheEntry{}, false
+	}
+	return entry, true
+}
+
+func (k *KeychainStore) cacheStore(account, value string, found bool, ttl time.Duration) {
+	if k.cache == nil {
+		k.cache = make(map[string]keychainCacheEntry)
+	}
+	k.cache[account] = keychainCacheEntry{
+		value:     value,
+		found:     found,
+		expiresAt: k.currentTime().Add(ttl),
+	}
+}
+
+func (k *KeychainStore) cacheInvalidate(account string) {
+	if k.cache != nil {
+		delete(k.cache, account)
+	}
 }
 
 func wechatAccountName(wxid string) string {
@@ -212,14 +282,7 @@ func sanitizeAccount(account string) string {
 	return account
 }
 
-func (k *KeychainStore) getWeChatKeysLocked(ctx context.Context, wxid string) (map[string]string, error) {
-	raw, found, err := k.find(ctx, wechatAccountName(wxid))
-	if err != nil {
-		return nil, err
-	}
-	if !found || strings.TrimSpace(raw) == "" {
-		return map[string]string{}, nil
-	}
+func decodeWeChatKeysJSON(raw string) (map[string]string, error) {
 	var keys map[string]string
 	if err := json.Unmarshal([]byte(raw), &keys); err != nil {
 		return nil, errors.New("secrets: keychain WeChat key entry is malformed")
@@ -227,6 +290,37 @@ func (k *KeychainStore) getWeChatKeysLocked(ctx context.Context, wxid string) (m
 	if keys == nil {
 		keys = map[string]string{}
 	}
+	return keys, nil
+}
+
+// getWeChatKeysLocked returns a fresh map copy (never shared cache state).
+func (k *KeychainStore) getWeChatKeysLocked(ctx context.Context, wxid string) (map[string]string, error) {
+	account := wechatAccountName(wxid)
+	if entry, ok := k.cacheLookup(account); ok {
+		if !entry.found || strings.TrimSpace(entry.value) == "" {
+			return map[string]string{}, nil
+		}
+		keys, err := decodeWeChatKeysJSON(entry.value)
+		if err != nil {
+			k.cacheInvalidate(account)
+			return nil, err
+		}
+		return keys, nil
+	}
+	raw, found, err := k.find(ctx, account)
+	if err != nil {
+		return nil, err
+	}
+	if !found || strings.TrimSpace(raw) == "" {
+		k.cacheStore(account, "", false, keychainNegativeTTL)
+		return map[string]string{}, nil
+	}
+	keys, err := decodeWeChatKeysJSON(raw)
+	if err != nil {
+		k.cacheInvalidate(account)
+		return nil, err
+	}
+	k.cacheStore(account, raw, true, keychainPositiveTTL)
 	return keys, nil
 }
 
@@ -260,6 +354,7 @@ func (k *KeychainStore) SaveWeChatKeys(ctx context.Context, wxid string, keys ma
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	account := wechatAccountName(wxid)
 	existing, err := k.getWeChatKeysLocked(ctx, wxid)
 	if err != nil {
 		return err
@@ -271,7 +366,12 @@ func (k *KeychainStore) SaveWeChatKeys(ctx context.Context, wxid string, keys ma
 	if err != nil {
 		return errors.New("secrets: encode WeChat keys failed")
 	}
-	return k.set(ctx, wechatAccountName(wxid), string(data))
+	if err := k.set(ctx, account, string(data)); err != nil {
+		k.cacheInvalidate(account)
+		return err
+	}
+	k.cacheStore(account, string(data), true, keychainPositiveTTL)
+	return nil
 }
 
 // GetWeChatImageKey returns the stored WeChat image AES key for wxid or ""
@@ -286,13 +386,21 @@ func (k *KeychainStore) GetWeChatImageKey(ctx context.Context, wxid string) (str
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if entry, ok := k.cacheLookup(account); ok {
+		if !entry.found {
+			return "", nil
+		}
+		return entry.value, nil
+	}
 	raw, found, err := k.find(ctx, account)
 	if err != nil {
 		return "", err
 	}
 	if !found {
+		k.cacheStore(account, "", false, keychainNegativeTTL)
 		return "", nil
 	}
+	k.cacheStore(account, raw, true, keychainPositiveTTL)
 	return raw, nil
 }
 
@@ -314,7 +422,12 @@ func (k *KeychainStore) SetWeChatImageKey(ctx context.Context, wxid, key string)
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.set(ctx, account, key)
+	if err := k.set(ctx, account, key); err != nil {
+		k.cacheInvalidate(account)
+		return err
+	}
+	k.cacheStore(account, key, true, keychainPositiveTTL)
+	return nil
 }
 
 // DeleteWeChatImageKey removes the WeChat image AES key for wxid.
@@ -331,7 +444,12 @@ func (k *KeychainStore) DeleteWeChatImageKey(ctx context.Context, wxid string) e
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
-	return k.delete(ctx, account)
+	if err := k.delete(ctx, account); err != nil {
+		k.cacheInvalidate(account)
+		return err
+	}
+	k.cacheStore(account, "", false, keychainNegativeTTL)
+	return nil
 }
 
 // GetLLMAPIKey returns the stored LLM API key or "" when unset.
@@ -341,14 +459,23 @@ func (k *KeychainStore) GetLLMAPIKey(ctx context.Context) (string, error) {
 	}
 	k.mu.Lock()
 	defer k.mu.Unlock()
+	if entry, ok := k.cacheLookup(llmKeyAccount); ok {
+		if !entry.found {
+			return "", nil
+		}
+		return entry.value, nil
+	}
 	raw, found, err := k.find(ctx, llmKeyAccount)
 	if err != nil {
 		return "", err
 	}
 	if !found {
+		k.cacheStore(llmKeyAccount, "", false, keychainNegativeTTL)
 		return "", nil
 	}
-	return strings.TrimSpace(raw), nil
+	val := strings.TrimSpace(raw)
+	k.cacheStore(llmKeyAccount, val, true, keychainPositiveTTL)
+	return val, nil
 }
 
 // SaveLLMAPIKey stores the API key, or deletes the Keychain item when empty.
@@ -360,9 +487,19 @@ func (k *KeychainStore) SaveLLMAPIKey(ctx context.Context, key string) error {
 	defer k.mu.Unlock()
 	key = strings.TrimSpace(key)
 	if key == "" {
-		return k.delete(ctx, llmKeyAccount)
+		if err := k.delete(ctx, llmKeyAccount); err != nil {
+			k.cacheInvalidate(llmKeyAccount)
+			return err
+		}
+		k.cacheStore(llmKeyAccount, "", false, keychainNegativeTTL)
+		return nil
 	}
-	return k.set(ctx, llmKeyAccount, key)
+	if err := k.set(ctx, llmKeyAccount, key); err != nil {
+		k.cacheInvalidate(llmKeyAccount)
+		return err
+	}
+	k.cacheStore(llmKeyAccount, key, true, keychainPositiveTTL)
+	return nil
 }
 
 // MaskKey redacts a secret.

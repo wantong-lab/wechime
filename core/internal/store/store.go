@@ -81,7 +81,7 @@ func Open(ctx context.Context, path string, opts ...Options) (*Store, error) {
 		o.BusyTimeoutMS = 5000
 	}
 	if o.MaxOpenConns <= 0 {
-		o.MaxOpenConns = 16
+		o.MaxOpenConns = 4
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
@@ -103,7 +103,11 @@ func Open(ctx context.Context, path string, opts ...Options) (*Store, error) {
 		return nil, fmt.Errorf("store: open db: %w", err)
 	}
 	db.SetMaxOpenConns(o.MaxOpenConns)
-	db.SetMaxIdleConns(4)
+	maxIdle := o.MaxOpenConns
+	if maxIdle > 2 {
+		maxIdle = 2
+	}
+	db.SetMaxIdleConns(maxIdle)
 	if err := db.PingContext(ctx); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("store: ping db: %w", err)

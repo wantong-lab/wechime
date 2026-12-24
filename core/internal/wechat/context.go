@@ -2,9 +2,7 @@ package wechat
 
 import (
 	"context"
-	"database/sql"
 	"errors"
-	"fmt"
 	"sort"
 	"strings"
 
@@ -109,34 +107,36 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 	table := "Msg_" + md5Hex(talkerID)
 	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
 
-	type shard struct {
-		db        *sql.DB
-		rel       string
-		epochSort bool
+	type contextShard struct {
+		lease *shardLease
+		sh    *cachedShard
+		rel   string
+		tm    shardTableMeta
 	}
-	var shards []shard
+	var shards []contextShard
 	defer func() {
 		for _, sh := range shards {
-			_ = sh.db.Close()
+			sh.lease.release()
 		}
 	}()
 	for _, mdb := range msgDBs {
-		db, err := openReadOnly(mdb.path)
+		lease, err := r.borrowShard(ctx, mdb.path)
 		if err != nil {
 			if errors.Is(err, ErrNotDecrypted) {
 				continue
 			}
 			return nil, err
 		}
-		var exists int
-		if err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists); err != nil {
-			_ = db.Close()
-			if errors.Is(err, sql.ErrNoRows) {
-				continue
-			}
-			return nil, fmt.Errorf("inspect message table in %s: %w", mdb.rel, err)
+		if !lease.shard.msgTables[table] {
+			lease.release()
+			continue
 		}
-		shards = append(shards, shard{db: db, rel: mdb.rel, epochSort: usesEpochMillisSortSeq(ctx, db, table)})
+		tm := lease.shard.tableMetaFor(ctx, table)
+		if err := ctx.Err(); err != nil {
+			lease.release()
+			return nil, err
+		}
+		shards = append(shards, contextShard{lease: lease, sh: lease.shard, rel: mdb.rel, tm: tm})
 	}
 	if len(shards) == 0 {
 		return res, nil
@@ -147,8 +147,9 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 	var anchor *Message
 	if sourceSeq > 0 {
 		for _, sh := range shards {
-			msgs, err := r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
-				" WHERE sort_seq = ?", []any{sourceSeq}, "ASC", 1)
+			msgs, err := r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
+				" WHERE sort_seq = ?", []any{sourceSeq}, "ASC", 1,
+				shardSQLMeta(sh.sh, sh.tm, sh.tm.epochSort))
 			if err != nil {
 				return nil, err
 			}
@@ -165,13 +166,14 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 		for _, sh := range shards {
 			var msgs []Message
 			var err error
-			if sh.epochSort {
-				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+			if sh.tm.epochSort {
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
 					" WHERE sort_seq <= ?", []any{sourceTime*1000 + 999}, "DESC", 1,
-					messageSQLMeta{orderBySortSeq: true})
+					shardSQLMeta(sh.sh, sh.tm, true))
 			} else {
-				msgs, err = r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
-					" WHERE create_time <= ?", []any{sourceTime}, "DESC", 1)
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
+					" WHERE create_time <= ?", []any{sourceTime}, "DESC", 1,
+					shardSQLMeta(sh.sh, sh.tm, false))
 			}
 			if err != nil {
 				return nil, err
@@ -195,14 +197,15 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 		for _, sh := range shards {
 			var msgs []Message
 			var err error
-			if sh.epochSort && anchor.Seq >= epochMillisSortSeqMin {
-				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+			if sh.tm.epochSort && anchor.Seq >= epochMillisSortSeqMin {
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
 					" WHERE sort_seq < ?", []any{anchor.Seq}, "DESC", before,
-					messageSQLMeta{orderBySortSeq: true})
+					shardSQLMeta(sh.sh, sh.tm, true))
 			} else {
-				msgs, err = r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
 					" WHERE (create_time < ? OR (create_time = ? AND sort_seq < ?))",
-					[]any{anchor.Time, anchor.Time, anchor.Seq}, "DESC", before)
+					[]any{anchor.Time, anchor.Time, anchor.Seq}, "DESC", before,
+					shardSQLMeta(sh.sh, sh.tm, false))
 			}
 			if err != nil {
 				return nil, err
@@ -222,14 +225,15 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 		for _, sh := range shards {
 			var msgs []Message
 			var err error
-			if sh.epochSort && anchor.Seq >= epochMillisSortSeqMin {
-				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+			if sh.tm.epochSort && anchor.Seq >= epochMillisSortSeqMin {
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
 					" WHERE sort_seq > ?", []any{anchor.Seq}, "ASC", after,
-					messageSQLMeta{orderBySortSeq: true})
+					shardSQLMeta(sh.sh, sh.tm, true))
 			} else {
-				msgs, err = r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				msgs, err = r.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
 					" WHERE (create_time > ? OR (create_time = ? AND sort_seq > ?))",
-					[]any{anchor.Time, anchor.Time, anchor.Seq}, "ASC", after)
+					[]any{anchor.Time, anchor.Time, anchor.Seq}, "ASC", after,
+					shardSQLMeta(sh.sh, sh.tm, false))
 			}
 			if err != nil {
 				return nil, err
