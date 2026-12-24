@@ -1509,7 +1509,7 @@ export function SettingsTab() {
               <div>
                 <dt>版本</dt>
                 <dd>
-                  App v{hostStatus?.appVersion ?? '1.7.0'}
+                  App v{hostStatus?.appVersion ?? '1.8.0'}
                   {hostStatus?.coreVersion ? ` · Core v${hostStatus.coreVersion}` : ''}
                 </dd>
               </div>

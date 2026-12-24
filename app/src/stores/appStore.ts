@@ -67,11 +67,14 @@ export interface SyncProgressState {
 export interface LastSyncSummary {
   runId: string;
   mode: string;
+  status: string;
   tasksCreated: number;
   tasksUpdated: number;
   sessionsScanned: number;
   messagesScanned: number;
   sessionsFailed: number;
+  sessionsDeferred: number;
+  skippedVoiceMessages: number;
   totalNewMessages: number;
   error: string | null;
   at: string;
@@ -152,6 +155,8 @@ export interface AppStoreData {
   syncing: boolean;
   syncProgress: SyncProgressState | null;
   lastSyncSummary: LastSyncSummary | null;
+  /** Active sessions deferred from the latest sync run / health snapshot. */
+  deferredSessions: number;
   updatingIds: Record<string, boolean>;
   creatingTask: boolean;
   clearingDone: boolean;
@@ -342,6 +347,7 @@ function createInitialData(): AppStoreData {
     syncing: false,
     syncProgress: null,
     lastSyncSummary: null,
+    deferredSessions: 0,
     updatingIds: {},
     creatingTask: false,
     clearingDone: false,
@@ -493,11 +499,14 @@ function summaryFromRun(run: SyncRun): LastSyncSummary {
   return {
     runId: run.id,
     mode: run.mode,
+    status: run.status,
     tasksCreated: run.tasksCreated,
     tasksUpdated: run.tasksUpdated,
     sessionsScanned: run.sessionsScanned,
     messagesScanned: run.messagesScanned,
     sessionsFailed: run.sessionsFailed ?? 0,
+    sessionsDeferred: run.sessionsDeferred ?? 0,
+    skippedVoiceMessages: run.skippedVoiceMessages ?? 0,
     totalNewMessages: run.totalNewMessages ?? run.messagesScanned,
     error: run.error,
     at: run.finishedAt ?? run.startedAt ?? new Date().toISOString(),
@@ -517,9 +526,21 @@ function syncToastFor(summary: LastSyncSummary, status = 'completed'): { kind: T
     return { kind: 'error', text: `同步失败：${detail}` };
   }
   if (summary.sessionsFailed > 0) {
+    if (summary.sessionsDeferred > 0) {
+      return {
+        kind: 'warn',
+        text: `同步完成：新增 ${summary.tasksCreated} 条待办（${summary.sessionsFailed} 个会话失败，${summary.sessionsDeferred} 个待后续补扫）`,
+      };
+    }
     return {
       kind: 'warn',
       text: `同步完成 · 新增 ${summary.tasksCreated} 条待办 · ${summary.sessionsFailed} 个会话失败`,
+    };
+  }
+  if (summary.sessionsDeferred > 0) {
+    return {
+      kind: 'info',
+      text: `同步完成：新增 ${summary.tasksCreated} 条待办，已扫描 ${summary.sessionsScanned} 个会话，另有 ${summary.sessionsDeferred} 个活跃会话待后续补扫`,
     };
   }
   return { kind: 'success', text: `同步完成 · 新增 ${summary.tasksCreated} 条待办` };
@@ -605,16 +626,50 @@ export const useAppStore = create<AppStore>()((set, get) => {
     const current = get();
     if (!running) {
       if (current.syncing) {
+        const expectedRunId = pollingRunId ?? current.syncProgress?.runId ?? '';
+        const trackedRun = pollingRunId !== null || expectedRunId !== '';
         stopPolling();
         set({ syncing: false, syncProgress: null });
         void get().refreshTasks();
-        void get().refreshSyncRuns();
+        if (trackedRun) void reconcileFinishedRun(expectedRunId);
+        else void get().refreshSyncRuns();
       }
       return;
     }
     if (!current.syncing) {
       set({ syncing: true, syncProgress: makeProgress('', 'working', '正在同步微信群消息…') });
       scheduleSyncPolling('');
+    }
+  }
+
+  /**
+   * Reconcile a finished run that was observed via health (`sync_running:false`)
+   * instead of SSE `sync.completed` or the polling loop. Uses the same summary
+   * and toast semantics, and never overwrites or re-toasts a handled run.
+   */
+  async function reconcileFinishedRun(expectedRunId: string): Promise<void> {
+    try {
+      const runs = await getActiveProvider().client.listSyncRuns();
+      if (get().syncing) return;
+      set({ syncRuns: runs });
+      const run = expectedRunId
+        ? runs.find((item) => item.id === expectedRunId)
+        : pickLatestFinishedRun(runs);
+      if (!run || !run.id) return;
+      const status = run.status.trim().toLowerCase();
+      if (status !== 'completed' && status !== 'failed' && status !== 'error') return;
+      if (completedRunIds.has(run.id)) return;
+      completedRunIds.add(run.id);
+      if (get().lastSyncSummary?.runId !== run.id) {
+        const summary = summaryFromRun(run);
+        set({ lastSyncSummary: summary, deferredSessions: summary.sessionsDeferred });
+        const toast = syncToastFor(summary, run.status);
+        get().pushToast(toast.kind, toast.text);
+      }
+      // Re-read cumulative deferred counts from /v1/health (same as SSE/polling).
+      void get().refreshHealth();
+    } catch {
+      // transient errors: leave state as-is; next refresh reconciles
     }
   }
 
@@ -653,6 +708,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       syncRuns: [],
       syncProgress: null,
       lastSyncSummary: null,
+      deferredSessions: 0,
       syncing: false,
       syncingReminders: false,
       llmTest: null,
@@ -758,6 +814,8 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (healthFresh) {
         patch.health = healthR.value;
         appliedHealth = healthR.value;
+        const healthDeferred = healthR.value.deferredSessions ?? healthR.value.lastRunSessionsDeferred;
+        if (typeof healthDeferred === 'number') patch.deferredSessions = healthDeferred;
       }
       if (configR.status === 'fulfilled' && isLatestResourceVersion('config', tokens.config)) {
         patch.config = configR.value;
@@ -773,7 +831,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
         patch.syncRuns = runsR.value;
         if (runsR.value.length > 0) {
           const latest = pickLatestFinishedRun(runsR.value);
-          if (latest) patch.lastSyncSummary = summaryFromRun(latest);
+          if (latest) {
+            patch.lastSyncSummary = summaryFromRun(latest);
+            if (patch.deferredSessions === undefined) {
+              patch.deferredSessions = latest.sessionsDeferred ?? 0;
+            }
+          }
         }
       }
       if (get().providerMode === 'mock') {
@@ -810,7 +873,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
         (value) => {
           if (!isLatestResourceVersion('health', token)) return;
           applied = value;
-          set({ health: value });
+          const healthDeferred = value.deferredSessions ?? value.lastRunSessionsDeferred;
+          set({
+            health: value,
+            ...(typeof healthDeferred === 'number' ? { deferredSessions: healthDeferred } : {}),
+          });
         },
       );
       if (ok && get().providerMode === 'live') set({ connected: true, connectionError: null });
@@ -883,17 +950,25 @@ export const useAppStore = create<AppStore>()((set, get) => {
           const summary: LastSyncSummary = {
             runId: completed.runId,
             mode: completed.mode,
+            status: completed.status,
             tasksCreated: completed.tasksCreated,
             tasksUpdated: completed.tasksUpdated,
             sessionsScanned: completed.sessionsScanned,
             messagesScanned: completed.totalNewMessages,
             sessionsFailed: completed.sessionsFailed,
+            sessionsDeferred: completed.sessionsDeferred ?? 0,
+            skippedVoiceMessages: completed.skippedVoiceMessages ?? 0,
             totalNewMessages: completed.totalNewMessages,
             error: completed.error,
             at: new Date().toISOString(),
           };
           stopPolling();
-          set({ syncing: false, syncProgress: null, lastSyncSummary: summary });
+          set({
+            syncing: false,
+            syncProgress: null,
+            lastSyncSummary: summary,
+            deferredSessions: summary.sessionsDeferred,
+          });
           const alreadyHandled = completed.runId !== '' && completedRunIds.has(completed.runId);
           if (!alreadyHandled) {
             if (completed.runId !== '') completedRunIds.add(completed.runId);
@@ -1788,13 +1863,20 @@ export const useAppStore = create<AppStore>()((set, get) => {
       try {
         const runs = await getActiveProvider().client.listSyncRuns();
         const run = (runId ? runs.find((item) => item.id === runId) : undefined) ?? runs[0];
-        if (run && (run.status === 'completed' || run.status === 'failed' || run.status === 'error')) {
+        const runStatus = run?.status.trim().toLowerCase() ?? '';
+        if (run && (runStatus === 'completed' || runStatus === 'failed' || runStatus === 'error')) {
           stopPolling();
           const summary = summaryFromRun(run);
-          set({ syncing: false, syncProgress: null, syncRuns: runs, lastSyncSummary: summary });
+          set({
+            syncing: false,
+            syncProgress: null,
+            syncRuns: runs,
+            lastSyncSummary: summary,
+            deferredSessions: summary.sessionsDeferred,
+          });
           if (!completedRunIds.has(run.id)) {
             completedRunIds.add(run.id);
-            const toast = syncToastFor(summary, run.status);
+            const toast = syncToastFor(summary, runStatus);
             get().pushToast(toast.kind, toast.text);
           }
           void get().refreshTasks();

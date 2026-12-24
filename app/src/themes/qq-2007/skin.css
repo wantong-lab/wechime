@@ -7881,3 +7881,31 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   right: 8px;
   max-width: calc(100% - 16px);
 }
+
+/* v1.8 — compact actionable deferred-session pill (shown only when count > 0) */
+.qq-deferred-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  height: 21px;
+  padding: 0 6px;
+  border-radius: 10px;
+  border: 1px solid #e6c169;
+  background: #fff4d6;
+  color: #75500a;
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.qq-deferred-pill:hover:not(:disabled) {
+  background: #ffedc4;
+  border-color: #d9ad4f;
+}
+
+.qq-deferred-pill:disabled {
+  opacity: 0.55;
+  cursor: default;
+}

@@ -36,6 +36,7 @@ import type {
   RemindersSyncOptions,
   RemindersSyncResult,
   SortMode,
+  SyncCoverage,
   SyncRequest,
   SyncRun,
   SyncStartResponse,
@@ -1130,6 +1131,9 @@ function seedRuns(now: Date): SyncRun[] {
       lookbackHours: null,
       sessionsScanned: 8,
       messagesScanned: 146,
+      sessionsFailed: 0,
+      sessionsDeferred: 0,
+      skippedVoiceMessages: 0,
       tasksCreated: 2,
       tasksUpdated: 1,
       error: null,
@@ -1143,6 +1147,9 @@ function seedRuns(now: Date): SyncRun[] {
       lookbackHours: 3,
       sessionsScanned: 6,
       messagesScanned: 92,
+      sessionsFailed: 0,
+      sessionsDeferred: 0,
+      skippedVoiceMessages: 0,
       tasksCreated: 1,
       tasksUpdated: 0,
       error: null,
@@ -1367,7 +1374,7 @@ export class MockCoreClient implements CoreClient {
     await this.simulate();
     return {
       ok: true,
-      version: '1.7.0-mock',
+      version: '1.8.0-mock',
       wechatReady: true,
       accountWxid: 'wxid_dm****mock',
       decryptedDbs: this.decryptedDbs,
@@ -1647,6 +1654,9 @@ export class MockCoreClient implements CoreClient {
       lookbackHours: request.mode === 'rescan' ? request.lookback_hours ?? 3 : null,
       sessionsScanned: 0,
       messagesScanned: 0,
+      sessionsFailed: 0,
+      sessionsDeferred: 0,
+      skippedVoiceMessages: 0,
       tasksCreated: 0,
       tasksUpdated: 0,
       error: null,
@@ -1699,6 +1709,8 @@ export class MockCoreClient implements CoreClient {
         sessionsScanned: sessions,
         messagesScanned: messages,
         sessionsFailed: 0,
+        sessionsDeferred: 0,
+        skippedVoiceMessages: 0,
         totalNewMessages: messages,
         tasksCreated: created,
         tasksUpdated: 0,
@@ -1714,6 +1726,8 @@ export class MockCoreClient implements CoreClient {
         mode: request.mode,
         sessions_scanned: sessions,
         sessions_failed: 0,
+        sessions_deferred: 0,
+        skipped_voice_messages: 0,
         total_new_messages: messages,
         messages_scanned: messages,
         tasks_created: created,
@@ -1760,6 +1774,26 @@ export class MockCoreClient implements CoreClient {
   async listSyncRuns(): Promise<SyncRun[]> {
     await this.simulate();
     return clone(this.runs);
+  }
+
+  async getSyncCoverage(): Promise<SyncCoverage> {
+    await this.simulate();
+    const latest = this.runs[0];
+    const deferred = latest?.sessionsDeferred ?? 0;
+    const skippedLastRun = latest?.skippedVoiceMessages ?? 0;
+    const skippedTotal = this.runs.reduce(
+      (total, run) => total + Math.max(0, run.skippedVoiceMessages ?? 0),
+      0,
+    );
+    return {
+      account: 'wxid_dm****mock',
+      deferredSessions: deferred,
+      failedSessions: latest?.sessionsFailed ?? 0,
+      oldestDeferredAt: deferred > 0 ? (latest?.finishedAt ?? latest?.startedAt ?? null) : null,
+      skippedVoiceTotal: skippedTotal,
+      lastRunSessionsDeferred: deferred,
+      lastRunSkippedVoice: skippedLastRun,
+    };
   }
 
   async wechatStatus(): Promise<WechatStatus> {

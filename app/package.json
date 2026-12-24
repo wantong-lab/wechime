@@ -1,7 +1,7 @@
 {
   "name": "wx-todo-studio-app",
   "private": true,
-  "version": "1.7.0",
+  "version": "1.8.0",
   "type": "module",
   "description": "wx-todo-studio desktop host — Tauri 2 thin shell + React 19 SPA with retro QQ 2007 theme",
   "scripts": {

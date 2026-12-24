@@ -73,7 +73,15 @@ function truncate(text: string, max: number): string {
 export interface SyncTextOptions {
   syncing: boolean;
   progressMessage?: string;
-  lastSyncSummary: { at: string; tasksCreated: number; mode: string } | null;
+  lastSyncSummary: {
+    at: string;
+    tasksCreated: number;
+    mode: string;
+    status?: string;
+    sessionsFailed?: number;
+    sessionsDeferred?: number;
+    error?: string | null;
+  } | null;
   healthLastSync: string | null;
   now: Date;
 }
@@ -85,6 +93,19 @@ export function buildSyncText(options: SyncTextOptions): string {
   if (!at) return '尚未同步';
   const relative = formatRelativeTime(at, now);
   if (lastSyncSummary && lastSyncSummary.at === at) {
+    const status = (lastSyncSummary.status ?? '').trim().toLowerCase();
+    if (status === 'failed' || status === 'error' || (lastSyncSummary.error ?? '').trim() !== '') {
+      return `上次同步失败 · ${relative}`;
+    }
+    const failed = lastSyncSummary.sessionsFailed ?? 0;
+    const deferred = lastSyncSummary.sessionsDeferred ?? 0;
+    if (failed > 0) {
+      const deferredPart = deferred > 0 ? `，${deferred} 个待补扫` : '';
+      return `上次同步 ${relative} · ${failed} 个会话失败${deferredPart}`;
+    }
+    if (deferred > 0) {
+      return `上次同步 ${relative} · 新增 ${lastSyncSummary.tasksCreated} 条 · ${deferred} 个待补扫`;
+    }
     return `上次同步 ${relative} · 新增 ${lastSyncSummary.tasksCreated} 条`;
   }
   return `上次同步 ${relative}`;

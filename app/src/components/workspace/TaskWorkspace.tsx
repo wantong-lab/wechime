@@ -70,7 +70,9 @@ export function TaskWorkspace() {
   const doneTotal = useAppStore((state) => state.doneTotal);
   const filter = useAppStore((state) => state.filter);
   const sort = useAppStore((state) => state.sort);
+  const syncing = useAppStore((state) => state.syncing);
   const syncProgress = useAppStore((state) => state.syncProgress);
+  const deferredSessions = useAppStore((state) => state.deferredSessions);
   const updatingIds = useAppStore((state) => state.updatingIds);
   const creatingTask = useAppStore((state) => state.creatingTask);
   const clearingDone = useAppStore((state) => state.clearingDone);
@@ -91,6 +93,7 @@ export function TaskWorkspace() {
   const clearDone = useAppStore((state) => state.clearDone);
   const bulkTasks = useAppStore((state) => state.bulkTasks);
   const copyDailyDigest = useAppStore((state) => state.copyDailyDigest);
+  const runSync = useAppStore((state) => state.runSync);
   const pushToast = useAppStore((state) => state.pushToast);
   const openTaskContext = useAppStore((state) => state.openTaskContext);
 
@@ -218,6 +221,18 @@ export function TaskWorkspace() {
           <span className="qq-paper__count-pill" title="当前视图待办数">
             {visibleTasks.length} 条
           </span>
+          {deferredSessions > 0 ? (
+            <button
+              type="button"
+              className="qq-deferred-pill"
+              title={`立即补扫 ${deferredSessions} 个活跃会话`}
+              disabled={syncing}
+              onClick={() => void runSync('incremental')}
+            >
+              <Glyph name="refresh" size={11} />
+              <span>待补扫 {deferredSessions}</span>
+            </button>
+          ) : null}
         </div>
         <div className="qq-paper__actions">
           <button
