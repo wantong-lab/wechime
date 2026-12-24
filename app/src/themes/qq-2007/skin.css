@@ -181,6 +181,7 @@
   background: radial-gradient(circle at 35% 25%, #ffffff, #d9eeff 55%, #b6d9fb 100%);
   border: 1px solid rgba(255, 255, 255, 0.92);
   box-shadow: 0 1px 2px rgba(6, 28, 66, 0.5);
+  pointer-events: none;
 }
 
 .qq-titlebar__title {
@@ -4082,6 +4083,8 @@
     0 2px 5px rgba(8, 32, 75, 0.35);
   color: #ffffff;
   font-family: var(--qq-font-ui);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .qq-pill__gloss {
@@ -4108,6 +4111,15 @@
   display: grid;
   place-items: center;
   cursor: grab;
+}
+
+.qq-pill__grip:active {
+  cursor: grabbing;
+}
+
+/* Let Tauri's drag-region hit test land on the grip itself, never its SVG. */
+.qq-pill__grip > * {
+  pointer-events: none;
 }
 
 .qq-pill__main {

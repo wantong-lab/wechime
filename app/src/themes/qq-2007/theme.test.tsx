@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { setWindowDragger } from '../../utils/windowCommands';
 import { ThemeProvider, useTheme } from '../ThemeContext';
 import { DEFAULT_THEME_ID, THEMES, applyTheme, getTheme, listThemes } from '../registry';
 import type {
@@ -12,6 +13,7 @@ import type {
   ToolbarProps,
 } from '../types';
 import qq2007Theme from './index';
+import skinCssRaw from './skin.css?raw';
 import { EmblemIcon, Glyph, Mascot } from './icons';
 
 describe('theme registry (3-layer Token + Skin + Chrome Slots)', () => {
@@ -437,5 +439,136 @@ describe('QQ2007FloatChrome & QQ2007Pill slots', () => {
   it('exposes a fallback getter for unknown theme ids', () => {
     expect(getTheme('nope').manifest.id).toBe('qq-2007');
     expect(getTheme().manifest.id).toBe('qq-2007');
+  });
+});
+
+describe('QQ2007Pill window drag vs click', () => {
+  function pillProps(overrides: Partial<PillProps> = {}): PillProps {
+    return {
+      todoCount: 8,
+      connected: true,
+      syncing: false,
+      mode: 'live',
+      onRestore: vi.fn(),
+      onOpenMain: vi.fn(),
+      ...overrides,
+    };
+  }
+
+  afterEach(() => {
+    setWindowDragger(null);
+  });
+
+  // jsdom has no PointerEvent implementation, so build real bubbling events
+  // carrying the pointer fields the component reads.
+  function dispatchPointer(
+    target: EventTarget,
+    type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
+    init: { button?: number; clientX?: number; clientY?: number; pointerId?: number } = {},
+  ) {
+    const event = new Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { button: 0, pointerId: 1, clientX: 0, clientY: 0, ...init });
+    target.dispatchEvent(event);
+  }
+
+  it('starts window dragging on left mousedown on the grip', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const { container } = render(<qq2007Theme.slots.Pill {...pillProps()} />);
+    const grip = container.querySelector('.qq-pill__grip') as HTMLElement;
+    expect(grip.getAttribute('data-tauri-drag-region')).toBe('true');
+
+    fireEvent.mouseDown(grip, { button: 2 });
+    expect(drag).not.toHaveBeenCalled();
+
+    fireEvent.mouseDown(grip, { button: 0 });
+    expect(drag).toHaveBeenCalledTimes(1);
+  });
+
+  it('starts window dragging after a >=4px pointer drag on the body and suppresses the click', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    render(<qq2007Theme.slots.Pill {...props} />);
+    const main = screen.getByRole('button', { name: /还有 8 条待办/ });
+
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    dispatchPointer(window, 'pointermove', { clientX: 103, clientY: 100 });
+    expect(drag).not.toHaveBeenCalled();
+
+    dispatchPointer(window, 'pointermove', { clientX: 105, clientY: 100 });
+    expect(drag).toHaveBeenCalledTimes(1);
+
+    dispatchPointer(window, 'pointermove', { clientX: 130, clientY: 140 });
+    expect(drag).toHaveBeenCalledTimes(1);
+    dispatchPointer(window, 'pointerup');
+
+    fireEvent.click(main);
+    expect(props.onRestore).not.toHaveBeenCalled();
+
+    // A subsequent normal click restores normally.
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 100, clientY: 100 });
+    dispatchPointer(window, 'pointerup');
+    fireEvent.click(main);
+    expect(props.onRestore).toHaveBeenCalledTimes(1);
+  });
+
+  it('treats clicks and <4px jitter on the body as restore, never drag', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    render(<qq2007Theme.slots.Pill {...props} />);
+    const main = screen.getByRole('button', { name: /还有 8 条待办/ });
+
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 50, clientY: 50 });
+    dispatchPointer(window, 'pointermove', { clientX: 52, clientY: 51 });
+    dispatchPointer(window, 'pointerup');
+    fireEvent.click(main);
+    expect(drag).not.toHaveBeenCalled();
+    expect(props.onRestore).toHaveBeenCalledTimes(1);
+
+    // Keyboard / direct activation still restores.
+    fireEvent.click(main);
+    expect(props.onRestore).toHaveBeenCalledTimes(2);
+
+    // Right-button pointer drag never starts a window drag.
+    dispatchPointer(main, 'pointerdown', { button: 2, clientX: 50, clientY: 50 });
+    dispatchPointer(window, 'pointermove', { clientX: 90, clientY: 90 });
+    expect(drag).not.toHaveBeenCalled();
+  });
+
+  it('keeps the home button a pure click without dragging', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    render(<qq2007Theme.slots.Pill {...props} />);
+    const home = screen.getByRole('button', { name: '打开主工作台' });
+
+    dispatchPointer(home, 'pointerdown', { button: 0, clientX: 10, clientY: 10 });
+    dispatchPointer(window, 'pointermove', { clientX: 60, clientY: 60 });
+    dispatchPointer(window, 'pointerup');
+    fireEvent.click(home);
+    expect(props.onOpenMain).toHaveBeenCalledTimes(1);
+    expect(props.onRestore).not.toHaveBeenCalled();
+    expect(drag).not.toHaveBeenCalled();
+  });
+
+  it('cleans up pending drag listeners on unmount', () => {
+    const drag = vi.fn().mockResolvedValue(true);
+    setWindowDragger(drag);
+    const props = pillProps();
+    const { unmount } = render(<qq2007Theme.slots.Pill {...props} />);
+    const main = screen.getByRole('button', { name: /还有 8 条待办/ });
+
+    dispatchPointer(main, 'pointerdown', { button: 0, clientX: 20, clientY: 20 });
+    unmount();
+    dispatchPointer(window, 'pointermove', { clientX: 80, clientY: 80 });
+    expect(drag).not.toHaveBeenCalled();
+  });
+
+  it('pins pointer-events and user-select CSS needed for reliable dragging', () => {
+    expect(skinCssRaw).toMatch(/\.qq-pill__grip\s*>\s*\*\s*\{[^}]*pointer-events:\s*none/);
+    expect(skinCssRaw).toMatch(/\.qq-titlebar__emblem\s*\{[^}]*pointer-events:\s*none/);
+    expect(skinCssRaw).toMatch(/\.qq-pill\s*\{[^}]*user-select:\s*none/);
   });
 });

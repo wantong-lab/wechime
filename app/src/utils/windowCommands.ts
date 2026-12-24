@@ -1,5 +1,30 @@
 import { invoke } from '@tauri-apps/api/core';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import { isTauriRuntime } from '../api/client';
+
+export type WindowDragger = () => Promise<boolean>;
+
+let activeDragger: WindowDragger | null = null;
+
+/** Test/preview hook: override native window dragging (null restores default). */
+export function setWindowDragger(dragger: WindowDragger | null): void {
+  activeDragger = dragger;
+}
+
+/**
+ * Start dragging the current Tauri window (used by custom drag handles such as
+ * the edge pill body). Never throws: returns false outside Tauri or on error.
+ */
+export async function startWindowDragging(): Promise<boolean> {
+  try {
+    if (activeDragger) return await activeDragger();
+    if (!isTauriRuntime()) return false;
+    await getCurrentWindow().startDragging();
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export type WindowCommandName =
   | 'window_show'

@@ -1,5 +1,11 @@
+import { useCallback, useEffect, useRef } from 'react';
+import type { MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { FloatChromeProps, PillProps } from '../../types';
+import { startWindowDragging } from '../../../utils/windowCommands';
 import { EmblemIcon, Glyph } from '../icons';
+
+/** Distance (px) a pointer must travel on the pill body before it becomes a window drag. */
+const PILL_DRAG_THRESHOLD_PX = 4;
 
 /**
  * Transparent rounded frame for the 380×600 always-on-top QQ 2007 friend-list
@@ -28,14 +34,84 @@ export function QQ2007Pill({ todoCount, connected, syncing, mode, onRestore, onO
   const online = mode === 'mock' || connected;
   const badge = todoCount > 99 ? '99+' : String(todoCount);
   const title = todoCount > 0 ? `待办小蓝 · 还有 ${todoCount} 条待办 · 点击打开浮窗` : '待办小蓝 · 暂无待办 · 点击打开浮窗';
+
+  // Set when a pointer drag on the pill body turns into a window drag, so the
+  // follow-up click event does not also open the floating window.
+  const suppressClickRef = useRef(false);
+  const detachDragListenersRef = useRef<(() => void) | null>(null);
+
+  const detachDragListeners = useCallback(() => {
+    const detach = detachDragListenersRef.current;
+    detachDragListenersRef.current = null;
+    detach?.();
+  }, []);
+
+  // Always release any lingering window listeners if the pill unmounts mid-drag.
+  useEffect(() => detachDragListeners, [detachDragListeners]);
+
+  const handleGripMouseDown = (event: ReactMouseEvent<HTMLSpanElement>) => {
+    if (event.button !== 0) return;
+    void startWindowDragging();
+  };
+
+  const handleMainPointerDown = (event: ReactPointerEvent<HTMLButtonElement>) => {
+    if (event.button !== 0) return;
+    detachDragListeners();
+    suppressClickRef.current = false;
+
+    const startX = event.clientX;
+    const startY = event.clientY;
+    const pointerId = event.pointerId;
+
+    function detach() {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', detach);
+      window.removeEventListener('pointercancel', detach);
+      if (detachDragListenersRef.current === detach) {
+        detachDragListenersRef.current = null;
+      }
+    }
+
+    function handleMove(moveEvent: PointerEvent) {
+      if (typeof pointerId === 'number' && typeof moveEvent.pointerId === 'number' && moveEvent.pointerId !== pointerId) {
+        return;
+      }
+      if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < PILL_DRAG_THRESHOLD_PX) return;
+      suppressClickRef.current = true;
+      detach();
+      void startWindowDragging();
+    }
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', detach);
+    window.addEventListener('pointercancel', detach);
+    detachDragListenersRef.current = detach;
+  };
+
+  const handleMainClick = (event: ReactMouseEvent<HTMLButtonElement>) => {
+    if (suppressClickRef.current) {
+      suppressClickRef.current = false;
+      event.preventDefault();
+      return;
+    }
+    onRestore();
+  };
+
   return (
     <div className="qq-pill-root">
       <div className={`qq-pill${online ? ' is-online' : ' is-offline'}${syncing ? ' is-syncing' : ''}`} data-mode={mode}>
         <span className="qq-pill__gloss" aria-hidden="true" />
-        <span className="qq-pill__grip" data-tauri-drag-region title="拖动悬浮球">
+        <span className="qq-pill__grip" data-tauri-drag-region title="拖动悬浮球" onMouseDown={handleGripMouseDown}>
           <EmblemIcon size={19} />
         </span>
-        <button type="button" className="qq-pill__main" onClick={onRestore} title={title} aria-label={title}>
+        <button
+          type="button"
+          className="qq-pill__main"
+          onClick={handleMainClick}
+          onPointerDown={handleMainPointerDown}
+          title={title}
+          aria-label={title}
+        >
           <span className={`qq-pill__dot${online ? ' is-online' : ' is-offline'}`} aria-hidden="true" />
           <span className="qq-pill__label">待办</span>
           <span className={`qq-pill__badge${todoCount === 0 ? ' is-zero' : ''}`}>{badge}</span>
