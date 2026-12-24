@@ -1,0 +1,880 @@
+// Package llm provides a unified, concurrency-bounded client for Ollama,
+// DeepSeek and OpenAI-compatible chat endpoints with strict JSON extraction.
+package llm
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const (
+	// DefaultOllamaBaseURL is the local Ollama API base URL.
+	DefaultOllamaBaseURL = "http://127.0.0.1:11434"
+	// DefaultDeepSeekBaseURL is the DeepSeek API base URL.
+	DefaultDeepSeekBaseURL = "https://api.deepseek.com"
+	// DefaultKeepAlive asks local Ollama to release VRAM shortly after a call.
+	DefaultKeepAlive = "30s"
+	maxResponseBytes = 2 << 20
+)
+
+var (
+	// ErrMissingAPIKey indicates a cloud backend was called without a key.
+	ErrMissingAPIKey = errors.New("llm: API key is not configured")
+	// ErrInvalidResponse indicates the model response could not be parsed.
+	ErrInvalidResponse = errors.New("llm: response did not contain valid task JSON")
+)
+
+// HTTPStatusError reports a non-2xx HTTP response without including response
+// bodies (which could echo chat content).
+type HTTPStatusError struct {
+	Backend    string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("llm: %s returned HTTP %d", e.Backend, e.StatusCode)
+}
+
+// Settings configures a Client.
+type Settings struct {
+	Backend        string        // ollama | deepseek | openai_compatible
+	BaseURL        string        // optional; backend defaults apply
+	Model          string        // optional; backend defaults apply
+	VisionModel    string        // optional; used by ExtractFromImage (falls back to Model)
+	APIKey         string        // never logged or echoed
+	KeepAlive      string        // Ollama keep_alive, default 30s
+	Timeout        time.Duration // per-attempt timeout, default 90s
+	MaxConcurrency int           // 0 = 1 for Ollama, 4 for cloud
+	MaxAttempts    int           // <=0 default 3 attempts (1 + 2 retries)
+	Temperature    float64       // used when >0, else 0.1
+}
+
+// ExtractRequest bundles one conversation digest and existing task context.
+type ExtractRequest struct {
+	Digest             string
+	ExistingOpenTitles []string
+	DoneTitles         []string
+	Now                time.Time
+	// Strictness selects extraction prompt guidance: strict | balanced | relaxed
+	// (empty defaults to balanced).
+	Strictness string
+}
+
+// ImageExtractRequest bundles one WeChat image message for multimodal vision
+// task extraction.
+type ImageExtractRequest struct {
+	SessionName string
+	SenderName  string
+	TimeISO     string
+	MIMEType    string
+	ImageBase64 string
+	Strictness  string
+	Now         time.Time
+	// Model optionally overrides the configured vision model.
+	Model string
+}
+
+// TaskSuggestion is one extracted candidate to-do.
+type TaskSuggestion struct {
+	Title    string `json:"title"`
+	Detail   string `json:"detail"`
+	Deadline string `json:"deadline"`
+	Priority string `json:"priority"`
+}
+
+// Client is a bounded-concurrency unified LLM client.
+type Client struct {
+	backend     string
+	baseURL     string
+	model       string
+	visionModel string
+	apiKey      string
+	keepAlive   string
+	timeout     time.Duration
+	maxAttempts int
+	temperature float64
+	httpClient  *http.Client
+	sem         chan struct{}
+	chatURL     string
+	tagsURL     string
+	modelsURL   string
+}
+
+// NormalizeChatURL returns the OpenAI-compatible chat completions endpoint URL.
+func NormalizeChatURL(base string) string {
+	b := strings.TrimSpace(base)
+	if b == "" {
+		return ""
+	}
+	b = strings.TrimRight(b, "/")
+	if strings.HasSuffix(b, "/chat/completions") {
+		return b
+	}
+	if strings.HasSuffix(b, "/v1") {
+		return b + "/chat/completions"
+	}
+	return b + "/v1/chat/completions"
+}
+
+func normalizeModelsURL(base string) string {
+	b := strings.TrimSpace(base)
+	if b == "" {
+		return ""
+	}
+	b = strings.TrimRight(b, "/")
+	b = strings.TrimSuffix(b, "/chat/completions")
+	if strings.HasSuffix(b, "/v1") || strings.HasSuffix(b, "/api/chat") {
+		if strings.HasSuffix(b, "/api/chat") {
+			return strings.TrimSuffix(b, "/api/chat") + "/api/tags"
+		}
+		return b + "/models"
+	}
+	return b + "/v1/models"
+}
+
+func normalizeBackend(b string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(b)) {
+	case "", "ollama", "local_ollama":
+		return "ollama", nil
+	case "deepseek":
+		return "deepseek", nil
+	case "openai_compatible", "local_openai", "openai":
+		return "openai_compatible", nil
+	default:
+		return "", fmt.Errorf("llm: unsupported backend %q", b)
+	}
+}
+
+// NewClient validates settings and constructs a Client.
+func NewClient(s Settings) (*Client, error) {
+	backend, err := normalizeBackend(s.Backend)
+	if err != nil {
+		return nil, err
+	}
+	base := strings.TrimRight(strings.TrimSpace(s.BaseURL), "/")
+	model := strings.TrimSpace(s.Model)
+	switch backend {
+	case "ollama":
+		if base == "" {
+			base = DefaultOllamaBaseURL
+		}
+		if model == "" {
+			model = "qwen2.5:7b"
+		}
+	case "deepseek":
+		if base == "" {
+			base = DefaultDeepSeekBaseURL
+		}
+		if model == "" {
+			model = "deepseek-chat"
+		}
+	case "openai_compatible":
+		if base == "" {
+			return nil, fmt.Errorf("llm: base_url is required for openai_compatible")
+		}
+		if model == "" {
+			return nil, fmt.Errorf("llm: model is required for openai_compatible")
+		}
+	}
+	if !strings.HasPrefix(base, "http://") && !strings.HasPrefix(base, "https://") {
+		return nil, fmt.Errorf("llm: base_url must start with http:// or https://")
+	}
+	timeout := s.Timeout
+	if timeout <= 0 {
+		timeout = 90 * time.Second
+	}
+	conc := s.MaxConcurrency
+	if conc <= 0 {
+		if backend == "ollama" {
+			conc = 1
+		} else {
+			conc = 4
+		}
+	}
+	attempts := s.MaxAttempts
+	if attempts <= 0 {
+		attempts = 3
+	}
+	keepAlive := strings.TrimSpace(s.KeepAlive)
+	if keepAlive == "" {
+		keepAlive = DefaultKeepAlive
+	}
+	temp := s.Temperature
+	if temp <= 0 {
+		temp = 0.1
+	}
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	if backend == "ollama" {
+		// Never route local Ollama traffic through corporate/system proxies.
+		transport.Proxy = nil
+	}
+	c := &Client{
+		backend:     backend,
+		baseURL:     base,
+		model:       model,
+		visionModel: strings.TrimSpace(s.VisionModel),
+		apiKey:      strings.TrimSpace(s.APIKey),
+		keepAlive:   keepAlive,
+		timeout:     timeout,
+		maxAttempts: attempts,
+		temperature: temp,
+		httpClient:  &http.Client{Transport: transport},
+		sem:         make(chan struct{}, conc),
+	}
+	if backend == "ollama" {
+		c.chatURL = base + "/api/chat"
+		c.tagsURL = base + "/api/tags"
+	} else {
+		c.chatURL = NormalizeChatURL(base)
+		c.modelsURL = normalizeModelsURL(base)
+	}
+	return c, nil
+}
+
+// Close releases idle HTTP connections.
+func (c *Client) Close() {
+	if c != nil && c.httpClient != nil {
+		c.httpClient.CloseIdleConnections()
+	}
+}
+
+// Backend returns the normalized backend name.
+func (c *Client) Backend() string { return c.backend }
+
+// Model returns the effective model name.
+func (c *Client) Model() string { return c.model }
+
+// EffectiveVisionModel returns the vision model override when set, otherwise
+// the configured chat model.
+func (c *Client) EffectiveVisionModel() string {
+	if strings.TrimSpace(c.visionModel) != "" {
+		return strings.TrimSpace(c.visionModel)
+	}
+	return c.model
+}
+
+// MaxConcurrency returns the configured concurrency bound.
+func (c *Client) MaxConcurrency() int { return cap(c.sem) }
+
+// ExtractTasks sends one digest to the configured backend and parses the
+// suggested tasks. Concurrency is bounded by the client semaphore.
+func (c *Client) ExtractTasks(ctx context.Context, req ExtractRequest) ([]TaskSuggestion, error) {
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.sem }()
+
+	if c.backend == "deepseek" && c.apiKey == "" {
+		return nil, ErrMissingAPIKey
+	}
+	system := SystemPromptFor(req.Strictness)
+	user := BuildUserPrompt(req)
+	body := c.buildChatPayload(system, user)
+	return c.doExtract(ctx, body)
+}
+
+// ExtractFromImage sends one WeChat image (base64) to the multimodal backend
+// and parses suggested tasks. Concurrency is bounded by the client semaphore.
+func (c *Client) ExtractFromImage(ctx context.Context, req ImageExtractRequest) ([]TaskSuggestion, error) {
+	if strings.TrimSpace(req.ImageBase64) == "" {
+		return nil, errors.New("llm: image payload is empty")
+	}
+	select {
+	case c.sem <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+	defer func() { <-c.sem }()
+
+	if c.backend == "deepseek" && c.apiKey == "" {
+		return nil, ErrMissingAPIKey
+	}
+	model := strings.TrimSpace(req.Model)
+	if model == "" {
+		model = c.EffectiveVisionModel()
+	}
+	mime := strings.TrimSpace(req.MIMEType)
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	system := SystemPromptFor(req.Strictness)
+	user := BuildImageUserPrompt(req)
+	body := c.buildImageChatPayload(model, mime, system, user, req.ImageBase64)
+	return c.doExtract(ctx, body)
+}
+
+func (c *Client) doExtract(ctx context.Context, body any) ([]TaskSuggestion, error) {
+	var lastErr error
+	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		content, err := c.doChat(ctx, body)
+		if err == nil {
+			tasks, perr := ParseTasks(content)
+			if perr != nil {
+				// A structurally malformed answer is not automatically retried;
+				// defensive repair in ParseTasks handles common LLM drift.
+				return nil, perr
+			}
+			return tasks, nil
+		}
+		lastErr = err
+		if !isRetryable(ctx, err) || attempt == c.maxAttempts {
+			break
+		}
+		delay := time.Duration(150*attempt*attempt) * time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+	if lastErr == nil {
+		lastErr = ErrInvalidResponse
+	}
+	return nil, lastErr
+}
+
+func ollamaTaskFormat() map[string]any {
+	return map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"tasks": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"title":    map[string]any{"type": "string"},
+						"detail":   map[string]any{"type": "string"},
+						"deadline": map[string]any{"type": "string"},
+						"priority": map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
+					},
+					"required": []string{"title", "detail", "deadline", "priority"},
+				},
+			},
+		},
+		"required": []string{"tasks"},
+	}
+}
+
+func (c *Client) buildChatPayload(system, user string) any {
+	messages := []map[string]string{
+		{"role": "system", "content": system},
+		{"role": "user", "content": user},
+	}
+	if c.backend == "ollama" {
+		return map[string]any{
+			"model":      c.model,
+			"stream":     false,
+			"keep_alive": c.keepAlive,
+			"format":     ollamaTaskFormat(),
+			"options": map[string]any{
+				"temperature": c.temperature,
+				"num_predict": 512,
+				"num_ctx":     4096,
+			},
+			"messages": messages,
+		}
+	}
+	return map[string]any{
+		"model":           c.model,
+		"temperature":     c.temperature,
+		"max_tokens":      1024,
+		"response_format": map[string]any{"type": "json_object"},
+		"messages":        messages,
+	}
+}
+
+func (c *Client) buildImageChatPayload(model, mime, system, user, imageBase64 string) any {
+	if c.backend == "ollama" {
+		return map[string]any{
+			"model":      model,
+			"stream":     false,
+			"keep_alive": c.keepAlive,
+			"format":     ollamaTaskFormat(),
+			"options": map[string]any{
+				"temperature": c.temperature,
+				"num_predict": 512,
+				"num_ctx":     8192,
+			},
+			"messages": []map[string]any{
+				{"role": "system", "content": system},
+				{"role": "user", "content": user, "images": []string{imageBase64}},
+			},
+		}
+	}
+	dataURL := "data:" + mime + ";base64," + imageBase64
+	return map[string]any{
+		"model":           model,
+		"temperature":     c.temperature,
+		"max_tokens":      1024,
+		"response_format": map[string]any{"type": "json_object"},
+		"messages": []map[string]any{
+			{"role": "system", "content": system},
+			{"role": "user", "content": []map[string]any{
+				{"type": "text", "text": user},
+				{"type": "image_url", "image_url": map[string]any{"url": dataURL}},
+			}},
+		},
+	}
+}
+
+func (c *Client) doChat(ctx context.Context, payload any) (string, error) {
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return "", errors.New("llm: encode request failed")
+	}
+	content, err := c.doJSON(ctx, http.MethodPost, c.chatURL, data)
+	if err != nil {
+		return "", err
+	}
+	if c.backend == "ollama" {
+		var resp struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+			Response string `json:"response"`
+		}
+		if err := json.Unmarshal(content, &resp); err != nil {
+			return "", errors.New("llm: decode ollama response failed")
+		}
+		if resp.Message.Content != "" {
+			return resp.Message.Content, nil
+		}
+		return resp.Response, nil
+	}
+	var resp struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(content, &resp); err != nil {
+		return "", errors.New("llm: decode chat response failed")
+	}
+	if len(resp.Choices) == 0 {
+		return "", ErrInvalidResponse
+	}
+	return resp.Choices[0].Message.Content, nil
+}
+
+func (c *Client) doJSON(ctx context.Context, method, url string, body []byte) ([]byte, error) {
+	attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
+	defer cancel()
+	var reader io.Reader
+	if body != nil {
+		reader = bytes.NewReader(body)
+	}
+	httpReq, err := http.NewRequestWithContext(attemptCtx, method, url, reader)
+	if err != nil {
+		return nil, errors.New("llm: build request failed")
+	}
+	if body != nil {
+		httpReq.Header.Set("Content-Type", "application/json")
+	}
+	// Never send cloud API credentials to a local Ollama endpoint (a local
+	// process could bind the loopback port or base URL could be misconfigured).
+	if c.apiKey != "" && c.backend != "ollama" {
+		httpReq.Header.Set("Authorization", "Bearer "+c.apiKey)
+	}
+	resp, err := c.httpClient.Do(httpReq)
+	if err != nil {
+		// Never include request headers in errors.
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return nil, ctxErr
+		}
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(attemptCtx.Err(), context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, errors.New("llm: request failed (network error)")
+	}
+	defer resp.Body.Close()
+	limited := io.LimitReader(resp.Body, maxResponseBytes+1)
+	respBody, readErr := io.ReadAll(limited)
+	if readErr != nil {
+		if errors.Is(readErr, context.DeadlineExceeded) {
+			return nil, context.DeadlineExceeded
+		}
+		return nil, errors.New("llm: read response failed")
+	}
+	if len(respBody) > maxResponseBytes {
+		return nil, errors.New("llm: response too large")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPStatusError{Backend: c.backend, StatusCode: resp.StatusCode}
+	}
+	return respBody, nil
+}
+
+func isRetryable(ctx context.Context, err error) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var se *HTTPStatusError
+	if errors.As(err, &se) {
+		switch se.StatusCode {
+		case 408, 425, 429, 500, 502, 503, 504:
+			return true
+		}
+		return false
+	}
+	// Network-level failures (generic) are retried.
+	msg := err.Error()
+	return strings.Contains(msg, "network error") || strings.Contains(msg, "timeout")
+}
+
+// TestConnection performs a lightweight backend health check. It tries the
+// backend's model/tags endpoint first and falls back to a minimal chat request
+// if that endpoint is absent (404/405).
+func (c *Client) TestConnection(ctx context.Context) error {
+	if c.backend == "deepseek" && c.apiKey == "" {
+		return ErrMissingAPIKey
+	}
+	var checkURL string
+	if c.backend == "ollama" {
+		checkURL = c.tagsURL
+	} else {
+		checkURL = c.modelsURL
+	}
+	_, err := c.doJSON(ctx, http.MethodGet, checkURL, nil)
+	if err == nil {
+		return nil
+	}
+	var se *HTTPStatusError
+	if !errors.As(err, &se) || (se.StatusCode != 404 && se.StatusCode != 405) {
+		return err
+	}
+	// Fallback: minimal chat completion request (good for mock/proxy servers
+	// that only implement the chat endpoint).
+	var fallbackURL string
+	var body any
+	if c.backend == "ollama" {
+		fallbackURL = c.chatURL
+		body = map[string]any{
+			"model":      c.model,
+			"stream":     false,
+			"keep_alive": c.keepAlive,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+			"options":    map[string]any{"num_predict": 1},
+		}
+	} else {
+		fallbackURL = c.chatURL
+		body = map[string]any{
+			"model":      c.model,
+			"max_tokens": 1,
+			"messages":   []map[string]string{{"role": "user", "content": "ping"}},
+		}
+	}
+	data, err := json.Marshal(body)
+	if err != nil {
+		return errors.New("llm: encode test request failed")
+	}
+	if _, err := c.doJSON(ctx, http.MethodPost, fallbackURL, data); err != nil {
+		return err
+	}
+	return nil
+}
+
+// StripThinking removes  thinking...</think> blocks (including nested or
+// unclosed reasoning blocks) and surrounding whitespace.
+func StripThinking(raw string) string {
+	s := raw
+	for {
+		lower := strings.ToLower(s)
+		start := strings.Index(lower, "<think>")
+		if start < 0 {
+			// Handle stray closing tag prefixes conservatively.
+			end := strings.Index(lower, "</think>")
+			if end >= 0 {
+				s = s[end+len("</think>"):]
+				continue
+			}
+			break
+		}
+		end := strings.Index(lower[start:], "</think>")
+		if end < 0 {
+			// Unclosed reasoning block: drop everything from <think> onward.
+			s = s[:start]
+			break
+		}
+		end += start + len("</think>")
+		s = s[:start] + s[end:]
+	}
+	return strings.TrimSpace(s)
+}
+
+var trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
+
+// ParseTasks extracts and defensively repairs task JSON from model output.
+// Accepts {"tasks":[...]} objects, bare arrays of task objects, fenced JSON,
+// and common LLM drift (trailing commas, prose around JSON).
+func ParseTasks(raw string) ([]TaskSuggestion, error) {
+	text := StripThinking(raw)
+	if text == "" {
+		return nil, ErrInvalidResponse
+	}
+	text = stripCodeFence(text)
+	if tasks, ok := tryParseTasksJSON(text); ok {
+		return tasks, nil
+	}
+	// Extract the first balanced JSON object/array from surrounding prose.
+	if candidate, ok := extractBalancedJSON(text); ok {
+		if tasks, parsed := tryParseTasksJSON(candidate); parsed {
+			return tasks, nil
+		}
+		candidate2 := repairJSON(candidate)
+		if tasks, parsed := tryParseTasksJSON(candidate2); parsed {
+			return tasks, nil
+		}
+	}
+	// Repair the whole text as a last resort.
+	if tasks, parsed := tryParseTasksJSON(repairJSON(text)); parsed {
+		return tasks, nil
+	}
+	return nil, ErrInvalidResponse
+}
+
+func stripCodeFence(s string) string {
+	s = strings.TrimSpace(s)
+	if !strings.HasPrefix(s, "```") {
+		// A fence may appear after prose; take the first fenced block if it
+		// contains JSON and the outer text does not look like JSON.
+		if idx := strings.Index(s, "```"); idx > 0 {
+			rest := s[idx:]
+			if inner, ok := extractFence(rest); ok {
+				trimmed := strings.TrimSpace(s)
+				if !strings.HasPrefix(trimmed, "{") && !strings.HasPrefix(trimmed, "[") {
+					return inner
+				}
+			}
+		}
+		return s
+	}
+	if inner, ok := extractFence(s); ok {
+		return inner
+	}
+	return s
+}
+
+func extractFence(s string) (string, bool) {
+	s = strings.TrimPrefix(strings.TrimSpace(s), "```")
+	// Drop optional language tag line.
+	if nl := strings.IndexByte(s, '\n'); nl >= 0 {
+		first := strings.TrimSpace(s[:nl])
+		if first == "" || strings.EqualFold(first, "json") || strings.EqualFold(first, "javascript") || !strings.ContainsAny(first, "{[") {
+			s = s[nl+1:]
+		}
+	}
+	end := strings.Index(s, "```")
+	if end < 0 {
+		return "", false
+	}
+	return strings.TrimSpace(s[:end]), true
+}
+
+func tryParseTasksJSON(text string) ([]TaskSuggestion, bool) {
+	text = strings.TrimSpace(text)
+	if text == "" {
+		return nil, false
+	}
+	// Bare array.
+	if strings.HasPrefix(text, "[") {
+		var arr []TaskSuggestion
+		if err := json.Unmarshal([]byte(text), &arr); err == nil {
+			return normalizeSuggestions(arr), true
+		}
+	}
+	// Object with tasks key.
+	if strings.HasPrefix(text, "{") {
+		var fields map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(text), &fields); err == nil {
+			if raw, ok := fields["tasks"]; ok {
+				trimmed := bytes.TrimSpace(raw)
+				if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+					return []TaskSuggestion{}, true
+				}
+				var arr []TaskSuggestion
+				if err := json.Unmarshal(raw, &arr); err == nil {
+					return normalizeSuggestions(arr), true
+				}
+				// {"tasks": {single object}} tolerance.
+				var single TaskSuggestion
+				if err := json.Unmarshal(raw, &single); err == nil && strings.TrimSpace(single.Title) != "" {
+					return normalizeSuggestions([]TaskSuggestion{single}), true
+				}
+				return nil, false
+			}
+			// Some models emit {"title": ...} directly for a single task.
+			var single TaskSuggestion
+			if err := json.Unmarshal([]byte(text), &single); err == nil && strings.TrimSpace(single.Title) != "" {
+				return normalizeSuggestions([]TaskSuggestion{single}), true
+			}
+			return nil, false
+		}
+	}
+	return nil, false
+}
+
+func normalizeSuggestions(in []TaskSuggestion) []TaskSuggestion {
+	out := make([]TaskSuggestion, 0, len(in))
+	for _, t := range in {
+		t.Title = strings.Join(strings.Fields(strings.TrimSpace(t.Title)), " ")
+		if t.Title == "" {
+			continue
+		}
+		if len([]rune(t.Title)) > 120 {
+			t.Title = string([]rune(t.Title)[:120])
+		}
+		t.Detail = strings.TrimSpace(t.Detail)
+		if len([]rune(t.Detail)) > 600 {
+			t.Detail = string([]rune(t.Detail)[:600])
+		}
+		t.Deadline = strings.TrimSpace(t.Deadline)
+		if len([]rune(t.Deadline)) > 80 {
+			t.Deadline = string([]rune(t.Deadline)[:80])
+		}
+		switch strings.ToLower(strings.TrimSpace(t.Priority)) {
+		case "high", "urgent":
+			t.Priority = "high"
+		case "low":
+			t.Priority = "low"
+		default:
+			t.Priority = "normal"
+		}
+		out = append(out, t)
+	}
+	return out
+}
+
+// stripJSONLineComments removes // comments outside JSON strings while
+// preserving URL schemes such as https:// inside detail fields.
+func stripJSONLineComments(s string) string {
+	var b strings.Builder
+	b.Grow(len(s))
+	inStr, escaped := false, false
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			b.WriteByte(ch)
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		if ch == '"' {
+			inStr = true
+			b.WriteByte(ch)
+			continue
+		}
+		if ch == '/' && i+1 < len(s) && s[i+1] == '/' {
+			i += 2
+			for i < len(s) && s[i] != '\n' {
+				i++
+			}
+			if i < len(s) {
+				b.WriteByte('\n')
+			}
+			continue
+		}
+		b.WriteByte(ch)
+	}
+	return b.String()
+}
+
+func repairJSON(s string) string {
+	r := strings.NewReplacer(
+		"\u201c", "\"", "\u201d", "\"",
+		"\u2018", "'", "\u2019", "'",
+	)
+	s = r.Replace(s)
+	s = stripJSONLineComments(s)
+	s = trailingCommaRe.ReplaceAllString(s, "$1")
+	return strings.TrimSpace(s)
+}
+
+// extractBalancedJSON finds the first balanced {...} or [...] block, ignoring
+// braces inside quoted strings.
+func extractBalancedJSON(s string) (string, bool) {
+	start := -1
+	var open, close byte
+	for i := 0; i < len(s); i++ {
+		if s[i] == '{' || s[i] == '[' {
+			start = i
+			open = s[i]
+			if open == '{' {
+				close = '}'
+			} else {
+				close = ']'
+			}
+			break
+		}
+	}
+	if start < 0 {
+		return "", false
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := start; i < len(s); i++ {
+		ch := s[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if ch == '\\' {
+				escaped = true
+				continue
+			}
+			if ch == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inStr = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			depth--
+			if depth == 0 {
+				block := s[start : i+1]
+				if (open == '{' && ch == '}') || (open == '[' && ch == ']') {
+					return block, true
+				}
+				_ = close
+				return "", false
+			}
+		}
+	}
+	return "", false
+}

@@ -1,0 +1,30 @@
+# Secrets & runtime data
+.env
+.env.*
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.key
+*_keys.json
+
+# Go
+/core/bin/
+/core/dist/
+*.test
+*.out
+
+# Rust / Tauri
+/app/src-tauri/target/
+/app/src-tauri/binaries/
+
+# Node / Frontend
+/app/node_modules/
+/app/dist/
+.vite/
+
+# macOS / IDE
+.DS_Store
+.idea/
+.vscode/
+*.swp

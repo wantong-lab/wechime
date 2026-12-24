@@ -1,0 +1,68 @@
+{
+  "id": "qq-2007",
+  "name": "QQ 2007 经典蓝",
+  "shortName": "QQ 2007",
+  "version": "1.0.0",
+  "description": "经典 Retro QQ 2007 / Windows XP Luna 玻璃蓝主题 · 三窗同步 · 只读微信待办",
+  "appearance": "light",
+  "accent": "#2875d6",
+  "windowTitle": "待办小蓝 · wx-todo-studio",
+  "slots": {
+    "titleBar": {
+      "surface": "xp-luna-titlebar",
+      "height": 32,
+      "emblem": "mascot",
+      "controls": ["minimize", "maximize", "close"]
+    },
+    "toolbar": {
+      "surface": "aero-glass-toolbar",
+      "height": 44
+    },
+    "sidebar": {
+      "surface": "qq-group-drawer",
+      "width": 206,
+      "groups": ["quickViews", "sources", "system"]
+    },
+    "workspace": {
+      "surface": "white-paper",
+      "frame": "#8bb4e3"
+    },
+    "buddy": {
+      "surface": "companion-panel",
+      "width": 216,
+      "name": "待办小蓝",
+      "level": "LV 07"
+    },
+    "statusBar": {
+      "surface": "icy-statusbar",
+      "height": 26,
+      "left": ["safeReadOnly", "uds", "sync"],
+      "right": ["clock", "version"]
+    },
+    "float": {
+      "surface": "qq-friend-panel",
+      "width": 380,
+      "height": 600
+    },
+    "pill": {
+      "surface": "glass-capsule",
+      "width": 148,
+      "height": 42
+    }
+  },
+  "visual": {
+    "titlebarGradient": ["#4A95EA", "#2875D6", "#1D66C6", "#3B8AE5"],
+    "toolbarGradient": ["#F3F9FF", "#E1EFFE", "#CBE2FB"],
+    "frameColor": "#8BB4E3",
+    "sidebarBg": "#E8F3FF",
+    "buddyName": "待办小蓝",
+    "buddyLevel": "LV 07",
+    "mascot": "lanyu-robot",
+    "motd": [
+      "代码有问题？找我！",
+      "我是你的智能待办伙伴小蓝",
+      "陪你盯群消息、抓 DDL、理待办",
+      "超可靠哒！"
+    ]
+  }
+}

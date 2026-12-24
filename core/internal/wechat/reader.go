@@ -1,0 +1,871 @@
+package wechat
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+
+	"github.com/klauspost/compress/zstd"
+	_ "modernc.org/sqlite"
+)
+
+// ErrNotDecrypted indicates decrypted plaintext databases are not present yet.
+var ErrNotDecrypted = errors.New("wechat: decrypted databases not found (run decrypt first)")
+
+// ErrInvalidTalker indicates an empty or invalid talker ID.
+var ErrInvalidTalker = errors.New("wechat: talker id must not be empty")
+
+// zstdMagic is the standard zstd frame magic number used by WeChat compress_content.
+var zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
+
+var zstdDecoderPool = sync.Pool{
+	New: func() any {
+		dec, err := zstd.NewReader(nil,
+			zstd.WithDecoderConcurrency(1),
+			zstd.WithDecoderLowmem(true),
+			zstd.WithDecoderMaxMemory(64<<20),
+			zstd.WithDecoderMaxWindow(16<<20),
+		)
+		if err != nil {
+			return nil
+		}
+		return dec
+	},
+}
+
+// Session is a WeChat session row with contact display metadata.
+type Session struct {
+	Username      string `json:"username"`
+	DisplayName   string `json:"display_name"`
+	Remark        string `json:"remark,omitempty"`
+	Nickname      string `json:"nickname,omitempty"`
+	LastTimestamp int64  `json:"last_timestamp"`
+	LastTime      string `json:"last_time,omitempty"`
+	UnreadCount   int    `json:"unread_count"`
+	IsHidden      bool   `json:"is_hidden"`
+	IsGroup       bool   `json:"is_group"`
+}
+
+// Message is one decoded WeChat message.
+type Message struct {
+	Talker  string `json:"talker"`
+	Seq     int64  `json:"seq"`
+	Time    int64  `json:"time"`
+	TimeISO string `json:"time_iso,omitempty"`
+	Type    int    `json:"type"`
+	Content string `json:"content"`
+	IsSelf  bool   `json:"is_self"`
+	Sender  string `json:"sender"`
+	Source  string `json:"source,omitempty"`
+	DB      string `json:"db,omitempty"`
+	// ImageID is the 32-hex WeChat image file ID for local_type == 3 messages.
+	ImageID string `json:"image_id,omitempty"`
+	// Compressed is true when Content was decoded from the zstd compress_content column.
+	Compressed bool `json:"compressed,omitempty"`
+	// Structured local_type=49 appmsg metadata. AppMsgNoise marks pure noise
+	// subtypes (transfers, red packets, channels, activity cards) dropped before LLM.
+	AppMsgType  int                `json:"app_msg_type,omitempty"`
+	AppMsgNoise bool               `json:"app_msg_noise,omitempty"`
+	Quote       *MessageQuote      `json:"quote,omitempty"`
+	Attachment  *MessageAttachment `json:"attachment,omitempty"`
+	Card        *MessageCard       `json:"card,omitempty"`
+}
+
+// MessageQuery filters GetMessages. StartTime/EndTime are inclusive create_time
+// unix-second bounds; AfterSeq is an exclusive sort_seq lower bound; Limit
+// bounds the number of matching messages returned per call.
+// WatermarkTS/WatermarkSeq optionally express the exact per-session watermark
+// predicate (create_time > ts OR (create_time = ts AND sort_seq > seq)).
+// Latest selects the newest Limit matches (returned in ascending chronological
+// order) instead of the earliest Limit matches.
+type MessageQuery struct {
+	StartTime    int64
+	EndTime      int64
+	AfterSeq     int64
+	WatermarkTS  int64
+	WatermarkSeq int64
+	Limit        int
+	Latest       bool
+}
+
+// Reader reads decrypted plaintext databases under one account root.
+type Reader struct {
+	Root     string
+	SelfWxid string
+}
+
+// NewReader creates a reader for a decrypted account directory.
+func NewReader(accountRoot string) *Reader {
+	return &Reader{Root: accountRoot}
+}
+
+var messageDBNameRe = regexp.MustCompile(`^message_(\d+)\.db$`)
+
+type messageDB struct {
+	rel   string
+	path  string
+	shard int
+}
+
+func (r *Reader) messageDBs() []messageDB {
+	dir := filepath.Join(r.Root, "message")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	var out []messageDB
+	for _, ent := range entries {
+		if ent.IsDir() {
+			continue
+		}
+		m := messageDBNameRe.FindStringSubmatch(ent.Name())
+		if len(m) != 2 {
+			continue
+		}
+		n, _ := strconv.Atoi(m[1])
+		out = append(out, messageDB{
+			rel:   "message/" + ent.Name(),
+			path:  filepath.Join(dir, ent.Name()),
+			shard: n,
+		})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].shard != out[j].shard {
+			return out[i].shard < out[j].shard
+		}
+		return out[i].rel < out[j].rel
+	})
+	return out
+}
+
+func openReadOnly(path string) (*sql.DB, error) {
+	if fi, err := os.Stat(path); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotDecrypted
+		}
+		return nil, err
+	} else if !fi.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", filepath.Base(path))
+	}
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	u := &url.URL{Scheme: "file", Path: filepath.ToSlash(abs)}
+	q := u.Query()
+	q.Set("mode", "ro")
+	q.Set("immutable", "1")
+	u.RawQuery = q.Encode()
+	db, err := sql.Open("sqlite", u.String())
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	return db, nil
+}
+
+type contactEntry struct {
+	display  string
+	remark   string
+	nickname string
+}
+
+func asString(v any) string {
+	switch t := v.(type) {
+	case nil:
+		return ""
+	case string:
+		return t
+	case []byte:
+		return string(t)
+	case int64:
+		return strconv.FormatInt(t, 10)
+	case float64:
+		return strconv.FormatFloat(t, 'f', -1, 64)
+	case bool:
+		if t {
+			return "1"
+		}
+		return "0"
+	default:
+		return fmt.Sprint(t)
+	}
+}
+
+func asBytes(v any) []byte {
+	switch t := v.(type) {
+	case nil:
+		return nil
+	case []byte:
+		return t
+	case string:
+		return []byte(t)
+	default:
+		return []byte(fmt.Sprint(t))
+	}
+}
+
+func asInt64(v any) int64 {
+	switch t := v.(type) {
+	case nil:
+		return 0
+	case int64:
+		return t
+	case float64:
+		return int64(t)
+	case bool:
+		if t {
+			return 1
+		}
+		return 0
+	case []byte:
+		n, _ := strconv.ParseInt(strings.TrimSpace(string(t)), 10, 64)
+		return n
+	case string:
+		n, _ := strconv.ParseInt(strings.TrimSpace(t), 10, 64)
+		return n
+	default:
+		return 0
+	}
+}
+
+// FirstNonEmpty returns the first trimmed non-empty value.
+func FirstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if s := strings.TrimSpace(v); s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func (r *Reader) loadContacts(ctx context.Context) map[string]contactEntry {
+	out := map[string]contactEntry{}
+	path := filepath.Join(r.Root, "contact", "contact.db")
+	db, err := openReadOnly(path)
+	if err != nil {
+		return out
+	}
+	defer db.Close()
+	queries := []string{
+		"SELECT username, remark, nick_name FROM contact",
+		"SELECT user_name, remark, nick_name FROM contact",
+		"SELECT username, remark, nickname FROM contact",
+	}
+	for _, q := range queries {
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var uname, remark, nick any
+			if err := rows.Scan(&uname, &remark, &nick); err != nil {
+				continue
+			}
+			u := strings.TrimSpace(asString(uname))
+			if u == "" {
+				continue
+			}
+			rem := strings.TrimSpace(asString(remark))
+			nk := strings.TrimSpace(asString(nick))
+			out[u] = contactEntry{
+				display:  FirstNonEmpty(rem, nk, u),
+				remark:   rem,
+				nickname: nk,
+			}
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			continue
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out
+}
+
+// ListSessions lists sessions ordered by most recent activity. It primarily
+// reads session/session.db SessionTable with batch-loaded contact.db display
+// names and falls back to Name2Id across all message_<N>.db shards.
+func (r *Reader) ListSessions(ctx context.Context) ([]Session, error) {
+	if fi, err := os.Stat(r.Root); err != nil {
+		if os.IsNotExist(err) {
+			return nil, ErrNotDecrypted
+		}
+		return nil, err
+	} else if !fi.IsDir() {
+		return nil, ErrNotDecrypted
+	}
+	contacts := r.loadContacts(ctx)
+	sessions, hadSessionDB, err := r.sessionsFromSessionDB(ctx, contacts)
+	if err != nil {
+		return nil, err
+	}
+	if len(sessions) == 0 {
+		if !hadSessionDB && len(r.messageDBs()) == 0 {
+			return nil, ErrNotDecrypted
+		}
+		fallback, err := r.sessionsFromName2Id(ctx, contacts)
+		if err != nil {
+			return nil, err
+		}
+		sessions = fallback
+	}
+	sort.SliceStable(sessions, func(i, j int) bool {
+		if sessions[i].LastTimestamp != sessions[j].LastTimestamp {
+			return sessions[i].LastTimestamp > sessions[j].LastTimestamp
+		}
+		return sessions[i].Username < sessions[j].Username
+	})
+	return sessions, nil
+}
+
+func (r *Reader) sessionsFromSessionDB(ctx context.Context, contacts map[string]contactEntry) ([]Session, bool, error) {
+	path := filepath.Join(r.Root, "session", "session.db")
+	db, err := openReadOnly(path)
+	if err != nil {
+		if errors.Is(err, ErrNotDecrypted) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	defer db.Close()
+
+	const q = "SELECT username, unread_count, is_hidden, last_timestamp, sort_timestamp " +
+		"FROM SessionTable ORDER BY COALESCE(NULLIF(last_timestamp, 0), sort_timestamp, 0) DESC"
+	rows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		// Session DB exists but schema/query failed: allow Name2Id fallback.
+		return nil, true, nil
+	}
+	defer rows.Close()
+	out := []Session{}
+	seen := map[string]struct{}{}
+	for rows.Next() {
+		var uname, unread, hidden, lastTS, sortTS any
+		if err := rows.Scan(&uname, &unread, &hidden, &lastTS, &sortTS); err != nil {
+			return nil, true, fmt.Errorf("scan session row: %w", err)
+		}
+		talker := strings.TrimSpace(asString(uname))
+		if talker == "" {
+			continue
+		}
+		if _, dup := seen[talker]; dup {
+			continue
+		}
+		seen[talker] = struct{}{}
+		ts := asInt64(lastTS)
+		if ts == 0 {
+			ts = asInt64(sortTS)
+		}
+		ce, ok := contacts[talker]
+		display := talker
+		remark, nick := "", ""
+		if ok && ce.display != "" {
+			display = ce.display
+			remark, nick = ce.remark, ce.nickname
+		}
+		out = append(out, Session{
+			Username:      talker,
+			DisplayName:   display,
+			Remark:        remark,
+			Nickname:      nick,
+			LastTimestamp: ts,
+			LastTime:      epochISO(ts),
+			UnreadCount:   int(asInt64(unread)),
+			IsHidden:      asInt64(hidden) != 0,
+			IsGroup:       strings.HasSuffix(talker, "@chatroom"),
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, true, fmt.Errorf("iterate sessions: %w", err)
+	}
+	return out, true, nil
+}
+
+func (r *Reader) sessionsFromName2Id(ctx context.Context, contacts map[string]contactEntry) ([]Session, error) {
+	dbs := r.messageDBs()
+	if len(dbs) == 0 {
+		return []Session{}, nil
+	}
+	talkers := map[string]struct{}{}
+	for _, mdb := range dbs {
+		db, err := openReadOnly(mdb.path)
+		if err != nil {
+			continue
+		}
+		rows, err := db.QueryContext(ctx, "SELECT user_name FROM Name2Id")
+		if err == nil {
+			for rows.Next() {
+				var uname any
+				if err := rows.Scan(&uname); err == nil {
+					if t := strings.TrimSpace(asString(uname)); t != "" {
+						talkers[t] = struct{}{}
+					}
+				}
+			}
+			_ = rows.Err()
+			_ = rows.Close()
+		}
+		_ = db.Close()
+	}
+	out := make([]Session, 0, len(talkers))
+	for talker := range talkers {
+		ce := contacts[talker]
+		display := talker
+		remark, nick := "", ""
+		if ce.display != "" {
+			display = ce.display
+			remark, nick = ce.remark, ce.nickname
+		}
+		lastTS := r.maxMessageTime(ctx, talker)
+		out = append(out, Session{
+			Username:      talker,
+			DisplayName:   display,
+			Remark:        remark,
+			Nickname:      nick,
+			LastTimestamp: lastTS,
+			LastTime:      epochISO(lastTS),
+			IsGroup:       strings.HasSuffix(talker, "@chatroom"),
+		})
+	}
+	return out, nil
+}
+
+func (r *Reader) maxMessageTime(ctx context.Context, talker string) int64 {
+	table := "Msg_" + md5Hex(talker)
+	var maxTS int64
+	for _, mdb := range r.messageDBs() {
+		db, err := openReadOnly(mdb.path)
+		if err != nil {
+			continue
+		}
+		var exists int
+		err = db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists)
+		if err == nil {
+			var ts any
+			q := fmt.Sprintf(`SELECT MAX(create_time) FROM "%s"`, table)
+			if err2 := db.QueryRowContext(ctx, q).Scan(&ts); err2 == nil {
+				if n := asInt64(ts); n > maxTS {
+					maxTS = n
+				}
+			}
+		}
+		_ = db.Close()
+	}
+	return maxTS
+}
+
+func md5Hex(s string) string {
+	sum := md5.Sum([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func epochISO(ts int64) string {
+	if ts <= 0 {
+		return ""
+	}
+	return time.Unix(ts, 0).Format(time.RFC3339)
+}
+
+// decodeContent decodes raw message_content/compress_content bytes, including
+// zstd frames (magic 28 b5 2f fd). Invalid compressed payloads decode to "".
+func decodeContent(raw []byte) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	data := raw
+	if len(data) >= 4 && bytes.Equal(data[:4], zstdMagic) {
+		dec, _ := zstdDecoderPool.Get().(*zstd.Decoder)
+		if dec == nil {
+			return ""
+		}
+		out, err := dec.DecodeAll(data, nil)
+		zstdDecoderPool.Put(dec)
+		if err != nil {
+			return ""
+		}
+		data = out
+	}
+	if !utf8.Valid(data) {
+		return strings.ToValidUTF8(string(data), "\uFFFD")
+	}
+	return string(data)
+}
+
+// GetMessages returns messages for talkerID across all message_<N>.db shards,
+// filtered by create_time/after_seq and ordered chronologically.
+func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuery) ([]Message, error) {
+	talkerID = strings.TrimSpace(talkerID)
+	if talkerID == "" {
+		return nil, ErrInvalidTalker
+	}
+	msgDBs := r.messageDBs()
+	if len(msgDBs) == 0 {
+		return nil, ErrNotDecrypted
+	}
+	table := "Msg_" + md5Hex(talkerID)
+	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
+	out := []Message{}
+
+	for _, mdb := range msgDBs {
+		db, err := openReadOnly(mdb.path)
+		if err != nil {
+			if errors.Is(err, ErrNotDecrypted) {
+				continue
+			}
+			return nil, err
+		}
+		msgs, err := r.queryMessages(ctx, db, table, talkerID, isChatroom, mdb.rel, q)
+		_ = db.Close()
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, msgs...)
+	}
+
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Time != out[j].Time {
+			return out[i].Time < out[j].Time
+		}
+		if out[i].Seq != out[j].Seq {
+			return out[i].Seq < out[j].Seq
+		}
+		return out[i].DB < out[j].DB
+	})
+	if q.Limit > 0 && len(out) > q.Limit {
+		if q.Latest {
+			// Keep the globally newest Limit messages, still ascending.
+			out = out[len(out)-q.Limit:]
+		} else {
+			out = out[:q.Limit]
+		}
+	}
+	return out, nil
+}
+
+func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel string, q MessageQuery) ([]Message, error) {
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 6)
+	if q.WatermarkTS > 0 {
+		where = append(where, "(create_time > ? OR (create_time = ? AND sort_seq > ?))")
+		args = append(args, q.WatermarkTS, q.WatermarkTS, q.WatermarkSeq)
+	}
+	if q.StartTime > 0 {
+		where = append(where, "create_time >= ?")
+		args = append(args, q.StartTime)
+	}
+	if q.EndTime > 0 {
+		where = append(where, "create_time <= ?")
+		args = append(args, q.EndTime)
+	}
+	if q.AfterSeq > 0 {
+		where = append(where, "sort_seq > ?")
+		args = append(args, q.AfterSeq)
+	}
+	clause := ""
+	if len(where) > 0 {
+		clause = " WHERE " + strings.Join(where, " AND ")
+	}
+	order := "ASC"
+	if q.Latest {
+		order = "DESC"
+	}
+	limit := 0
+	if q.Limit > 0 {
+		limit = q.Limit
+	}
+	return r.queryMessagesSQL(ctx, db, table, talkerID, isChatroom, rel, clause, args, order, limit)
+}
+
+var msgTableNameRe = regexp.MustCompile(`^Msg_[0-9a-f]{32}$`)
+
+// hasColumn reports whether table contains col, using PRAGMA table_info.
+// table must be a validated Msg_<32hex> table name. Any inspection error
+// degrades safely to false.
+func hasColumn(ctx context.Context, db *sql.DB, table, col string) bool {
+	if !msgTableNameRe.MatchString(table) || strings.TrimSpace(col) == "" {
+		return false
+	}
+	rows, err := db.QueryContext(ctx, fmt.Sprintf(`PRAGMA table_info("%s")`, table))
+	if err != nil {
+		return false
+	}
+	defer rows.Close()
+	want := strings.ToLower(strings.TrimSpace(col))
+	for rows.Next() {
+		var cid any
+		var name, typ, notnull, dflt, pk any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			return false
+		}
+		if strings.ToLower(strings.TrimSpace(asString(name))) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// loadName2Id maps Name2Id integer IDs to user names. WeChat 4.x stores
+// (user_name TEXT, is_session INTEGER) with an implicit rowid; some schema
+// variants expose an explicit id column. Missing tables or columns degrade to
+// an empty map so callers fall back to status-based attribution.
+func loadName2Id(ctx context.Context, db *sql.DB) map[int64]string {
+	out := map[int64]string{}
+	rows, err := db.QueryContext(ctx, `PRAGMA table_info("Name2Id")`)
+	if err != nil {
+		return out
+	}
+	hasUserName := false
+	hasID := false
+	for rows.Next() {
+		var cid any
+		var name, typ, notnull, dflt, pk any
+		if err := rows.Scan(&cid, &name, &typ, &notnull, &dflt, &pk); err != nil {
+			rows.Close()
+			return out
+		}
+		switch strings.ToLower(strings.TrimSpace(asString(name))) {
+		case "user_name":
+			hasUserName = true
+		case "id":
+			hasID = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return out
+	}
+	_ = rows.Close()
+	if !hasUserName {
+		return out
+	}
+	idCol := "rowid"
+	if hasID {
+		idCol = "id"
+	}
+	q := fmt.Sprintf(`SELECT %s, user_name FROM "Name2Id"`, idCol)
+	nameRows, err := db.QueryContext(ctx, q)
+	if err != nil {
+		return out
+	}
+	defer nameRows.Close()
+	for nameRows.Next() {
+		var idVal, uname any
+		if err := nameRows.Scan(&idVal, &uname); err != nil {
+			continue
+		}
+		name := strings.TrimSpace(asString(uname))
+		if name == "" {
+			continue
+		}
+		out[asInt64(idVal)] = name
+	}
+	return out
+}
+
+// resolveSenderAttribution deterministically resolves self/other identity for
+// one WeChat 4.x message from real_sender_id + Name2Id, chatroom ":\n" prefix
+// and SelfWxid, falling back to the legacy status == 2 convention.
+func resolveSenderAttribution(status int64, talkerID string, localType int, realSenderID *int64, idMap map[int64]string, selfWxid, parsedChatroomSender string) (isSelf bool, mappedSender string) {
+	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
+	mapped := ""
+	if realSenderID != nil && idMap != nil {
+		mapped = strings.TrimSpace(idMap[*realSenderID])
+	}
+	if mapped != "" {
+		if selfWxid != "" {
+			return mapped == selfWxid, mapped
+		}
+		if !isChatroom && localType != 10000 {
+			return mapped != talkerID, mapped
+		}
+	}
+	if isChatroom && parsedChatroomSender != "" && selfWxid != "" {
+		return parsedChatroomSender == selfWxid, parsedChatroomSender
+	}
+	return status == 2, mapped
+}
+
+// isWeChatImageXML reports whether s is a raw WeChat image XML payload such as
+// `<?xml version="1.0"?><msg><img aeskey="..." md5="..."/></msg>`. These
+// payloads carry CDN metadata and aeskey attributes that must never be exposed
+// as message content.
+func isWeChatImageXML(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "\ufeff"))
+	if trimmed == "" {
+		return false
+	}
+	lower := strings.ToLower(trimmed)
+	if strings.HasPrefix(lower, "<?xml") ||
+		strings.HasPrefix(lower, "<msg") ||
+		strings.HasPrefix(lower, "<img") {
+		return true
+	}
+	return strings.Contains(lower, "<msg") && strings.Contains(lower, "<img")
+}
+
+// queryMessagesSQL executes one bounded message query against an already-open
+// shard database. clause must be empty or start with " WHERE ".
+func (r *Reader) queryMessagesSQL(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel, clause string, args []any, order string, limit int) ([]Message, error) {
+	var exists int
+	err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("inspect message table in %s: %w", rel, err)
+	}
+	if order != "DESC" {
+		order = "ASC"
+	}
+	hasRealSender := hasColumn(ctx, db, table, "real_sender_id")
+	hasPackedInfo := hasColumn(ctx, db, table, "packed_info_data")
+	cols := "sort_seq, create_time, local_type, message_content, compress_content, status, source"
+	if hasRealSender {
+		cols += ", real_sender_id"
+	}
+	if hasPackedInfo {
+		cols += ", packed_info_data"
+	}
+	sqlStr := fmt.Sprintf(
+		`SELECT %s FROM "%s"%s ORDER BY create_time %s, sort_seq %s`,
+		cols, table, clause, order, order,
+	)
+	queryArgs := append([]any(nil), args...)
+	if limit > 0 {
+		sqlStr += " LIMIT ?"
+		queryArgs = append(queryArgs, limit)
+	}
+	// Load Name2Id before opening the message cursor: the read-only connection
+	// pool is capped at one connection.
+	var idMap map[int64]string
+	if hasRealSender {
+		idMap = loadName2Id(ctx, db)
+	}
+	rows, err := db.QueryContext(ctx, sqlStr, queryArgs...)
+	if err != nil {
+		return nil, fmt.Errorf("query messages in %s: %w", rel, err)
+	}
+	defer rows.Close()
+	selfWxid := strings.TrimSpace(r.SelfWxid)
+
+	var out []Message
+	for rows.Next() {
+		var seq, createTime, localType, status any
+		var mc, cc, src any
+		var realSenderRaw any
+		var packedRaw any
+		dest := []any{&seq, &createTime, &localType, &mc, &cc, &status, &src}
+		if hasRealSender {
+			dest = append(dest, &realSenderRaw)
+		}
+		if hasPackedInfo {
+			dest = append(dest, &packedRaw)
+		}
+		if err := rows.Scan(dest...); err != nil {
+			return nil, fmt.Errorf("scan message in %s: %w", rel, err)
+		}
+		var realSenderID *int64
+		if hasRealSender && realSenderRaw != nil {
+			v := asInt64(realSenderRaw)
+			realSenderID = &v
+		}
+		text := decodeContent(asBytes(mc))
+		compressed := false
+		if text == "" {
+			text = decodeContent(asBytes(cc))
+			compressed = text != ""
+		}
+		source := asString(src)
+		content := text
+		sender := ""
+		if isChatroom && text != "" {
+			if idx := strings.Index(text, ":\n"); idx > 0 && idx < 60 {
+				sender = text[:idx]
+				content = text[idx+2:]
+			} else if strings.HasPrefix(source, "wxid_") {
+				sender = source
+			}
+		}
+		parsedChatroomSender := ""
+		if isChatroom {
+			parsedChatroomSender = sender
+		}
+		localTypeVal := asInt64(localType)
+		msgType := int(localTypeVal & 0xFFFF)
+		highSubtype := int(uint64(localTypeVal) >> 32)
+		imageID := ""
+		if msgType == 3 {
+			// Extract the image ID before scrubbing raw image XML content.
+			imageID = ExtractImageID(asBytes(packedRaw), text)
+			trimmed := strings.TrimSpace(content)
+			if trimmed == "" || isWeChatImageXML(content) {
+				content = "[图片]"
+			}
+		}
+		var appMsgType int
+		var appMsgNoise bool
+		var quote *MessageQuote
+		var attachment *MessageAttachment
+		var card *MessageCard
+		if msgType == 49 {
+			parsed := ParseAppMsg(content, highSubtype)
+			content = parsed.DisplayText
+			appMsgType = parsed.Subtype
+			appMsgNoise = parsed.IsNoise
+			quote = parsed.Quote
+			attachment = parsed.Attachment
+			card = parsed.Card
+		}
+		isSelf, mappedSender := resolveSenderAttribution(
+			asInt64(status), talkerID, msgType, realSenderID, idMap, selfWxid, parsedChatroomSender,
+		)
+		if isSelf {
+			sender = "我"
+		} else if sender == "" && mappedSender != "" && (!isChatroom || mappedSender != talkerID) {
+			sender = mappedSender
+		}
+		ct := asInt64(createTime)
+		out = append(out, Message{
+			Talker:      talkerID,
+			Seq:         asInt64(seq),
+			Time:        ct,
+			TimeISO:     epochISO(ct),
+			Type:        msgType,
+			Content:     content,
+			IsSelf:      isSelf,
+			Sender:      sender,
+			Source:      source,
+			DB:          rel,
+			ImageID:     imageID,
+			Compressed:  compressed,
+			AppMsgType:  appMsgType,
+			AppMsgNoise: appMsgNoise,
+			Quote:       quote,
+			Attachment:  attachment,
+			Card:        card,
+		})
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate messages in %s: %w", rel, err)
+	}
+	return out, nil
+}

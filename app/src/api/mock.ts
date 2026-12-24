@@ -1,0 +1,1504 @@
+import { CoreApiError, type CoreClient } from './client';
+import { DEFAULT_REMINDERS_LIST_NAME, buildImageDataUrl, normalizeConfig, normalizeTask } from './normalize';
+import type {
+  AddKeyResult,
+  BulkTaskAction,
+  BulkTaskResult,
+  ConfigUpdate,
+  CoreConfig,
+  CoreEvent,
+  CoreEventType,
+  CreateTaskInput,
+  DailyDigest,
+  DailyDigestCounts,
+  DecryptResult,
+  DismissTaskInput,
+  DismissTaskResult,
+  HealthResponse,
+  ImportLegacyResult,
+  LlmTestResult,
+  RemindersSyncOptions,
+  RemindersSyncResult,
+  SortMode,
+  SyncRequest,
+  SyncRun,
+  SyncStartResponse,
+  Task,
+  TaskContextMessage,
+  TaskContextResponse,
+  TaskListResponse,
+  TaskPriority,
+  TaskRestoreInput,
+  TaskUrgency,
+  UpdateTaskInput,
+  WechatImage,
+  WechatImageKeyResult,
+  WechatSession,
+  WechatSessionsResponse,
+  WechatStatus,
+} from './types';
+import {
+  computeStats,
+  sortTasks,
+  filterTasks,
+  resolveUrgency,
+  groupTasksByBucket,
+  DEFAULT_TASK_FILTER,
+} from '../utils/tasks';
+import { formatDeadline } from '../utils/format';
+
+const STORAGE_KEY = 'wx-todo-studio:mock:v2';
+const BROADCAST_CHANNEL = 'wx-todo-studio:mock-events';
+const DAY_MS = 86_400_000;
+const MOCK_IMAGE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
+/** Tiny valid 160×96 PNG (QQ-style chat screenshot preview) for offline image preview. */
+const MOCK_IMAGE_BASE64 =
+  'iVBORw0KGgoAAAANSUhEUgAAAKAAAABgCAIAAAAVRe7OAAACdklEQVR42u3dvXLTQBSG4VwRBSWTi6HiGiioqFNzDVTUXEIKSsY1g/xv2Za0SSiXgpHGcPyZ2F5pN6t3551TWho/ORo7M5ncvPowoYy74S0YBfCbu+Xrjz+YOc2/gHlH8ptsMBvMZIOZbDCTDWaywUw2mMkGs8FMNpjJBjPZYCYbzGSDmWwwG8wGj2CDf1beVuimuplurlvolrqVbi3a6ErdVrfT7XWVrtY1OmcCGGCAAQYYYIABBjgu8NfvFSVYSGDPSewADPAhcO1tRRvAiQLXvsuZAAYYYIA5AHNeOPCkfHmdPrfv7xMJYIABBhhggMcFnOOHrMbbijaAEwVufJczAQwwwAAfBfaTd4cBnBXwP7ppGgN8IfBR3QSNAQYY4HyBP335FiWAAb4Y2Hlb0cYjOtFHtPNdztQLMJ+i8wfme3CewG8/l/wmK3PgPwGcOXCyzIc3BvC1wEkx21tK82vSWV+ZkgCOzqxuBuCQwFGYT98Gj+jwwIMxP+cGxgf84G1FW0DgXpmff+lMgB98lzPFBA7OfO5FAR4COAjzZZcDeDjgi5mvuRDAQwOfxXz9JQCOA/xf5lAvDnBM4KPMYV8W4PjAnUcfPzcApwLc04Ph9Lm9mwcMYIAHAH70tqIN4ESBH32XMwEMMMAAAzwWYP58NMLXJIABDgDMAZgDMKdf4CdvK9oAThT4yXc5E8AAAwwwB2AOwJzowJTiP8YKBWyb6ma6uW6hW+pWurVooyt1W91Ot9dVulrX6AAGGOCcgX95W6Gb6ma6uW6hW+pWurVooyt1W91Ot9dVulrX6JwJYIABBhhggAEGGGCAAb4KmHIN4Mz7DZM543IvzTBiAAAAAElFTkSuQmCC';
+const MOCK_IMAGE_BYTE_SIZE = Math.floor((MOCK_IMAGE_BASE64.replace(/=+$/, '').length * 3) / 4);
+
+export interface MockOptions {
+  now?: Date;
+  /** Simulated latency for normal requests (ms). Tests pass 0. */
+  latencyMs?: number;
+  /** Simulated duration of a sync run (ms). Tests pass 0. */
+  syncDurationMs?: number;
+  /** Persist mock state to localStorage across windows / reloads. */
+  persist?: boolean;
+  /** Relay events across browser windows via BroadcastChannel. */
+  broadcast?: boolean;
+}
+
+interface PersistedMockState {
+  version: 2;
+  tasks: Task[];
+  config: CoreConfig;
+  runs: SyncRun[];
+  runSeq: number;
+  lastSync: string | null;
+}
+
+type MockListener = (event: CoreEvent) => void;
+type MockTimer = ReturnType<typeof setTimeout>;
+
+function atDay(base: Date, dayOffset: number, hour: number, minute = 0): Date {
+  return new Date(base.getFullYear(), base.getMonth(), base.getDate() + dayOffset, hour, minute, 0, 0);
+}
+
+function iso(date: Date): string {
+  return date.toISOString();
+}
+
+function keywordLeadDays(text: string): number {
+  if (/(竞赛|项目|报告|论文|答辩)/.test(text)) return 7;
+  if (/(考试|评审|报名|截止|会议|组会)/.test(text)) return 3;
+  return 0;
+}
+
+function parseChineseTime(hourText: string | undefined, minuteText: string | undefined): { hour: number; minute: number } | null {
+  if (!hourText) return null;
+  const hour = Number(hourText);
+  const minute = minuteText ? Number(minuteText) : 0;
+  if (!Number.isFinite(hour) || !Number.isFinite(minute) || hour < 0 || hour > 23 || minute < 0 || minute > 59) return null;
+  return { hour, minute };
+}
+
+/** Small deterministic deadline parser for mock-created tasks. */
+export function parseMockDeadline(raw: string, now: Date): Date | null {
+  const text = raw.trim();
+  if (!text) return null;
+  const absolute = /^(\d{4})-(\d{1,2})-(\d{1,2})(?:[ T](\d{1,2}):(\d{2}))?$/.exec(text);
+  if (absolute) {
+    const [, y, mo, d, h, mi] = absolute;
+    const date = new Date(Number(y), Number(mo) - 1, Number(d), h ? Number(h) : 9, mi ? Number(mi) : 0, 0, 0);
+    return Number.isNaN(date.getTime()) ? null : date;
+  }
+  const relative = /^(前天|昨天|今天|明天|后天)\s*(?:(\d{1,2})[:：点]?(\d{2})?)?/.exec(text);
+  if (relative) {
+    const dayOffset =
+      relative[1] === '前天' ? -2 : relative[1] === '昨天' ? -1 : relative[1] === '今天' ? 0 : relative[1] === '明天' ? 1 : 2;
+    const time = parseChineseTime(relative[2], relative[3]) ?? { hour: 18, minute: 0 };
+    return atDay(now, dayOffset, time.hour, time.minute);
+  }
+  const monthDay = /^(\d{1,2})[-/月](\d{1,2})[日号]?\s*(?:(\d{1,2})[:：点]?(\d{2})?)?/.exec(text);
+  if (monthDay) {
+    const month = Number(monthDay[1]);
+    const day = Number(monthDay[2]);
+    const time = parseChineseTime(monthDay[3], monthDay[4]) ?? { hour: 18, minute: 0 };
+    if (month >= 1 && month <= 12 && day >= 1 && day <= 31) {
+      let date = new Date(now.getFullYear(), month - 1, day, time.hour, time.minute, 0, 0);
+      if (date.getTime() < now.getTime() - DAY_MS) date = new Date(now.getFullYear() + 1, month - 1, day, time.hour, time.minute, 0, 0);
+      return date;
+    }
+  }
+  return null;
+}
+
+function deadlineFields(raw: string, title: string, now: Date): { deadline: string | null; deadlineRaw: string | null; leadDays: number; leadDeadline: string | null; urgency: TaskUrgency } {
+  const trimmed = raw.trim();
+  const parsed = parseMockDeadline(trimmed, now);
+  const leadDays = keywordLeadDays(`${title} ${trimmed}`);
+  if (!parsed) {
+    return { deadline: null, deadlineRaw: trimmed || null, leadDays, leadDeadline: null, urgency: 'normal' };
+  }
+  const deadlineMs = parsed.getTime();
+  const leadDeadlineMs = leadDays > 0 ? deadlineMs - leadDays * DAY_MS : null;
+  const nowMs = now.getTime();
+  const urgency: TaskUrgency = deadlineMs < nowMs ? 'expired' : leadDeadlineMs !== null && leadDeadlineMs <= nowMs ? 'advance_pin' : 'normal';
+  return {
+    deadline: iso(parsed),
+    deadlineRaw: trimmed || null,
+    leadDays,
+    leadDeadline: leadDeadlineMs === null ? null : iso(new Date(leadDeadlineMs)),
+    urgency,
+  };
+}
+
+function localDateKey(date: Date): string {
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+}
+
+function parseRestoreTime(value: string | number | undefined, fallback: Date): Date {
+  if (typeof value === 'number' && Number.isFinite(value)) {
+    const ms = value < 1e12 ? value * 1000 : value;
+    const date = new Date(ms);
+    return Number.isNaN(date.getTime()) ? fallback : date;
+  }
+  if (typeof value === 'string' && value.trim() !== '') {
+    const trimmed = value.trim();
+    if (/^\d{10}$/.test(trimmed)) return new Date(Number(trimmed) * 1000);
+    if (/^\d{13}$/.test(trimmed)) return new Date(Number(trimmed));
+    const date = new Date(trimmed);
+    if (!Number.isNaN(date.getTime())) return date;
+  }
+  return fallback;
+}
+
+function buildDigestMarkdown(tasks: readonly Task[], now: Date): { counts: DailyDigestCounts; markdown: string } {
+  const buckets = groupTasksByBucket(tasks, now);
+  const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket.tasks] as const));
+  const todayKey = localDateKey(now);
+  const doneToday = tasks.filter(
+    (task) => task.status === 'done' && task.completedAt !== null && localDateKey(new Date(task.completedAt)) === todayKey,
+  );
+  const overdue = byKey.get('overdue') ?? [];
+  const today = byKey.get('today') ?? [];
+  const upcoming = byKey.get('upcoming') ?? [];
+  const later = byKey.get('later') ?? [];
+  const counts: DailyDigestCounts = {
+    overdue: overdue.length,
+    today: today.length,
+    upcoming: upcoming.length,
+    later: later.length,
+    doneToday: doneToday.length,
+  };
+
+  const section = (title: string, items: readonly Task[], checked = false): string[] => {
+    if (items.length === 0) return [];
+    const lines = [`## ${title}（${items.length}）`];
+    for (const task of items) {
+      const due = task.deadlineRaw || (task.deadline ? formatDeadline(task.deadline, now) : '无截止');
+      const priority = task.priority === 'high' ? '【高优】' : '';
+      lines.push(`- [${checked ? 'x' : ' '}] ${priority}${task.title}（${due}）`);
+    }
+    return [...lines, ''];
+  };
+
+  const lines: string[] = [
+    `# 今日待办简报 · ${todayKey}`,
+    '',
+    `> 过期 ${counts.overdue} · 今日 ${counts.today} · 临期 ${counts.upcoming} · 后续 ${counts.later} · 今日完成 ${counts.doneToday}`,
+    '',
+    ...section('已过期', overdue),
+    ...section('今日到期', today),
+    ...section('3 天内 / 提前提醒', upcoming),
+    ...section('后续与无截止', later),
+    ...section('今日已完成', doneToday, true),
+  ];
+  if (lines.length <= 5) lines.push('今天没有待办事项，好好休息一下～', '');
+  return { counts, markdown: lines.join('\n') };
+}
+
+function maskApiKey(key: string): string {
+  const value = key.trim();
+  if (value.length <= 8) return '****';
+  return `${value.slice(0, 3)}****${value.slice(-4)}`;
+}
+
+function defaultConfig(): CoreConfig {
+  return {
+    enabled: true,
+    backend: 'ollama',
+    model: 'qwen2.5:14b',
+    baseUrl: 'http://127.0.0.1:11434',
+    intervalMinutes: 15,
+    quietHoursStart: '23:00',
+    quietHoursEnd: '08:00',
+    maxSessions: 30,
+    watchSessions: ['研究生通知群', '项目交付群', '实验室周会群'],
+    ignoreSessions: [],
+    notificationsEnabled: true,
+    extractStrictness: 'balanced',
+    noiseKeywords: [],
+    apiKeySet: false,
+    apiKeyMasked: '',
+    visionEnabled: false,
+    visionModel: '',
+    visionMaxImagesPerSync: 6,
+    remindersEnabled: false,
+    remindersListName: DEFAULT_REMINDERS_LIST_NAME,
+  };
+}
+
+function cleanSessionList(list: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of list) {
+    const name = raw.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+const MOCK_SESSION_SEEDS: Array<{ talker: string; name: string; isGroup: boolean; unread: number; minutesAgo: number }> = [
+  { talker: '123456@chatroom', name: '研究生通知群', isGroup: true, unread: 3, minutesAgo: 12 },
+  { talker: '234567@chatroom', name: '项目交付群', isGroup: true, unread: 2, minutesAgo: 25 },
+  { talker: '345678@chatroom', name: '实验室周会群', isGroup: true, unread: 0, minutesAgo: 64 },
+  { talker: '456789@chatroom', name: '行政通知群', isGroup: true, unread: 5, minutesAgo: 130 },
+  { talker: '567890@chatroom', name: '家庭群', isGroup: true, unread: 1, minutesAgo: 240 },
+  { talker: 'wxid_zhang', name: '张师兄', isGroup: false, unread: 0, minutesAgo: 300 },
+  { talker: 'wxid_chen', name: '陈经理', isGroup: false, unread: 0, minutesAgo: 420 },
+  { talker: '678901@chatroom', name: '开题答辩筹备组', isGroup: true, unread: 0, minutesAgo: 610 },
+];
+
+const BEFORE_CONTEXT_LINES = [
+  '大家上午好，同步一下本周的安排。',
+  '收到，我这边先看一下～',
+  '麻烦相关同学留意一下时间节点。',
+  '好的，有变动我会在群里更新。',
+  '谢谢提醒！',
+  '我稍后把材料补齐。',
+  '明白，按这个节奏推进。',
+  '辛苦大家配合一下。',
+];
+
+const AFTER_CONTEXT_LINES = [
+  '收到，我记到待办里了。',
+  '好的，辛苦啦！',
+  '有问题我随时在群里反馈。',
+  '明白，按这个时间点来。',
+  '赞，那就先这样推进。',
+  '我需要再确认一下细节。',
+];
+
+const CONTEXT_MEMBER_NAMES = ['李同学', '王同学', '陈同学'];
+
+function seedTasks(now: Date): Task[] {
+  const base: Array<{
+    id: string;
+    title: string;
+    detail: string;
+    platform: 'wechat' | 'manual';
+    chatName?: string;
+    senderName?: string;
+    priority: TaskPriority;
+    deadlineRaw?: string;
+    deadline?: Date | null;
+    status?: 'todo' | 'done';
+    createdAtOffset: number;
+    completedOffset?: number;
+  }> = [
+    {
+      id: 'tsk_mock_001',
+      title: '【教务通知】12 月 26 日前提交开题报告终稿',
+      detail: '请将 PDF 终稿上传至教务系统，并同步导师确认选题信息。',
+      platform: 'wechat',
+      chatName: '研究生通知群',
+      senderName: '教务老师',
+      priority: 'high',
+      deadlineRaw: '明天 18:00',
+      deadline: atDay(now, 1, 18, 0),
+      createdAtOffset: -2,
+    },
+    {
+      id: 'tsk_mock_002',
+      title: '客户验收评审：准备演示环境与验收 Checklist',
+      detail: '提前检查内网穿透、演示账号和降级方案，会上逐项过验收清单。',
+      platform: 'wechat',
+      chatName: '项目交付群',
+      senderName: '陈经理',
+      priority: 'high',
+      deadlineRaw: '周五 10:00',
+      deadline: atDay(now, 2, 10, 0),
+      createdAtOffset: -1,
+    },
+    {
+      id: 'tsk_mock_003',
+      title: '组会汇报：整理本周实验进展 PPT',
+      detail: '重点说明消融实验结论、指标变化与下一步排期。',
+      platform: 'wechat',
+      chatName: '实验室周会群',
+      senderName: '张师兄',
+      priority: 'normal',
+      deadlineRaw: '明天 15:00',
+      deadline: atDay(now, 1, 15, 0),
+      createdAtOffset: -1,
+    },
+    {
+      id: 'tsk_mock_004',
+      title: '整理 12 月报销发票并提交财务',
+      detail: '差旅发票、打车行程单按项目编号分类粘贴。',
+      platform: 'manual',
+      priority: 'high',
+      deadlineRaw: '昨天 18:00',
+      deadline: atDay(now, -1, 18, 0),
+      createdAtOffset: -4,
+    },
+    {
+      id: 'tsk_mock_005',
+      title: '周六记得给妈妈订生日蛋糕（少糖）',
+      detail: '提前一天确认取货时间，顺便订一束康乃馨。',
+      platform: 'wechat',
+      chatName: '家庭群',
+      senderName: '姐姐',
+      priority: 'normal',
+      deadlineRaw: '周六 12:00',
+      deadline: atDay(now, 4, 12, 0),
+      createdAtOffset: -1,
+    },
+    {
+      id: 'tsk_mock_006',
+      title: '确认周五团建报名并填写饮食偏好',
+      detail: '行政通知群里接龙报名，截止周四中午。',
+      platform: 'wechat',
+      chatName: '行政通知群',
+      senderName: '行政小助手',
+      priority: 'normal',
+      deadlineRaw: '周四 12:00',
+      deadline: atDay(now, 3, 12, 0),
+      createdAtOffset: -1,
+    },
+    {
+      id: 'tsk_mock_007',
+      title: '归还图书馆借阅的《设计模式》',
+      detail: '续借次数已用完，逾期会产生滞纳金。',
+      platform: 'manual',
+      priority: 'low',
+      deadlineRaw: '3 天后 17:00',
+      deadline: atDay(now, 3, 17, 0),
+      createdAtOffset: -3,
+    },
+    {
+      id: 'tsk_mock_008',
+      title: '更新简历与作品集（年度复盘）',
+      detail: '补充 wx-todo-studio 项目经历与架构图。',
+      platform: 'manual',
+      priority: 'normal',
+      deadlineRaw: '2027-01-05 20:00',
+      deadline: new Date(now.getFullYear() + 1, 0, 5, 20, 0, 0, 0),
+      createdAtOffset: -5,
+    },
+    {
+      id: 'tsk_mock_009',
+      title: '整理 11 月项目周报并归档',
+      detail: '已同步到团队知识库。',
+      platform: 'manual',
+      priority: 'normal',
+      deadlineRaw: '昨天 18:00',
+      deadline: atDay(now, -1, 18, 0),
+      status: 'done',
+      createdAtOffset: -6,
+      completedOffset: -1,
+    },
+    {
+      id: 'tsk_mock_010',
+      title: '提交年度体检预约确认',
+      detail: '在公众号里回复「确认预约」即可。',
+      platform: 'wechat',
+      chatName: '行政通知群',
+      senderName: '行政小助手',
+      priority: 'low',
+      deadlineRaw: '前天 12:00',
+      deadline: atDay(now, -2, 12, 0),
+      status: 'done',
+      createdAtOffset: -5,
+      completedOffset: -2,
+    },
+  ];
+
+  return base.map((item) => {
+    const deadline = item.deadline ?? null;
+    const leadDays = keywordLeadDays(`${item.title} ${item.deadlineRaw ?? ''}`);
+    const leadDeadlineMs = deadline && leadDays > 0 ? deadline.getTime() - leadDays * DAY_MS : null;
+    const nowMs = now.getTime();
+    let urgency: TaskUrgency = 'normal';
+    if (item.status !== 'done' && deadline) {
+      if (deadline.getTime() < nowMs) urgency = 'expired';
+      else if (leadDeadlineMs !== null && leadDeadlineMs <= nowMs) urgency = 'advance_pin';
+    }
+    const createdAt = iso(atDay(now, item.createdAtOffset, 10, 30));
+    return {
+      id: item.id,
+      title: item.title,
+      detail: item.detail,
+      status: item.status ?? 'todo',
+      priority: item.priority,
+      platform: item.platform,
+      chatId: item.platform === 'wechat' ? `mock_chat_${item.chatName ?? 'group'}` : null,
+      chatName: item.chatName ?? null,
+      senderName: item.senderName ?? null,
+      deadline: deadline ? iso(deadline) : null,
+      deadlineRaw: item.deadlineRaw ?? null,
+      leadDays,
+      leadDeadline: leadDeadlineMs === null ? null : iso(new Date(leadDeadlineMs)),
+      urgency,
+      createdAt,
+      updatedAt: createdAt,
+      completedAt: item.completedOffset !== undefined ? iso(atDay(now, item.completedOffset, 16, 0)) : null,
+    } satisfies Task;
+  });
+}
+
+function seedRuns(now: Date): SyncRun[] {
+  return [
+    {
+      id: 'run_mock_002',
+      mode: 'incremental',
+      status: 'completed',
+      startedAt: iso(new Date(now.getTime() - 42 * 60_000)),
+      finishedAt: iso(new Date(now.getTime() - 41 * 60_000)),
+      lookbackHours: null,
+      sessionsScanned: 8,
+      messagesScanned: 146,
+      tasksCreated: 2,
+      tasksUpdated: 1,
+      error: null,
+    },
+    {
+      id: 'run_mock_001',
+      mode: 'rescan',
+      status: 'completed',
+      startedAt: iso(new Date(now.getTime() - 3 * 3_600_000)),
+      finishedAt: iso(new Date(now.getTime() - 3 * 3_600_000 + 58_000)),
+      lookbackHours: 3,
+      sessionsScanned: 6,
+      messagesScanned: 92,
+      tasksCreated: 1,
+      tasksUpdated: 0,
+      error: null,
+    },
+  ];
+}
+
+function clone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+/**
+ * Built-in Mock Core Adapter — mirrors the Go Core REST contract in memory.
+ * Enabled automatically outside Tauri, with VITE_MOCK_CORE=1, or via the dev
+ * preview toggle. Never stores or returns raw secrets.
+ */
+export class MockCoreClient implements CoreClient {
+  readonly kind = 'mock' as const;
+
+  private readonly now: () => Date;
+  private readonly latencyMs: number;
+  private readonly syncDurationMs: number;
+  private readonly persist: boolean;
+  private readonly listeners = new Set<MockListener>();
+  private readonly channel: BroadcastChannel | null = null;
+  private readonly timers = new Set<MockTimer>();
+  private readonly startedAt: Date;
+
+  private tasks: Task[];
+  private config: CoreConfig;
+  private runs: SyncRun[];
+  private runSeq: number;
+  private lastSync: string | null;
+  private keyCount: number;
+  private decryptedDbs: number;
+  private imageKeySet: boolean;
+  private imageKeyMasked: string | null;
+  private attachDirPresent: boolean;
+  private syncing = false;
+  private disposed = false;
+  /** Lightweight in-memory mirror of last synced reminder states. */
+  private readonly reminderMirror = new Map<string, 'active' | 'done'>();
+
+  constructor(options: MockOptions = {}) {
+    this.startedAt = options.now ?? new Date();
+    this.now = () => (options.now ? new Date(options.now.getTime()) : new Date());
+    this.latencyMs = options.latencyMs ?? 110;
+    this.syncDurationMs = options.syncDurationMs ?? 1100;
+    this.persist = options.persist ?? false;
+
+    const restored = this.persist ? this.restore() : null;
+    if (restored) {
+      this.tasks = restored.tasks;
+      this.config = restored.config;
+      this.runs = restored.runs;
+      this.runSeq = restored.runSeq;
+      this.lastSync = restored.lastSync;
+      this.keyCount = 6;
+      this.decryptedDbs = 4;
+      this.imageKeySet = false;
+      this.imageKeyMasked = null;
+      this.attachDirPresent = true;
+    } else {
+      this.tasks = seedTasks(this.startedAt);
+      this.config = defaultConfig();
+      this.runs = seedRuns(this.startedAt);
+      this.runSeq = 2;
+      this.lastSync = this.runs[0]?.finishedAt ?? null;
+      this.keyCount = 6;
+      this.decryptedDbs = 4;
+      this.imageKeySet = false;
+      this.imageKeyMasked = null;
+      this.attachDirPresent = true;
+      this.save();
+    }
+
+    if ((options.broadcast ?? true) && typeof BroadcastChannel !== 'undefined') {
+      try {
+        this.channel = new BroadcastChannel(BROADCAST_CHANNEL);
+        this.channel.onmessage = (message: MessageEvent) => {
+          const data = message.data as CoreEvent | undefined;
+          if (!data || typeof data.type !== 'string') return;
+          // Another window mutated the shared mock state — reload before notifying
+          // local subscribers so their refresh reads the latest snapshot.
+          if (this.persist) this.reloadFromStorage();
+          this.notifyLocal(data, false);
+        };
+      } catch {
+        this.channel = null;
+      }
+    }
+  }
+
+  /** Subscribe to mock SSE-style events (task.changed, sync.progress, ...). */
+  subscribe(listener: MockListener): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** Stop mock timers and broadcast channel (tests / preview toggle). */
+  dispose(): void {
+    this.disposed = true;
+    for (const timer of this.timers) clearTimeout(timer);
+    this.timers.clear();
+    this.listeners.clear();
+    try {
+      this.channel?.close();
+    } catch {
+      // ignore
+    }
+  }
+
+  /** Clear persisted mock state (next construction reseeds). */
+  reset(): void {
+    this.tasks = seedTasks(this.startedAt);
+    this.config = defaultConfig();
+    this.runs = seedRuns(this.startedAt);
+    this.runSeq = 2;
+    this.lastSync = this.runs[0]?.finishedAt ?? null;
+    this.keyCount = 6;
+    this.decryptedDbs = 4;
+    this.imageKeySet = false;
+    this.imageKeyMasked = null;
+    this.attachDirPresent = true;
+    this.reminderMirror.clear();
+    this.save();
+    try {
+      if (typeof localStorage !== 'undefined') localStorage.removeItem(STORAGE_KEY);
+    } catch {
+      // ignore
+    }
+  }
+
+  private restore(): PersistedMockState | null {
+    try {
+      if (typeof localStorage === 'undefined') return null;
+      const raw = localStorage.getItem(STORAGE_KEY);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<PersistedMockState>;
+      if (parsed.version !== 2 || !Array.isArray(parsed.tasks) || !parsed.config) return null;
+      return {
+        version: 2,
+        tasks: parsed.tasks.map((task) => normalizeTask(task)),
+        config: normalizeConfig(parsed.config),
+        runs: Array.isArray(parsed.runs) ? parsed.runs : [],
+        runSeq: typeof parsed.runSeq === 'number' ? parsed.runSeq : 2,
+        lastSync: typeof parsed.lastSync === 'string' ? parsed.lastSync : null,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  private reloadFromStorage(): void {
+    const restored = this.restore();
+    if (!restored) return;
+    this.tasks = restored.tasks;
+    this.config = restored.config;
+    this.runs = restored.runs;
+    this.runSeq = Math.max(this.runSeq, restored.runSeq);
+    this.lastSync = restored.lastSync;
+  }
+
+  private save(): void {
+    if (!this.persist) return;
+    try {
+      if (typeof localStorage === 'undefined') return;
+      const state: PersistedMockState = {
+        version: 2,
+        tasks: this.tasks,
+        config: this.config,
+        runs: this.runs.slice(0, 30),
+        runSeq: this.runSeq,
+        lastSync: this.lastSync,
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // storage may be unavailable / full — mock still works in memory
+    }
+  }
+
+  private notifyLocal(event: CoreEvent, broadcast: boolean): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // listener failure must not break the mock bus
+      }
+    }
+    if (broadcast) {
+      try {
+        this.channel?.postMessage(event);
+      } catch {
+        // ignore cross-window relay failures
+      }
+    }
+  }
+
+  private emit(type: CoreEventType, payload: unknown): void {
+    if (this.disposed) return;
+    this.notifyLocal({ type, payload }, true);
+  }
+
+  private wait(ms: number): Promise<void> {
+    if (ms <= 0) return Promise.resolve();
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        this.timers.delete(timer);
+        resolve();
+      }, ms);
+      this.timers.add(timer);
+    });
+  }
+
+  private async simulate(): Promise<void> {
+    await this.wait(this.latencyMs);
+  }
+
+  async health(): Promise<HealthResponse> {
+    await this.simulate();
+    return {
+      ok: true,
+      version: '0.1.0-mock',
+      wechatReady: true,
+      accountWxid: 'wxid_dm****mock',
+      decryptedDbs: this.decryptedDbs,
+      keysCount: this.keyCount,
+      lastSync: this.lastSync,
+    };
+  }
+
+  async listTasks(params: { sort?: SortMode; status?: string; priority?: string; platform?: string; q?: string } = {}): Promise<TaskListResponse> {
+    await this.simulate();
+    let result = [...this.tasks];
+    if (params.status) result = result.filter((task) => task.status === params.status);
+    if (params.priority) result = result.filter((task) => task.priority === params.priority);
+    if (params.platform) result = result.filter((task) => task.platform === params.platform);
+    if (params.q) {
+      result = filterTasks(result, { ...DEFAULT_TASK_FILTER, q: params.q }, this.now());
+    }
+    result = sortTasks(result, params.sort ?? 'smart', this.now());
+    return { tasks: clone(result), stats: computeStats(this.tasks) };
+  }
+
+  async createTask(input: CreateTaskInput): Promise<Task> {
+    await this.simulate();
+    const title = input.title.trim();
+    if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
+    const now = this.now();
+    const priority: TaskPriority = input.priority === 'high' || input.priority === 'low' ? input.priority : 'normal';
+    const fields = deadlineFields(input.deadline_raw ?? '', title, now);
+    const createdAt = iso(now);
+    const task: Task = {
+      id: `tsk_mock_${String(Date.now()).slice(-6)}_${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      detail: (input.detail ?? '').trim(),
+      status: 'todo',
+      priority,
+      platform: 'manual',
+      chatId: null,
+      chatName: null,
+      senderName: null,
+      deadline: fields.deadline,
+      deadlineRaw: fields.deadlineRaw,
+      leadDays: fields.leadDays,
+      leadDeadline: fields.leadDeadline,
+      urgency: fields.urgency,
+      createdAt,
+      updatedAt: createdAt,
+      completedAt: null,
+    };
+    this.tasks = [task, ...this.tasks];
+    this.save();
+    this.emit('task.changed', { action: 'created', task: clone(task) });
+    return clone(task);
+  }
+
+  async updateTask(id: string, patch: UpdateTaskInput): Promise<Task> {
+    await this.simulate();
+    const index = this.tasks.findIndex((task) => task.id === id);
+    if (index < 0) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    const current = this.tasks[index]!;
+    const now = this.now();
+    const next: Task = { ...current };
+    if (patch.title !== undefined) {
+      const title = patch.title.trim();
+      if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
+      next.title = title;
+    }
+    if (patch.detail !== undefined) next.detail = patch.detail.trim();
+    if (patch.priority !== undefined) next.priority = patch.priority;
+    if (patch.status !== undefined) {
+      next.status = patch.status;
+      next.completedAt = patch.status === 'done' ? iso(now) : null;
+    }
+    if (patch.deadline_raw !== undefined) {
+      const fields = deadlineFields(patch.deadline_raw, next.title, now);
+      next.deadline = fields.deadline;
+      next.deadlineRaw = fields.deadlineRaw;
+      next.leadDays = fields.leadDays;
+      next.leadDeadline = fields.leadDeadline;
+      next.urgency = fields.urgency;
+    }
+    next.updatedAt = iso(now);
+    this.tasks = this.tasks.map((task, i) => (i === index ? next : task));
+    this.save();
+    this.emit('task.changed', { action: 'updated', task: clone(next) });
+    return clone(next);
+  }
+
+  async deleteTask(id: string): Promise<void> {
+    await this.simulate();
+    const exists = this.tasks.some((task) => task.id === id);
+    if (!exists) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    this.tasks = this.tasks.filter((task) => task.id !== id);
+    this.save();
+    this.emit('task.changed', { action: 'deleted', id });
+  }
+
+  async clearDone(): Promise<{ cleared: number }> {
+    await this.simulate();
+    const before = this.tasks.length;
+    this.tasks = this.tasks.filter((task) => task.status !== 'done');
+    const cleared = before - this.tasks.length;
+    if (cleared > 0) {
+      this.save();
+      this.emit('task.changed', { action: 'cleared', cleared });
+    }
+    return { cleared };
+  }
+
+  async bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult> {
+    await this.simulate();
+    if (action !== 'done' && action !== 'todo' && action !== 'delete') {
+      throw new CoreApiError('不支持的批量操作', 400, 'BAD_REQUEST');
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const raw of ids) {
+      const id = typeof raw === 'string' ? raw.trim() : '';
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      unique.push(id);
+    }
+    if (unique.length === 0) return { ok: true, affected: 0, action };
+    const target = new Set(unique);
+    const now = this.now();
+    let affected = 0;
+    if (action === 'delete') {
+      const before = this.tasks.length;
+      this.tasks = this.tasks.filter((task) => !target.has(task.id));
+      affected = before - this.tasks.length;
+    } else {
+      this.tasks = this.tasks.map((task) => {
+        if (!target.has(task.id)) return task;
+        affected += 1;
+        return {
+          ...task,
+          status: action,
+          completedAt: action === 'done' ? iso(now) : null,
+          updatedAt: iso(now),
+        };
+      });
+    }
+    if (affected > 0) {
+      this.save();
+      this.emit('task.changed', { action: 'bulk', bulk: action, ids: unique, affected });
+    }
+    return { ok: true, affected, action };
+  }
+
+  async dismissTask(id: string, input: DismissTaskInput = {}): Promise<DismissTaskResult> {
+    await this.simulate();
+    const task = this.tasks.find((item) => item.id === id);
+    if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    this.tasks = this.tasks.filter((item) => item.id !== id);
+
+    let mutedChat: string | null = null;
+    let addedKeyword: string | null = null;
+    let configChanged = false;
+    const nextConfig: CoreConfig = { ...this.config };
+    if (input.mute_chat && task.chatName) {
+      mutedChat = task.chatName;
+      if (!nextConfig.ignoreSessions.includes(task.chatName)) {
+        nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, task.chatName]);
+        configChanged = true;
+      }
+      if (nextConfig.watchSessions.includes(task.chatName)) {
+        nextConfig.watchSessions = nextConfig.watchSessions.filter((name) => name !== task.chatName);
+        configChanged = true;
+      }
+    }
+    const keyword = input.noise_keyword?.trim() ?? '';
+    if (keyword) {
+      addedKeyword = keyword;
+      if (!nextConfig.noiseKeywords.includes(keyword)) {
+        nextConfig.noiseKeywords = cleanSessionList([...nextConfig.noiseKeywords, keyword]);
+        configChanged = true;
+      }
+    }
+    if (configChanged) this.config = nextConfig;
+    this.save();
+    this.emit('task.changed', { action: 'dismissed', id });
+    if (configChanged) this.emit('config.changed', clone(this.config));
+    return { ok: true, dismissed: true, id, mutedChat, addedKeyword };
+  }
+
+  async restoreTask(snapshot: TaskRestoreInput): Promise<Task> {
+    await this.simulate();
+    const title = (snapshot?.title ?? '').trim();
+    if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
+    const now = this.now();
+    const priority: TaskPriority = snapshot.priority === 'high' || snapshot.priority === 'low' ? snapshot.priority : 'normal';
+    const status = snapshot.status === 'done' ? 'done' : 'todo';
+    const fields = deadlineFields(snapshot.deadline_raw ?? '', title, now);
+    const sourceType = (snapshot.source_type ?? '').trim().toLowerCase();
+    const platform =
+      snapshot.platform === 'wechat' || sourceType === 'wechat' || sourceType === 'weixin' ? 'wechat' : 'manual';
+    const chatName = snapshot.source_chat_name?.trim() || null;
+    const senderName = snapshot.source_sender?.trim() || null;
+    const talker =
+      snapshot.source_talker?.trim() || (platform === 'wechat' && chatName ? `mock_chat_${chatName}` : null);
+    const createdAt = iso(parseRestoreTime(snapshot.source_time, now));
+    const sourceMsgSeq =
+      typeof snapshot.source_msg_seq === 'number' && Number.isFinite(snapshot.source_msg_seq)
+        ? snapshot.source_msg_seq
+        : null;
+    const sourceTime =
+      typeof snapshot.source_time === 'number' && Number.isFinite(snapshot.source_time)
+        ? snapshot.source_time
+        : typeof snapshot.source_time === 'string' && snapshot.source_time.trim() !== ''
+          ? snapshot.source_time.trim()
+          : null;
+    const task: Task = {
+      id: `tsk_mock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      detail: (snapshot.detail ?? '').trim(),
+      status,
+      priority,
+      platform,
+      chatId: talker,
+      chatName,
+      senderName,
+      deadline: fields.deadline,
+      deadlineRaw: fields.deadlineRaw,
+      leadDays: fields.leadDays,
+      leadDeadline: fields.leadDeadline,
+      urgency: status === 'done' ? 'normal' : fields.urgency,
+      sourceMsgSeq,
+      sourceTime,
+      createdAt,
+      updatedAt: iso(now),
+      completedAt: status === 'done' ? iso(now) : null,
+    };
+    this.tasks = [task, ...this.tasks];
+    this.save();
+    this.emit('task.changed', { action: 'restored', task: clone(task) });
+    return clone(task);
+  }
+
+  async getDailyDigest(): Promise<DailyDigest> {
+    await this.simulate();
+    const now = this.now();
+    const { counts, markdown } = buildDigestMarkdown(this.tasks, now);
+    return { ok: true, generatedAt: iso(now), counts, markdown };
+  }
+
+  async startSync(request: SyncRequest): Promise<SyncStartResponse> {
+    await this.simulate();
+    if (this.syncing) throw new CoreApiError('已有同步任务进行中', 409, 'CONFLICT');
+    this.syncing = true;
+    this.runSeq += 1;
+    const runId = `run_mock_${String(this.runSeq).padStart(3, '0')}`;
+    const startedAt = iso(this.now());
+    const run: SyncRun = {
+      id: runId,
+      mode: request.mode,
+      status: 'running',
+      startedAt,
+      finishedAt: null,
+      lookbackHours: request.mode === 'rescan' ? request.lookback_hours ?? 3 : null,
+      sessionsScanned: 0,
+      messagesScanned: 0,
+      tasksCreated: 0,
+      tasksUpdated: 0,
+      error: null,
+    };
+    this.runs = [run, ...this.runs];
+    this.save();
+
+    const duration = this.syncDurationMs;
+    const steps: Array<{ at: number; fraction: number; total: number; phase: string; message: string }> = [
+      { at: 0.12, fraction: 0.25, total: 8, phase: 'discover', message: '正在读取微信本地会话…' },
+      { at: 0.42, fraction: 0.6, total: 8, phase: 'extract', message: '正在用 AI 提取待办与截止时间…' },
+      { at: 0.78, fraction: 0.85, total: 8, phase: 'merge', message: '正在去重并写入待办清单…' },
+    ];
+    for (const step of steps) {
+      const delay = Math.max(0, Math.round(duration * step.at));
+      const timer = setTimeout(() => {
+        this.timers.delete(timer);
+        if (this.disposed || !this.syncing) return;
+        this.emit('sync.progress', {
+          run_id: runId,
+          runId,
+          phase: step.phase,
+          message: step.message,
+          current: Math.round(step.fraction * step.total),
+          total: step.total,
+          percent: Math.round(step.fraction * 100),
+          mode: request.mode,
+        });
+      }, delay);
+      this.timers.add(timer);
+    }
+
+    const finishTimer = setTimeout(() => {
+      this.timers.delete(finishTimer);
+      if (this.disposed || !this.syncing) return;
+      this.syncing = false;
+      const finishedAt = iso(this.now());
+      const created = this.maybeAddSyncedTask();
+      const sessions = request.mode === 'rescan' ? 8 : 5;
+      const messages = request.mode === 'rescan' ? 152 : 37;
+      const completed: SyncRun = { ...run, status: 'completed', finishedAt, sessionsScanned: sessions, messagesScanned: messages, tasksCreated: created, tasksUpdated: 0 };
+      this.runs = this.runs.map((item) => (item.id === runId ? completed : item));
+      this.lastSync = finishedAt;
+      this.save();
+      this.emit('task.changed', { action: 'sync', runId });
+      this.emit('sync.completed', {
+        run_id: runId,
+        runId,
+        status: 'completed',
+        mode: request.mode,
+        sessions_scanned: sessions,
+        messages_scanned: messages,
+        tasks_created: created,
+        tasks_updated: 0,
+        duration_ms: duration,
+        alert_tasks: this.buildAlertTasks(),
+      });
+    }, Math.max(0, duration));
+    this.timers.add(finishTimer);
+
+    return { runId, mode: request.mode, status: 'running' };
+  }
+
+  private maybeAddSyncedTask(): number {
+    const title = '群通知：周五团建报名接龙，记得填写饮食偏好';
+    if (this.tasks.some((task) => task.title === title)) return 0;
+    const now = this.now();
+    const deadline = atDay(now, 2, 12, 0);
+    const leadDays = 3;
+    const createdAt = iso(now);
+    const task: Task = {
+      id: `tsk_mock_${String(Date.now()).slice(-6)}_s`,
+      title,
+      detail: '来自「行政通知群」的新消息，已自动识别为待办。',
+      status: 'todo',
+      priority: 'normal',
+      platform: 'wechat',
+      chatId: 'mock_chat_行政通知群',
+      chatName: '行政通知群',
+      senderName: '行政小助手',
+      deadline: iso(deadline),
+      deadlineRaw: '后天 12:00',
+      leadDays,
+      leadDeadline: iso(new Date(deadline.getTime() - leadDays * DAY_MS)),
+      urgency: 'normal',
+      createdAt,
+      updatedAt: createdAt,
+      completedAt: null,
+    };
+    this.tasks = [task, ...this.tasks];
+    return 1;
+  }
+
+  async listSyncRuns(): Promise<SyncRun[]> {
+    await this.simulate();
+    return clone(this.runs);
+  }
+
+  async wechatStatus(): Promise<WechatStatus> {
+    await this.simulate();
+    return {
+      wechatReady: true,
+      installed: true,
+      accountWxid: 'wxid_dm****mock',
+      dbDir: '~/Library/Containers/com.tencent.xinWeChat/…/wxid_dm****mock/db_storage',
+      keysCount: this.keyCount,
+      decryptedDbs: this.decryptedDbs,
+      keys: [
+        { db: 'contact/contact.db', preview: '9f3a****71c2' },
+        { db: 'session/session.db', preview: '4b7e****0d18' },
+        { db: 'message/message_0.db', preview: 'c2aa****5e93' },
+        { db: 'message/message_4.db', preview: '18f0****a6d7' },
+      ],
+      imageKeySet: this.imageKeySet,
+      imageKeyMasked: this.imageKeyMasked,
+      attachDirPresent: this.attachDirPresent,
+    };
+  }
+
+  async decryptWechat(force = false): Promise<DecryptResult> {
+    await this.wait(Math.max(this.latencyMs, this.latencyMs > 0 ? 260 : 0));
+    const before = this.decryptedDbs;
+    const updated = force ? false : this.decryptedDbs >= 4;
+    this.decryptedDbs = 4;
+    if (force) return { decrypted: 4, failed: 0, skipped: 0, message: '已完成只读快照解密（Mock）' };
+    if (updated) return { decrypted: 0, failed: 0, skipped: 4, message: '数据库已是最新（Mock）' };
+    const newly = 4 - before;
+    return { decrypted: newly, failed: 0, skipped: 4 - newly, message: '增量只读解密完成（Mock）' };
+  }
+
+  async importLegacyKeys(): Promise<ImportLegacyResult> {
+    await this.simulate();
+    this.keyCount = Math.max(this.keyCount, 6);
+    this.save();
+    return { imported: 3, verified: 3, skipped: 0, message: '已从旧版迁移 3 把密钥并通过页 1 校验（Mock）' };
+  }
+
+  async addWechatKey(keyHex: string, wxid?: string): Promise<AddKeyResult> {
+    await this.simulate();
+    const value = keyHex.trim();
+    if (!/^[0-9a-fA-F]{64}$/.test(value)) throw new CoreApiError('密钥必须为 64 位十六进制字符串', 400, 'BAD_REQUEST');
+    if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
+    this.keyCount += 1;
+    this.save();
+    return { ok: true, verified: true, message: `密钥 ${maskApiKey(value)} 校验通过并已保存到钥匙串（Mock）` };
+  }
+
+  async setWechatImageKey(aesKey: string, wxid?: string): Promise<WechatImageKeyResult> {
+    await this.simulate();
+    const value = aesKey.trim();
+    if (!value) throw new CoreApiError('图片密钥不能为空', 400, 'BAD_REQUEST');
+    if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
+    // Never retain the raw AES key — only the masked preview is kept in memory.
+    const masked = maskApiKey(value);
+    this.imageKeySet = true;
+    this.imageKeyMasked = masked;
+    this.emit('wechat.status', { image_key_set: true });
+    return {
+      ok: true,
+      wxid: 'wxid_dm****mock',
+      verified: true,
+      sampleCount: 2,
+      imageKeyMasked: masked,
+    };
+  }
+
+  async autoDeriveWechatImageKey(wxid?: string): Promise<WechatImageKeyResult> {
+    await this.simulate();
+    if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
+    const masked = '0c9d****mock';
+    this.imageKeySet = true;
+    this.imageKeyMasked = masked;
+    this.emit('wechat.status', { image_key_set: true });
+    return {
+      ok: true,
+      wxid: 'wxid_dm****mock',
+      verified: true,
+      sampleCount: 3,
+      imageKeyMasked: masked,
+    };
+  }
+
+  async getWechatImage(id: string, _params: { talker?: string; ts?: number | string } = {}): Promise<WechatImage> {
+    await this.simulate();
+    const imageId = id.trim();
+    if (!imageId) throw new CoreApiError('图片 ID 不能为空', 400, 'BAD_REQUEST');
+    return {
+      ok: true,
+      id: imageId,
+      format: 'png',
+      mime: 'image/png',
+      size: MOCK_IMAGE_BYTE_SIZE,
+      encryption: 'v2',
+      dataBase64: MOCK_IMAGE_BASE64,
+      dataUrl: buildImageDataUrl('image/png', MOCK_IMAGE_BASE64),
+    };
+  }
+
+  async getConfig(): Promise<CoreConfig> {
+    await this.simulate();
+    return clone(this.config);
+  }
+
+  async updateConfig(update: ConfigUpdate): Promise<CoreConfig> {
+    await this.simulate();
+    const next: CoreConfig = { ...this.config };
+    if (update.enabled !== undefined) next.enabled = update.enabled;
+    if (update.backend !== undefined && update.backend.trim()) next.backend = update.backend.trim();
+    if (update.model !== undefined) next.model = update.model.trim();
+    if (update.base_url !== undefined) next.baseUrl = update.base_url.trim();
+    if (update.interval_minutes !== undefined) next.intervalMinutes = Math.max(1, Math.round(update.interval_minutes));
+    if (update.quiet_hours_start !== undefined) next.quietHoursStart = normalizeConfig({ quiet_hours_start: update.quiet_hours_start }).quietHoursStart;
+    if (update.quiet_hours_end !== undefined) next.quietHoursEnd = normalizeConfig({ quiet_hours_end: update.quiet_hours_end }).quietHoursEnd;
+    if (update.max_sessions !== undefined) next.maxSessions = Math.max(1, Math.round(update.max_sessions));
+    if (update.watch_sessions !== undefined) next.watchSessions = cleanSessionList(update.watch_sessions);
+    if (update.ignore_sessions !== undefined) next.ignoreSessions = cleanSessionList(update.ignore_sessions);
+    if (update.notifications_enabled !== undefined) next.notificationsEnabled = update.notifications_enabled;
+    if (update.extract_strictness !== undefined) {
+      next.extractStrictness = normalizeConfig({ extract_strictness: update.extract_strictness }).extractStrictness;
+    }
+    if (update.noise_keywords !== undefined) next.noiseKeywords = cleanSessionList(update.noise_keywords);
+    if (update.vision_enabled !== undefined) next.visionEnabled = update.vision_enabled;
+    if (update.vision_model !== undefined) next.visionModel = update.vision_model.trim();
+    if (update.vision_max_images_per_sync !== undefined) {
+      next.visionMaxImagesPerSync = normalizeConfig({ vision_max_images_per_sync: update.vision_max_images_per_sync }).visionMaxImagesPerSync;
+    }
+    if (update.reminders_enabled !== undefined) next.remindersEnabled = update.reminders_enabled;
+    if (update.reminders_list_name !== undefined) {
+      const listName = update.reminders_list_name.trim().slice(0, 64);
+      next.remindersListName = listName || DEFAULT_REMINDERS_LIST_NAME;
+    }
+    if (typeof update.api_key === 'string' && update.api_key.trim() !== '') {
+      // Never persist or echo the raw key — only the masked preview is retained.
+      next.apiKeySet = true;
+      next.apiKeyMasked = maskApiKey(update.api_key);
+    }
+    this.config = next;
+    this.save();
+    this.emit('config.changed', clone(next));
+    return clone(next);
+  }
+
+  async syncReminders(options: RemindersSyncOptions = {}): Promise<RemindersSyncResult> {
+    await this.simulate();
+    const requestedList = options.listName?.trim().slice(0, 64) ?? '';
+    const listName = requestedList || this.config.remindersListName || DEFAULT_REMINDERS_LIST_NAME;
+    let created = 0;
+    let updated = 0;
+    let completed = 0;
+    let skipped = 0;
+    for (const task of this.tasks) {
+      if (task.status === 'todo') {
+        const previous = this.reminderMirror.get(task.id);
+        if (previous === undefined) created += 1;
+        else if (previous === 'done') updated += 1;
+        else if (options.force === true) updated += 1;
+        else skipped += 1;
+        this.reminderMirror.set(task.id, 'active');
+      } else if (task.status === 'done') {
+        const previous = this.reminderMirror.get(task.id);
+        if (previous !== 'done') completed += 1;
+        else skipped += 1;
+        this.reminderMirror.set(task.id, 'done');
+      }
+    }
+    return {
+      ok: true,
+      enabled: this.config.remindersEnabled,
+      listName,
+      created,
+      updated,
+      completed,
+      skipped,
+      errors: [],
+    };
+  }
+
+  async testLlm(): Promise<LlmTestResult> {
+    await this.wait(Math.max(this.latencyMs, this.latencyMs > 0 ? 160 : 0));
+    if (this.config.backend !== 'ollama' && !this.config.apiKeySet) {
+      return { ok: false, latencyMs: null, model: this.config.model, message: null, error: '尚未配置 API Key，请先填写并保存' };
+    }
+    return {
+      ok: true,
+      latencyMs: 142,
+      model: this.config.model || 'qwen2.5:14b',
+      message: `模型 ${this.config.model || 'qwen2.5:14b'} 连接成功（Mock）`,
+      error: null,
+    };
+  }
+
+  private buildAlertTasks(): Array<Record<string, unknown>> {
+    const now = this.now();
+    return this.tasks
+      .filter((task) => {
+        if (task.status !== 'todo') return false;
+        const urgency = resolveUrgency(task, now);
+        return task.priority === 'high' || urgency === 'expired' || urgency === 'advance_pin';
+      })
+      .slice(0, 2)
+      .map((task) => {
+        const urgency = resolveUrgency(task, now);
+        return {
+          id: task.id,
+          title: task.title,
+          priority: task.priority,
+          deadline: task.deadlineRaw ?? '',
+          advance_bucket: urgency === 'expired' ? 'expired' : urgency === 'advance_pin' ? 'advance' : 'normal',
+          advance_badge:
+            urgency === 'expired' ? '已过期' : urgency === 'advance_pin' ? '提前提醒' : task.priority === 'high' ? '高优' : '',
+          source_talker_name: task.chatName ?? '',
+        };
+      });
+  }
+
+  async getTaskContext(
+    id: string,
+    options: { before?: number; after?: number } = {},
+  ): Promise<TaskContextResponse> {
+    await this.simulate();
+    const task = this.tasks.find((item) => item.id === id);
+    if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    if (task.platform !== 'wechat' || !task.chatId) {
+      return {
+        available: false,
+        reason: '该待办为手动创建，没有对应的微信聊天原话',
+        taskId: task.id,
+        talker: '',
+        talkerName: '',
+        messages: [],
+      };
+    }
+    if (this.decryptedDbs <= 0) {
+      return {
+        available: false,
+        reason: '微信数据库尚未解密，请先在同步与 AI 设置中完成只读解密',
+        taskId: task.id,
+        talker: task.chatId,
+        talkerName: task.chatName ?? '',
+        messages: [],
+      };
+    }
+
+    const beforeCount = Math.min(10, Math.max(0, Math.round(options.before ?? 5)));
+    const afterCount = Math.min(10, Math.max(0, Math.round(options.after ?? 3)));
+    const sourceTimeMs = (() => {
+      if (typeof task.sourceTime === 'number' && Number.isFinite(task.sourceTime)) {
+        return task.sourceTime < 1e12 ? task.sourceTime * 1000 : task.sourceTime;
+      }
+      if (typeof task.sourceTime === 'string' && task.sourceTime.trim() !== '') {
+        const parsed = new Date(task.sourceTime);
+        return Number.isNaN(parsed.getTime()) ? null : parsed.getTime();
+      }
+      return null;
+    })();
+    const createdAtMs = task.createdAt ? new Date(task.createdAt).getTime() : Number.NaN;
+    const baseMs = sourceTimeMs ?? (Number.isNaN(createdAtMs) ? this.now().getTime() : createdAtMs);
+    const anchorMs = Number.isNaN(baseMs) ? this.now().getTime() : baseMs;
+    const messages: TaskContextMessage[] = [];
+    let seq =
+      typeof task.sourceMsgSeq === 'number' && Number.isFinite(task.sourceMsgSeq)
+        ? task.sourceMsgSeq
+        : Math.max(1000, anchorMs % 100000);
+    const pushMessage = (
+      offsetSeconds: number,
+      sender: string,
+      senderName: string,
+      content: string,
+      isSelf: boolean,
+      isAnchor: boolean,
+    ): void => {
+      seq += 1;
+      const at = new Date(anchorMs + offsetSeconds * 1000);
+      messages.push({
+        seq,
+        time: Math.floor(at.getTime() / 1000),
+        timeIso: at.toISOString(),
+        sender,
+        senderName,
+        isSelf,
+        content,
+        isAnchor,
+      });
+    };
+
+    for (let i = 0; i < beforeCount; i += 1) {
+      const line = BEFORE_CONTEXT_LINES[i % BEFORE_CONTEXT_LINES.length]!;
+      const member = CONTEXT_MEMBER_NAMES[i % CONTEXT_MEMBER_NAMES.length]!;
+      pushMessage(-(beforeCount - i) * 70, `${task.chatId}_member_${i % 3}`, member, line, false, false);
+    }
+    const senderName = task.senderName?.trim() || '群成员';
+    const anchorParts = [task.title.trim(), task.detail.trim()].filter(Boolean);
+    const anchorCore = `${anchorParts.join('：')}${task.deadlineRaw ? `（${task.deadlineRaw} 截止）` : ''}`;
+    pushMessage(0, `${task.chatId}_${senderName}`, senderName, anchorCore, false, true);
+
+    const pushSample = (
+      offsetSeconds: number,
+      senderId: string,
+      sampleSenderName: string,
+      extra: Partial<
+        Pick<TaskContextMessage, 'msgType' | 'appMsgType' | 'quote' | 'attachment' | 'card' | 'imageId' | 'imageAvailable'>
+      > & { content: string },
+    ): void => {
+      seq += 1;
+      const at = new Date(anchorMs + offsetSeconds * 1000);
+      messages.push({
+        seq,
+        time: Math.floor(at.getTime() / 1000),
+        timeIso: at.toISOString(),
+        sender: senderId,
+        senderName: sampleSenderName,
+        isSelf: false,
+        isAnchor: false,
+        ...extra,
+      });
+    };
+
+    const pushStructuredSamples = (samples: {
+      reply: string;
+      fileName: string;
+      fileExt: string;
+      fileSize: number;
+      cardTitle: string;
+      cardDescription: string;
+      cardAppName: string;
+    }): void => {
+      // Quote reply (WeChat app msg subtype 57)
+      pushSample(26, `${task.chatId}_member_1`, CONTEXT_MEMBER_NAMES[1]!, {
+        content: `回复 ${senderName}：${samples.reply}`,
+        msgType: 49,
+        appMsgType: 57,
+        quote: { referSender: senderName, referContent: anchorCore },
+      });
+      // File attachment (subtype 6)
+      pushSample(34, `${task.chatId}_member_0`, CONTEXT_MEMBER_NAMES[0]!, {
+        content: `[文件] ${samples.fileName}`,
+        msgType: 49,
+        appMsgType: 6,
+        attachment: { fileName: samples.fileName, fileExt: samples.fileExt, fileSize: samples.fileSize },
+      });
+      // Link card (subtype 5)
+      pushSample(42, `${task.chatId}_${senderName}`, senderName, {
+        content: samples.cardTitle,
+        msgType: 49,
+        appMsgType: 5,
+        card: {
+          kind: 'link',
+          title: samples.cardTitle,
+          description: samples.cardDescription,
+          appName: samples.cardAppName,
+        },
+      });
+    };
+
+    if (task.id === 'tsk_mock_002') {
+      pushSample(18, `${task.chatId}_member_0`, CONTEXT_MEMBER_NAMES[0]!, {
+        content: '[图片]',
+        msgType: 3,
+        imageId: MOCK_IMAGE_ID,
+        imageAvailable: true,
+      });
+      pushStructuredSamples({
+        reply: '好的，我今晚先检查演示账号与内网穿透，明早一起过验收清单。',
+        fileName: '验收演示环境Checklist.pdf',
+        fileExt: 'pdf',
+        fileSize: 1258291,
+        cardTitle: '客户验收流程与演示环境说明',
+        cardDescription: '包含内网穿透、演示账号分配和验收 Checklist 的完整流程，请提前核对。',
+        cardAppName: '项目交付助手',
+      });
+    }
+    if (task.id === 'tsk_mock_003') {
+      pushStructuredSamples({
+        reply: '收到，我把消融实验的指标变化和下一步排期整理进 PPT，组会前发群里。',
+        fileName: '本周实验进展汇报.pptx',
+        fileExt: 'pptx',
+        fileSize: 2411724,
+        cardTitle: '组会汇报模板与实验数据看板',
+        cardDescription: '包含本周消融实验指标汇总与汇报结构参考，请提前查阅。',
+        cardAppName: '实验室文档助手',
+      });
+    }
+    for (let i = 0; i < afterCount; i += 1) {
+      const line = AFTER_CONTEXT_LINES[i % AFTER_CONTEXT_LINES.length]!;
+      if (i === 0) {
+        pushMessage((i + 1) * 45, 'self', '我', line, true, false);
+      } else {
+        const member = CONTEXT_MEMBER_NAMES[(i + 1) % CONTEXT_MEMBER_NAMES.length]!;
+        pushMessage((i + 1) * 45, `${task.chatId}_member_${(i + 1) % 3}`, member, line, false, false);
+      }
+    }
+
+    return {
+      available: true,
+      reason: '',
+      taskId: task.id,
+      talker: task.chatId,
+      talkerName: task.chatName ?? '微信群聊',
+      messages,
+    };
+  }
+
+  async listWechatSessions(
+    params: { limit?: number; q?: string; groupsOnly?: boolean } = {},
+  ): Promise<WechatSessionsResponse> {
+    await this.simulate();
+    const nowMs = this.now().getTime();
+    const query = params.q?.trim().toLowerCase() ?? '';
+    const limit = Math.min(200, Math.max(1, Math.round(params.limit ?? 50)));
+    let sessions: WechatSession[] = MOCK_SESSION_SEEDS.map((seed) => {
+      const at = new Date(nowMs - seed.minutesAgo * 60_000);
+      return {
+        talker: seed.talker,
+        name: seed.name,
+        isGroup: seed.isGroup,
+        unread: seed.unread,
+        lastTime: Math.floor(at.getTime() / 1000),
+        lastTimeIso: at.toISOString(),
+      };
+    });
+    if (params.groupsOnly) sessions = sessions.filter((session) => session.isGroup);
+    if (query) {
+      sessions = sessions.filter((session) =>
+        `${session.name}\n${session.talker}`.toLowerCase().includes(query),
+      );
+    }
+    sessions = sessions
+      .sort((a, b) => (b.lastTime ?? 0) - (a.lastTime ?? 0) || a.talker.localeCompare(b.talker))
+      .slice(0, limit);
+    return { available: true, sessions };
+  }
+}

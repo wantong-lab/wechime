@@ -1,0 +1,36 @@
+import type { StatusBarProps } from '../../types';
+import { Glyph } from '../icons';
+
+export const RetroStatusBar = QQ2007StatusBar;
+
+/** 26px icy blue classic QQ 2007 status bar. */
+export function QQ2007StatusBar({ connected, mode, syncing, syncText, clock, version, themeLabel }: StatusBarProps) {
+  const connClass = mode === 'mock' ? 'is-mock' : connected ? 'is-online' : 'is-offline';
+  const connLabel = mode === 'mock' ? 'Mock 离线预览' : connected ? 'UDS 核心已连接' : 'UDS 核心未连接';
+  return (
+    <footer className="qq-statusbar" role="contentinfo">
+      <div className="qq-statusbar__left">
+        <span className="qq-statusbar__item qq-statusbar__safe" title="安全只读：仅读取微信本地数据库，绝不发送消息或修改微信数据">
+          <Glyph name="shield" size={14} />
+          <span>安全只读</span>
+        </span>
+        <span className="qq-statusbar__sep" aria-hidden="true" />
+        <span className={`qq-statusbar__item qq-statusbar__conn ${connClass}`} title={connLabel}>
+          <span className="qq-statusbar__dot" aria-hidden="true" />
+          <span>{connLabel}</span>
+        </span>
+        <span className="qq-statusbar__sep" aria-hidden="true" />
+        <span className="qq-statusbar__item qq-statusbar__sync" title={syncText}>
+          <Glyph name={syncing ? 'refresh' : 'sync'} size={12} className={syncing ? 'qq-spin' : undefined} />
+          <span className="qq-statusbar__sync-text">{syncText}</span>
+        </span>
+      </div>
+      <div className="qq-statusbar__right">
+        <span className="qq-statusbar__theme">{themeLabel}</span>
+        <span className="qq-statusbar__sep" aria-hidden="true" />
+        <span className="qq-statusbar__clock">{clock}</span>
+        <span className="qq-statusbar__version">v{version}</span>
+      </div>
+    </footer>
+  );
+}

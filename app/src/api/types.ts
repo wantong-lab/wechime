@@ -1,0 +1,413 @@
+/**
+ * Shared API contract types for the Go Core daemon (UDS HTTP+SSE).
+ * The frontend uses canonical camelCase models; `normalize*` helpers in
+ * `./normalize.ts` map the frozen snake_case wire schema (and common aliases)
+ * into these models.
+ */
+
+export type TaskStatus = 'todo' | 'done' | 'dismissed';
+export type TaskPriority = 'high' | 'normal' | 'low';
+export type TaskPlatform = 'wechat' | 'manual';
+export type TaskUrgency = 'expired' | 'advance_pin' | 'normal';
+export type SortMode = 'smart' | 'deadline' | 'priority' | 'created';
+export type QuickView = 'all' | 'todo' | 'high' | 'expired' | 'advance' | 'done';
+export type ExtractStrictness = 'strict' | 'balanced' | 'relaxed';
+export type BulkTaskAction = 'done' | 'todo' | 'delete';
+
+export interface Task {
+  id: string;
+  title: string;
+  detail: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  platform: TaskPlatform;
+  chatId: string | null;
+  chatName: string | null;
+  senderName: string | null;
+  /** ISO-8601 deadline, if a deadline could be parsed. */
+  deadline: string | null;
+  /** Original natural-language deadline text (e.g. "本周五 18:00"). */
+  deadlineRaw: string | null;
+  leadDays: number;
+  /** ISO-8601 timestamp at which the advance reminder starts. */
+  leadDeadline: string | null;
+  /** Server-computed urgency; null means derive locally from timestamps. */
+  urgency: TaskUrgency | null;
+  /** WeChat source message anchor (preserved so delete-undo keeps 查看原话). */
+  sourceMsgSeq?: number | null;
+  sourceTime?: string | number | null;
+  createdAt: string | null;
+  updatedAt: string | null;
+  completedAt: string | null;
+}
+
+export interface HealthResponse {
+  ok: boolean;
+  version: string;
+  wechatReady: boolean;
+  accountWxid: string;
+  decryptedDbs: number;
+  keysCount: number;
+  lastSync: string | null;
+}
+
+export interface TaskStats {
+  todo: number;
+  high: number;
+  done: number;
+  total: number;
+}
+
+export interface TaskListResponse {
+  tasks: Task[];
+  stats: TaskStats;
+}
+
+export interface CreateTaskInput {
+  title: string;
+  detail?: string;
+  priority?: TaskPriority;
+  deadline_raw?: string;
+}
+
+export interface UpdateTaskInput {
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  title?: string;
+  detail?: string;
+  deadline_raw?: string;
+}
+
+export interface SyncRequest {
+  mode: 'incremental' | 'rescan';
+  lookback_hours?: number;
+}
+
+export interface BulkTaskResult {
+  ok: boolean;
+  affected: number;
+  action: string;
+}
+
+export interface DismissTaskInput {
+  mute_chat?: boolean;
+  noise_keyword?: string;
+}
+
+export interface DismissTaskResult {
+  ok: boolean;
+  dismissed: boolean;
+  id: string;
+  mutedChat: string | null;
+  addedKeyword: string | null;
+}
+
+/** Frozen `POST /v1/tasks/restore` request snapshot (used by Undo). */
+export interface TaskRestoreInput {
+  title: string;
+  detail?: string;
+  deadline_raw?: string;
+  priority?: TaskPriority;
+  status?: TaskStatus;
+  platform?: TaskPlatform;
+  source_type?: string;
+  source_chat_name?: string;
+  source_sender?: string;
+  source_talker?: string;
+  source_msg_seq?: number;
+  source_time?: string | number;
+}
+
+export interface DailyDigestCounts {
+  overdue: number;
+  today: number;
+  upcoming: number;
+  later: number;
+  doneToday: number;
+}
+
+export interface DailyDigest {
+  ok: boolean;
+  generatedAt: string;
+  counts: DailyDigestCounts;
+  markdown: string;
+}
+
+export interface SyncStartResponse {
+  runId: string;
+  mode: string;
+  status: string;
+}
+
+export interface SyncRun {
+  id: string;
+  mode: string;
+  status: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+  lookbackHours: number | null;
+  sessionsScanned: number;
+  messagesScanned: number;
+  tasksCreated: number;
+  tasksUpdated: number;
+  error: string | null;
+}
+
+export type LlmBackend = 'ollama' | 'deepseek' | 'openai_compatible' | (string & {});
+
+export interface CoreConfig {
+  enabled: boolean;
+  backend: LlmBackend;
+  model: string;
+  baseUrl: string;
+  intervalMinutes: number;
+  quietHoursStart: string;
+  quietHoursEnd: string;
+  maxSessions: number;
+  watchSessions: string[];
+  ignoreSessions: string[];
+  notificationsEnabled: boolean;
+  extractStrictness: ExtractStrictness;
+  noiseKeywords: string[];
+  apiKeySet: boolean;
+  apiKeyMasked: string;
+  /** Opt-in multimodal vision extraction (default off). */
+  visionEnabled: boolean;
+  visionModel: string;
+  visionMaxImagesPerSync: number;
+  /** Opt-in one-way local Apple Reminders sync (default off). */
+  remindersEnabled: boolean;
+  /** Target Apple Reminders list name. */
+  remindersListName: string;
+}
+
+export interface ConfigUpdate {
+  enabled?: boolean;
+  backend?: string;
+  model?: string;
+  base_url?: string;
+  interval_minutes?: number;
+  quiet_hours_start?: string;
+  quiet_hours_end?: string;
+  max_sessions?: number;
+  watch_sessions?: string[];
+  ignore_sessions?: string[];
+  notifications_enabled?: boolean;
+  extract_strictness?: ExtractStrictness;
+  noise_keywords?: string[];
+  vision_enabled?: boolean;
+  vision_model?: string;
+  vision_max_images_per_sync?: number;
+  reminders_enabled?: boolean;
+  reminders_list_name?: string;
+  /** Write-only secret; never echoed back by GET /v1/config. */
+  api_key?: string;
+}
+
+export interface ContextQuote {
+  referSender: string;
+  referContent: string;
+}
+
+export interface ContextAttachment {
+  fileName: string;
+  fileExt?: string;
+  fileSize?: number;
+}
+
+export type ContextCardKind = 'link' | 'miniprogram' | 'forward';
+
+export interface ContextCard {
+  kind: ContextCardKind;
+  title: string;
+  description?: string;
+  appName?: string;
+}
+
+export interface TaskContextMessage {
+  seq: number;
+  /** Epoch seconds as returned by the wire schema, when present. */
+  time: number | null;
+  timeIso: string | null;
+  sender: string;
+  senderName: string;
+  isSelf: boolean;
+  content: string;
+  isAnchor: boolean;
+  /** WeChat message type (`3` = image, `49` = app message). */
+  msgType?: number;
+  /** WeChat app-message subtype (`57` quote reply, `6` file, `5` link). */
+  appMsgType?: number;
+  /** 32-hex V2 image id when the message carries an image. */
+  imageId?: string;
+  /** Whether the local attachment cache can serve this image. */
+  imageAvailable?: boolean;
+  /** Structured quote-reply reference (subtype 57). */
+  quote?: ContextQuote;
+  /** Structured read-only file attachment (subtype 6). */
+  attachment?: ContextAttachment;
+  /** Structured read-only link / mini-program / merged-forward card (subtype 5). */
+  card?: ContextCard;
+}
+
+export interface RemindersSyncOptions {
+  force?: boolean;
+  listName?: string;
+}
+
+export interface RemindersSyncResult {
+  ok: boolean;
+  enabled: boolean;
+  listName: string;
+  created: number;
+  updated: number;
+  completed: number;
+  skipped: number;
+  errors: string[];
+}
+
+export interface TaskContextResponse {
+  available: boolean;
+  reason: string;
+  taskId: string;
+  talker: string;
+  talkerName: string;
+  messages: TaskContextMessage[];
+}
+
+export interface WechatSession {
+  talker: string;
+  name: string;
+  isGroup: boolean;
+  unread: number;
+  lastTime: number | null;
+  lastTimeIso: string | null;
+}
+
+export interface WechatSessionsResponse {
+  available: boolean;
+  sessions: WechatSession[];
+}
+
+export interface SyncAlertTask {
+  id: string;
+  title: string;
+  priority: TaskPriority;
+  deadline: string;
+  advanceBucket: string;
+  advanceBadge: string;
+  sourceTalkerName: string;
+}
+
+export interface LlmTestResult {
+  ok: boolean;
+  latencyMs: number | null;
+  model: string | null;
+  message: string | null;
+  error: string | null;
+}
+
+export interface WechatKeyInfo {
+  db: string;
+  preview: string;
+}
+
+export interface WechatStatus {
+  wechatReady: boolean;
+  installed: boolean | null;
+  accountWxid: string;
+  dbDir: string | null;
+  keysCount: number;
+  decryptedDbs: number;
+  keys: WechatKeyInfo[];
+  imageKeySet?: boolean;
+  imageKeyMasked?: string | null;
+  attachDirPresent?: boolean;
+}
+
+export interface DecryptResult {
+  decrypted: number;
+  failed: number;
+  skipped: number;
+  message: string | null;
+}
+
+export interface ImportLegacyResult {
+  imported: number;
+  verified: number;
+  skipped: number;
+  message: string | null;
+}
+
+export interface AddKeyResult {
+  ok: boolean;
+  verified: boolean;
+  message: string | null;
+}
+
+export interface WechatImageKeyResult {
+  ok: boolean;
+  wxid: string;
+  verified: boolean;
+  sampleCount: number;
+  imageKeyMasked: string;
+}
+
+export interface WechatImage {
+  ok: boolean;
+  id: string;
+  format: string;
+  mime: string;
+  size: number;
+  encryption: string;
+  dataBase64: string;
+  /** Validated `data:image/...;base64,...` URL, or null when rejected. */
+  dataUrl: string | null;
+}
+
+export interface CoreHostStatus {
+  socketPath: string;
+  socketReachable: boolean;
+  sidecarState: string;
+  appVersion: string;
+  coreVersion: string | null;
+  home: string | null;
+}
+
+export type CoreEventType =
+  | 'connection'
+  | 'task.changed'
+  | 'sync.progress'
+  | 'sync.completed'
+  | 'config.changed'
+  | 'wechat.status'
+  | 'window.visibility';
+
+export interface CoreEvent {
+  type: CoreEventType;
+  payload: unknown;
+}
+
+export interface ConnectionPayload {
+  connected: boolean;
+  reason?: string;
+  attempt?: number;
+}
+
+export interface SyncProgressPayload {
+  runId?: string;
+  phase?: string;
+  message?: string;
+  current?: number;
+  total?: number;
+  percent?: number;
+  [key: string]: unknown;
+}
+
+export interface WindowVisibilityPayload {
+  label: string;
+  visible: boolean;
+}
+
+/** Minimal transport injected into the Tauri client (for tests and browser fallback). */
+export type InvokeFn = <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T>;

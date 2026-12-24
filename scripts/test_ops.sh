@@ -1,0 +1,613 @@
+#!/usr/bin/env bash
+# Hermetic tests for ops/launchd scripts and ops/mcp/setup_mcp_clients.py.
+# Never touches real ~/Library/LaunchAgents, launchctl, or user config files:
+# every invocation uses temp directories, --dry-run, or a fake launchctl.
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+TMP_BASE="${TMPDIR:-/tmp}"
+TMP_BASE="${TMP_BASE%/}"
+TMP_ROOT="$(mktemp -d "$TMP_BASE/wx-todo-ops-test.XXXXXX")"
+trap 'rm -rf "$TMP_ROOT"' EXIT INT TERM
+
+PASS=0
+pass() {
+	PASS=$((PASS + 1))
+	printf 'ok %d - %s\n' "$PASS" "$1"
+}
+fail() {
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
+}
+assert_contains() {
+	local haystack="$1" needle="$2" label="$3"
+	case "$haystack" in
+		*"$needle"*) ;;
+		*) fail "$label: expected output to contain [$needle]; got:\n$haystack" ;;
+	esac
+}
+assert_not_contains() {
+	local haystack="$1" needle="$2" label="$3"
+	case "$haystack" in
+		*"$needle"*) fail "$label: output must NOT contain [$needle]; got:\n$haystack" ;;
+	esac
+}
+assert_eq() {
+	local got="$1" want="$2" label="$3"
+	[ "$got" = "$want" ] || fail "$label: got [$got], want [$want]"
+}
+sha256_file() {
+	shasum -a 256 "$1" | awk '{print $1}'
+}
+
+INSTALL="$REPO_ROOT/ops/launchd/install_agent.sh"
+UNINSTALL="$REPO_ROOT/ops/launchd/uninstall_agent.sh"
+STATUS="$REPO_ROOT/ops/launchd/status_agent.sh"
+TEMPLATE="$REPO_ROOT/ops/launchd/com.wxtodostudio.core.plist.tmpl"
+SETUP="$REPO_ROOT/ops/mcp/setup_mcp_clients.py"
+USER_UID="$(id -u)"
+
+# ---------------------------------------------------------------------------
+# 1. Syntax and permission checks
+# ---------------------------------------------------------------------------
+for f in "$REPO_ROOT"/ops/launchd/*.sh; do
+	bash -n "$f" || fail "bash -n $f"
+	sh -n "$f" || fail "sh -n $f"
+	if command -v zsh >/dev/null 2>&1; then
+		zsh -n "$f" || fail "zsh -n $f"
+	fi
+done
+for f in "$REPO_ROOT"/scripts/*.sh; do
+	bash -n "$f" || fail "bash -n $f"
+done
+python3 -c 'import sys; compile(open(sys.argv[1], encoding="utf-8").read(), sys.argv[1], "exec")' "$SETUP" || fail "python compile $SETUP"
+for f in "$INSTALL" "$UNINSTALL" "$STATUS" "$SETUP" "$REPO_ROOT/scripts/e2e_verify.sh"; do
+	[ -x "$f" ] || fail "expected executable bit on $f"
+done
+[ -f "$TEMPLATE" ] || fail "missing plist template"
+pass "shell/python syntax and executable bits"
+
+# ---------------------------------------------------------------------------
+# 2. install_agent.sh --dry-run with hostile paths (spaces, &, <, quotes)
+# ---------------------------------------------------------------------------
+SPECIAL_HOME="$TMP_ROOT/wx home & <stuff> 'quoted' \"dq\""
+SPECIAL_BIN="$TMP_ROOT/bin dir & tools/core-daemon"
+SPECIAL_PLIST_DIR="$TMP_ROOT/Launch & Agents"
+SPECIAL_LOG_DIR="$TMP_ROOT/log dir & <out>"
+
+DRY_OUT="$("$INSTALL" --dry-run --binary "$SPECIAL_BIN" --home "$SPECIAL_HOME" \
+	--plist-dir "$SPECIAL_PLIST_DIR" --log-dir "$SPECIAL_LOG_DIR" 2>&1)" \
+	|| fail "install --dry-run exited non-zero: $DRY_OUT"
+
+assert_contains "$DRY_OUT" "[dry-run] label: com.wxtodostudio.core" "install dry-run"
+assert_contains "$DRY_OUT" "launchctl bootstrap gui/$USER_UID" "install dry-run bootstrap domain"
+assert_contains "$DRY_OUT" "launchctl bootout gui/$USER_UID/com.wxtodostudio.core" "install dry-run bootout"
+assert_contains "$DRY_OUT" "launchctl enable gui/$USER_UID/com.wxtodostudio.core" "install dry-run enable"
+assert_contains "$DRY_OUT" "no files were written" "install dry-run"
+assert_contains "$DRY_OUT" "&amp;" "install dry-run xml escape amp"
+assert_contains "$DRY_OUT" "&lt;stuff&gt;" "install dry-run xml escape angle"
+assert_contains "$DRY_OUT" "&apos;quoted&apos;" "install dry-run xml escape apos"
+assert_contains "$DRY_OUT" "&quot;dq&quot;" "install dry-run xml escape quote"
+[ ! -e "$SPECIAL_PLIST_DIR" ] || fail "dry-run created plist dir: $SPECIAL_PLIST_DIR"
+[ ! -e "$SPECIAL_HOME" ] || fail "dry-run created home dir: $SPECIAL_HOME"
+[ ! -e "$SPECIAL_LOG_DIR" ] || fail "dry-run created log dir: $SPECIAL_LOG_DIR"
+
+RENDERED="$TMP_ROOT/rendered.plist"
+awk '/^--- rendered plist begin ---$/{flag=1;next}/^--- rendered plist end ---$/{flag=0}flag' \
+	<<<"$DRY_OUT" > "$RENDERED"
+[ -s "$RENDERED" ] || fail "dry-run did not render plist"
+plutil -lint "$RENDERED" >/dev/null || fail "rendered plist failed plutil -lint"
+assert_not_contains "$(cat "$RENDERED")" "<stuff>" "rendered plist unescaped xml"
+assert_contains "$(cat "$RENDERED")" "&amp; tools/core-daemon" "rendered plist escaped binary path"
+for key in RunAtLoad KeepAlive ProcessType Background StandardOutPath StandardErrorPath; do
+	assert_contains "$(cat "$RENDERED")" "$key" "rendered plist key $key"
+done
+assert_not_contains "$(cat "$RENDERED")" "{{" "rendered plist has unsubstituted tokens"
+pass "install_agent.sh --dry-run renders valid XML-escaped plist with zero side effects"
+
+# ---------------------------------------------------------------------------
+# 3. Fake launchctl + real install/status/uninstall against temp dirs
+# ---------------------------------------------------------------------------
+FAKEBIN="$TMP_ROOT/fakebin"
+mkdir -p "$FAKEBIN"
+export FAKE_LAUNCHCTL_LOG="$TMP_ROOT/launchctl.log"
+export FAKE_LAUNCHCTL_STATE="$TMP_ROOT/launchctl.loaded"
+cat > "$FAKEBIN/launchctl" <<'FAKE_EOF'
+#!/bin/sh
+printf '%s\n' "$*" >> "$FAKE_LAUNCHCTL_LOG"
+cmd=${1:-}
+case "$cmd" in
+	print)
+		if [ -f "$FAKE_LAUNCHCTL_STATE" ]; then
+			cat <<'STATUS_EOF'
+gui/501/com.wxtodostudio.core = {
+	state = running
+	program = /tmp/fake/core-daemon
+	pid = 4321
+	last exit code = 0
+}
+STATUS_EOF
+			exit 0
+		fi
+		echo "Could not find service" >&2
+		exit 113
+		;;
+	bootout)
+		rm -f "$FAKE_LAUNCHCTL_STATE"
+		exit 0
+		;;
+	bootstrap)
+		: > "$FAKE_LAUNCHCTL_STATE"
+		exit 0
+		;;
+	enable)
+		exit 0
+		;;
+	*)
+		exit 0
+		;;
+esac
+FAKE_EOF
+chmod +x "$FAKEBIN/launchctl"
+
+REAL_HOME="$TMP_ROOT/user home"
+REAL_PLIST_DIR="$TMP_ROOT/Launch Agents"
+REAL_BIN_DIR="$TMP_ROOT/bin dir"
+mkdir -p "$REAL_BIN_DIR"
+printf '#!/bin/sh\nexit 0\n' > "$REAL_BIN_DIR/core-daemon"
+chmod +x "$REAL_BIN_DIR/core-daemon"
+PLIST_PATH="$REAL_PLIST_DIR/com.wxtodostudio.core.plist"
+
+INSTALL_OUT="$(PATH="$FAKEBIN:$PATH" "$INSTALL" --binary "$REAL_BIN_DIR/core-daemon" \
+	--home "$REAL_HOME" --plist-dir "$REAL_PLIST_DIR" 2>&1)" \
+	|| fail "real install failed: $INSTALL_OUT"
+assert_contains "$INSTALL_OUT" "Installed LaunchAgent com.wxtodostudio.core" "install"
+[ -f "$PLIST_PATH" ] || fail "install did not write plist: $PLIST_PATH"
+plutil -lint "$PLIST_PATH" >/dev/null || fail "installed plist failed plutil -lint"
+assert_eq "$(plutil -extract ProgramArguments.0 raw -o - "$PLIST_PATH")" "$REAL_BIN_DIR/core-daemon" "plist binary path"
+assert_eq "$(plutil -extract EnvironmentVariables.WX_TODO_HOME raw -o - "$PLIST_PATH")" "$REAL_HOME" "plist WX_TODO_HOME"
+assert_eq "$(plutil -extract EnvironmentVariables.HOME raw -o - "$PLIST_PATH")" "$HOME" "plist HOME"
+assert_eq "$(plutil -extract RunAtLoad raw -o - "$PLIST_PATH")" "true" "plist RunAtLoad"
+assert_eq "$(plutil -extract KeepAlive raw -o - "$PLIST_PATH")" "true" "plist KeepAlive"
+assert_eq "$(plutil -extract ProcessType raw -o - "$PLIST_PATH")" "Background" "plist ProcessType"
+assert_eq "$(plutil -extract StandardOutPath raw -o - "$PLIST_PATH")" "$REAL_HOME/logs/core.stdout.log" "plist stdout log"
+assert_eq "$(plutil -extract StandardErrorPath raw -o - "$PLIST_PATH")" "$REAL_HOME/logs/core.stderr.log" "plist stderr log"
+[ -d "$REAL_HOME/logs" ] || fail "install did not create log directory"
+assert_contains "$(cat "$FAKE_LAUNCHCTL_LOG")" "bootstrap gui/$USER_UID $PLIST_PATH" "launchctl bootstrap call"
+assert_contains "$INSTALL_OUT" "Installed LaunchAgent" "install output"
+if find "$REAL_PLIST_DIR" -name '.com.wxtodostudio.core.*' | grep -q .; then
+	fail "install left temp plist files behind"
+fi
+
+# Reinstall must boot out the loaded agent first and remain idempotent.
+INSTALL_OUT2="$(PATH="$FAKEBIN:$PATH" "$INSTALL" --binary "$REAL_BIN_DIR/core-daemon" \
+	--home "$REAL_HOME" --plist-dir "$REAL_PLIST_DIR" 2>&1)" \
+	|| fail "second install failed: $INSTALL_OUT2"
+assert_contains "$INSTALL_OUT2" "already loaded; booting out" "reinstall bootout"
+assert_contains "$(cat "$FAKE_LAUNCHCTL_LOG")" "bootout gui/$USER_UID/com.wxtodostudio.core" "bootout call"
+plutil -lint "$PLIST_PATH" >/dev/null || fail "reinstalled plist failed plutil -lint"
+pass "install_agent.sh writes valid plist and bootstraps idempotently via fake launchctl"
+
+# ---------------------------------------------------------------------------
+# 4. status_agent.sh
+# ---------------------------------------------------------------------------
+STATUS_OUT="$(PATH="$FAKEBIN:$PATH" "$STATUS" --plist-dir "$REAL_PLIST_DIR" --home "$REAL_HOME" 2>&1)" \
+	|| fail "status failed while loaded: $STATUS_OUT"
+assert_contains "$STATUS_OUT" "plist:  $PLIST_PATH (present)" "status plist"
+assert_contains "$STATUS_OUT" "socket: $REAL_HOME/core.sock (missing)" "status socket missing"
+assert_contains "$STATUS_OUT" "agent:  loaded" "status loaded"
+assert_contains "$STATUS_OUT" "state: running" "status state"
+assert_contains "$STATUS_OUT" "pid: 4321" "status pid"
+
+# Socket mode checks using a real AF_UNIX socket file in the temp home.
+python3 - "$REAL_HOME/core.sock" <<'PY'
+import os, socket, sys
+path = sys.argv[1]
+sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+sock.bind(path)
+os.chmod(path, 0o600)
+sock.close()
+PY
+STATUS_SOCK="$(PATH="$FAKEBIN:$PATH" "$STATUS" --plist-dir "$REAL_PLIST_DIR" --home "$REAL_HOME" 2>&1)" \
+	|| fail "status failed with socket 0600: $STATUS_SOCK"
+assert_contains "$STATUS_SOCK" "socket: $REAL_HOME/core.sock (present, mode 600)" "status socket 0600"
+assert_not_contains "$STATUS_SOCK" "warning:" "status socket 0600 warning"
+chmod 0644 "$REAL_HOME/core.sock"
+STATUS_BAD="$(PATH="$FAKEBIN:$PATH" "$STATUS" --plist-dir "$REAL_PLIST_DIR" --home "$REAL_HOME" 2>&1)" \
+	|| fail "status failed with socket 0644: $STATUS_BAD"
+assert_contains "$STATUS_BAD" "mode 644" "status socket 644"
+assert_contains "$STATUS_BAD" "warning: socket mode is 644, expected 600" "status socket warning"
+rm -f "$REAL_HOME/core.sock"
+
+STATUS_DRY="$("$STATUS" --dry-run --plist-dir "$TMP_ROOT/empty launch agents" --home "$REAL_HOME" 2>&1)" \
+	|| fail "status --dry-run failed: $STATUS_DRY"
+assert_contains "$STATUS_DRY" "[dry-run] would run: launchctl print gui/$USER_UID/com.wxtodostudio.core" "status dry-run"
+assert_contains "$STATUS_DRY" "(missing)" "status dry-run missing plist"
+
+rm -f "$FAKE_LAUNCHCTL_STATE"
+set +e
+STATUS_UNLOADED="$(PATH="$FAKEBIN:$PATH" "$STATUS" --plist-dir "$REAL_PLIST_DIR" --home "$REAL_HOME" 2>&1)"
+STATUS_RC=$?
+set -e
+[ "$STATUS_RC" -ne 0 ] || fail "status should exit non-zero when agent not loaded"
+assert_contains "$STATUS_UNLOADED" "agent:  not loaded" "status not loaded"
+pass "status_agent.sh reports plist, socket mode, and launchctl state accurately"
+
+# ---------------------------------------------------------------------------
+# 5. uninstall_agent.sh
+# ---------------------------------------------------------------------------
+# Make the fake agent loaded again for uninstall.
+: > "$FAKE_LAUNCHCTL_STATE"
+printf 'keep me\n' > "$REAL_HOME/user-data.txt"
+
+UNINSTALL_DRY="$("$UNINSTALL" --dry-run --plist-dir "$REAL_PLIST_DIR" 2>&1)" \
+	|| fail "uninstall --dry-run failed: $UNINSTALL_DRY"
+assert_contains "$UNINSTALL_DRY" "[dry-run] would run: launchctl bootout gui/$USER_UID/com.wxtodostudio.core" "uninstall dry-run bootout"
+assert_contains "$UNINSTALL_DRY" "[dry-run] would remove: $PLIST_PATH" "uninstall dry-run remove"
+[ -f "$PLIST_PATH" ] || fail "uninstall --dry-run removed plist"
+[ -f "$FAKE_LAUNCHCTL_STATE" ] || fail "uninstall --dry-run unloaded agent"
+
+UNINSTALL_OUT="$(PATH="$FAKEBIN:$PATH" "$UNINSTALL" --plist-dir "$REAL_PLIST_DIR" 2>&1)" \
+	|| fail "uninstall failed: $UNINSTALL_OUT"
+assert_contains "$UNINSTALL_OUT" "Unloaded LaunchAgent com.wxtodostudio.core" "uninstall unload"
+assert_contains "$UNINSTALL_OUT" "Removed $PLIST_PATH" "uninstall removed"
+[ ! -e "$PLIST_PATH" ] || fail "uninstall left plist behind"
+[ ! -e "$FAKE_LAUNCHCTL_STATE" ] || fail "uninstall did not boot out agent"
+[ -f "$REAL_HOME/user-data.txt" ] || fail "uninstall removed user data"
+assert_eq "$(cat "$REAL_HOME/user-data.txt")" "keep me" "user data intact"
+
+UNINSTALL_OUT2="$(PATH="$FAKEBIN:$PATH" "$UNINSTALL" --plist-dir "$REAL_PLIST_DIR" 2>&1)" \
+	|| fail "second uninstall failed: $UNINSTALL_OUT2"
+assert_contains "$UNINSTALL_OUT2" "not loaded" "uninstall idempotent not loaded"
+assert_contains "$UNINSTALL_OUT2" "already absent" "uninstall idempotent absent"
+pass "uninstall_agent.sh is idempotent, removes plist, preserves user data"
+
+# ---------------------------------------------------------------------------
+# 6. setup_mcp_clients.py
+# ---------------------------------------------------------------------------
+USER_HOME="$TMP_ROOT/user .config home"
+mkdir -p "$USER_HOME/.codex" "$USER_HOME/.gemini/config"
+CLAUDE_CFG="$USER_HOME/.claude.json"
+CODEX_CFG="$USER_HOME/.codex/config.toml"
+ANTI_CFG="$USER_HOME/.gemini/config/mcp_config.json"
+
+cat > "$CLAUDE_CFG" <<'JSON_EOF'
+{
+  "theme": "dark",
+  "unrelated": {"keep": true},
+  "mcpServers": {
+    "other-server": {"command": "/bin/echo", "args": ["hi"]}
+  }
+}
+JSON_EOF
+
+cat > "$CODEX_CFG" <<'TOML_EOF'
+# user comment
+model = "gpt-5"
+
+notes = """
+[mcp_servers.fake]
+this is inside a multiline string, not a table header
+"""
+
+[mcp_servers.other]
+command = "/usr/bin/other"
+args = ["--flag"]
+
+# profile section must survive
+[profiles.default]
+approval_policy = "on-request"
+TOML_EOF
+
+cat > "$ANTI_CFG" <<'JSON_EOF'
+{
+  "ui": {"theme": "dark"},
+  "mcpServers": {
+    "keep-me": {"command": "/bin/true", "args": []}
+  }
+}
+JSON_EOF
+
+ORIG_DIR="$TMP_ROOT/orig"
+mkdir -p "$ORIG_DIR"
+cp "$CLAUDE_CFG" "$ORIG_DIR/claude.json"
+cp "$CODEX_CFG" "$ORIG_DIR/config.toml"
+cp "$ANTI_CFG" "$ORIG_DIR/mcp_config.json"
+
+MCP_CMD="$TMP_ROOT/My Tools & Apps/wx-todo-mcp"
+WX_HOME_ARG="$TMP_ROOT/wx home custom"
+SETUP_ARGS=(--user-home "$USER_HOME" --command "$MCP_CMD" --env "WX_TODO_HOME=$WX_HOME_ARG" --env "EXTRA_FLAG=a=b")
+
+# Dry-run: no files, no backups, no new directories.
+SETUP_DRY_OUT="$(python3 "$SETUP" "${SETUP_ARGS[@]}" --dry-run 2>&1)" \
+	|| fail "setup --dry-run failed: $SETUP_DRY_OUT"
+assert_contains "$SETUP_DRY_OUT" "[dry-run] [claude] $CLAUDE_CFG: would_update" "setup dry-run claude"
+assert_contains "$SETUP_DRY_OUT" "[dry-run] [codex] $CODEX_CFG: would_update" "setup dry-run codex"
+assert_contains "$SETUP_DRY_OUT" "[dry-run] [antigravity] $ANTI_CFG: would_update" "setup dry-run antigravity"
+cmp -s "$CLAUDE_CFG" "$ORIG_DIR/claude.json" || fail "setup dry-run modified claude config"
+cmp -s "$CODEX_CFG" "$ORIG_DIR/config.toml" || fail "setup dry-run modified codex config"
+cmp -s "$ANTI_CFG" "$ORIG_DIR/mcp_config.json" || fail "setup dry-run modified antigravity config"
+if find "$USER_HOME" -type f -name '*.bak-*' | grep -q .; then
+	fail "setup dry-run created backup files"
+fi
+
+# Actual registration.
+SETUP_OUT="$(python3 "$SETUP" "${SETUP_ARGS[@]}" 2>&1)" || fail "setup failed: $SETUP_OUT"
+assert_contains "$SETUP_OUT" "[claude] $CLAUDE_CFG: updated (backup:" "setup claude update"
+assert_contains "$SETUP_OUT" "[codex] $CODEX_CFG: updated (backup:" "setup codex update"
+assert_contains "$SETUP_OUT" "[antigravity] $ANTI_CFG: updated (backup:" "setup antigravity update"
+
+python3 - "$CLAUDE_CFG" "$ORIG_DIR/claude.json" "$MCP_CMD" "$WX_HOME_ARG" <<'PY'
+import json, sys
+path, orig_path, cmd, wx_home = sys.argv[1:]
+data = json.load(open(path, encoding="utf-8"))
+orig = json.load(open(orig_path, encoding="utf-8"))
+assert data["theme"] == "dark"
+assert data["unrelated"] == {"keep": True}
+assert data["mcpServers"]["other-server"] == orig["mcpServers"]["other-server"]
+entry = data["mcpServers"]["wx-todo-studio"]
+assert entry["type"] == "stdio"
+assert entry["command"] == cmd
+assert entry["args"] == []
+assert entry["env"] == {"WX_TODO_HOME": wx_home, "EXTRA_FLAG": "a=b"}
+PY
+
+python3 - "$ANTI_CFG" "$ORIG_DIR/mcp_config.json" "$MCP_CMD" "$WX_HOME_ARG" <<'PY'
+import json, sys
+path, orig_path, cmd, wx_home = sys.argv[1:]
+data = json.load(open(path, encoding="utf-8"))
+orig = json.load(open(orig_path, encoding="utf-8"))
+assert data["ui"] == {"theme": "dark"}
+assert data["mcpServers"]["keep-me"] == orig["mcpServers"]["keep-me"]
+entry = data["mcpServers"]["wx-todo-studio"]
+assert "type" not in entry
+assert entry["command"] == cmd
+assert entry["args"] == []
+assert entry["env"] == {"WX_TODO_HOME": wx_home, "EXTRA_FLAG": "a=b"}
+PY
+
+python3 - "$CODEX_CFG" "$ORIG_DIR/config.toml" "$MCP_CMD" "$WX_HOME_ARG" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+path, orig_path, cmd, wx_home = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+if tomllib:
+    data = tomllib.loads(text)
+    orig = tomllib.loads(open(orig_path, encoding="utf-8").read())
+    assert data["model"] == "gpt-5"
+    assert data["profiles"]["default"]["approval_policy"] == "on-request"
+    assert data["notes"] == orig["notes"]
+    assert data["mcp_servers"]["other"] == orig["mcp_servers"]["other"]
+    assert "fake" not in data["mcp_servers"]
+    entry = data["mcp_servers"]["wx-todo-studio"]
+    assert entry["command"] == cmd
+    assert entry["args"] == []
+    assert entry["env"] == {"WX_TODO_HOME": wx_home, "EXTRA_FLAG": "a=b"}
+else:
+    assert "[mcp_servers.wx-todo-studio]" in text
+    assert "[mcp_servers.wx-todo-studio.env]" in text
+    assert f"command = {__import__('json').dumps(cmd)}" in text
+    assert "[mcp_servers.other]" in text
+    assert "fake" in text
+PY
+grep -q '^# user comment$' "$CODEX_CFG" || fail "codex comment not preserved"
+grep -q '^# profile section must survive$' "$CODEX_CFG" || fail "codex profile comment not preserved"
+
+# Backups must contain the original contents.
+CLAUDE_BAK="$(find "$USER_HOME" -maxdepth 1 -type f -name '.claude.json.bak-*' | head -n 1)"
+CODEX_BAK="$(find "$USER_HOME/.codex" -maxdepth 1 -type f -name 'config.toml.bak-*' | head -n 1)"
+ANTI_BAK="$(find "$USER_HOME/.gemini/config" -maxdepth 1 -type f -name 'mcp_config.json.bak-*' | head -n 1)"
+[ -n "$CLAUDE_BAK" ] || fail "missing claude backup"
+[ -n "$CODEX_BAK" ] || fail "missing codex backup"
+[ -n "$ANTI_BAK" ] || fail "missing antigravity backup"
+cmp -s "$CLAUDE_BAK" "$ORIG_DIR/claude.json" || fail "claude backup content mismatch"
+cmp -s "$CODEX_BAK" "$ORIG_DIR/config.toml" || fail "codex backup content mismatch"
+cmp -s "$ANTI_BAK" "$ORIG_DIR/mcp_config.json" || fail "antigravity backup content mismatch"
+
+# Second run must be fully idempotent: unchanged, no new backups, same bytes.
+BEFORE_SHA_CLAUDE="$(sha256_file "$CLAUDE_CFG")"
+BEFORE_SHA_CODEX="$(sha256_file "$CODEX_CFG")"
+BEFORE_SHA_ANTI="$(sha256_file "$ANTI_CFG")"
+BACKUPS_BEFORE="$(find "$USER_HOME" -type f -name '*.bak-*' | wc -l | tr -d ' ')"
+SETUP_OUT2="$(python3 "$SETUP" "${SETUP_ARGS[@]}" 2>&1)" || fail "second setup failed: $SETUP_OUT2"
+assert_contains "$SETUP_OUT2" "[claude] $CLAUDE_CFG: unchanged" "setup idempotent claude"
+assert_contains "$SETUP_OUT2" "[codex] $CODEX_CFG: unchanged" "setup idempotent codex"
+assert_contains "$SETUP_OUT2" "[antigravity] $ANTI_CFG: unchanged" "setup idempotent antigravity"
+BACKUPS_AFTER="$(find "$USER_HOME" -type f -name '*.bak-*' | wc -l | tr -d ' ')"
+[ "$BACKUPS_BEFORE" = "$BACKUPS_AFTER" ] || fail "idempotent run created extra backups ($BACKUPS_BEFORE -> $BACKUPS_AFTER)"
+assert_eq "$(sha256_file "$CLAUDE_CFG")" "$BEFORE_SHA_CLAUDE" "claude unchanged bytes"
+assert_eq "$(sha256_file "$CODEX_CFG")" "$BEFORE_SHA_CODEX" "codex unchanged bytes"
+assert_eq "$(sha256_file "$ANTI_CFG")" "$BEFORE_SHA_ANTI" "antigravity unchanged bytes"
+pass "setup_mcp_clients.py updates all three clients atomically, backs up, preserves unrelated keys, idempotent"
+
+# Dry-run --remove must not mutate anything.
+REMOVE_DRY_OUT="$(python3 "$SETUP" --user-home "$USER_HOME" --dry-run --remove 2>&1)" \
+	|| fail "setup --remove --dry-run failed: $REMOVE_DRY_OUT"
+assert_contains "$REMOVE_DRY_OUT" "[dry-run] [claude] $CLAUDE_CFG: would_remove" "remove dry-run claude"
+assert_contains "$REMOVE_DRY_OUT" "[dry-run] [codex] $CODEX_CFG: would_remove" "remove dry-run codex"
+assert_contains "$REMOVE_DRY_OUT" "[dry-run] [antigravity] $ANTI_CFG: would_remove" "remove dry-run antigravity"
+assert_eq "$(sha256_file "$CLAUDE_CFG")" "$BEFORE_SHA_CLAUDE" "remove dry-run claude unchanged"
+assert_eq "$(sha256_file "$CODEX_CFG")" "$BEFORE_SHA_CODEX" "remove dry-run codex unchanged"
+assert_eq "$(sha256_file "$ANTI_CFG")" "$BEFORE_SHA_ANTI" "remove dry-run antigravity unchanged"
+
+# Actual --remove.
+REMOVE_OUT="$(python3 "$SETUP" --user-home "$USER_HOME" --remove 2>&1)" \
+	|| fail "setup --remove failed: $REMOVE_OUT"
+assert_contains "$REMOVE_OUT" "[claude] $CLAUDE_CFG: removed (backup:" "remove claude"
+assert_contains "$REMOVE_OUT" "[codex] $CODEX_CFG: removed (backup:" "remove codex"
+assert_contains "$REMOVE_OUT" "[antigravity] $ANTI_CFG: removed (backup:" "remove antigravity"
+
+python3 - "$CLAUDE_CFG" "$ORIG_DIR/claude.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+orig = json.load(open(sys.argv[2], encoding="utf-8"))
+assert data["theme"] == "dark"
+assert data["unrelated"] == {"keep": True}
+assert "wx-todo-studio" not in data["mcpServers"]
+assert data["mcpServers"]["other-server"] == orig["mcpServers"]["other-server"]
+PY
+python3 - "$CODEX_CFG" "$ORIG_DIR/config.toml" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+text = open(sys.argv[1], encoding="utf-8").read()
+if tomllib:
+    data = tomllib.loads(text)
+    orig = tomllib.loads(open(sys.argv[2], encoding="utf-8").read())
+    assert "wx-todo-studio" not in data["mcp_servers"]
+    assert data["mcp_servers"]["other"] == orig["mcp_servers"]["other"]
+    assert data["profiles"]["default"]["approval_policy"] == "on-request"
+else:
+    assert "[mcp_servers.wx-todo-studio]" not in text
+    assert "[mcp_servers.wx-todo-studio.env]" not in text
+    assert "[mcp_servers.other]" in text
+PY
+python3 - "$ANTI_CFG" "$ORIG_DIR/mcp_config.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+orig = json.load(open(sys.argv[2], encoding="utf-8"))
+assert "wx-todo-studio" not in data["mcpServers"]
+assert data["mcpServers"]["keep-me"] == orig["mcpServers"]["keep-me"]
+assert data["ui"] == {"theme": "dark"}
+PY
+
+REMOVE_OUT2="$(python3 "$SETUP" --user-home "$USER_HOME" --remove 2>&1)" \
+	|| fail "second --remove failed: $REMOVE_OUT2"
+assert_contains "$REMOVE_OUT2" "[claude] $CLAUDE_CFG: unchanged" "remove idempotent claude"
+assert_contains "$REMOVE_OUT2" "[codex] $CODEX_CFG: unchanged" "remove idempotent codex"
+assert_contains "$REMOVE_OUT2" "[antigravity] $ANTI_CFG: unchanged" "remove idempotent antigravity"
+pass "setup_mcp_clients.py --remove deletes only our entries and is idempotent"
+
+# Fresh home: creates missing config files/directories, default command path,
+# no env key when --env is omitted, and --clients filtering.
+FRESH_HOME="$TMP_ROOT/fresh home"
+FRESH_DRY="$(python3 "$SETUP" --user-home "$FRESH_HOME" --dry-run 2>&1)" \
+	|| fail "fresh dry-run failed: $FRESH_DRY"
+assert_contains "$FRESH_DRY" "[dry-run] [claude] $FRESH_HOME/.claude.json: would_create" "fresh dry-run claude"
+assert_contains "$FRESH_DRY" "[dry-run] [codex] $FRESH_HOME/.codex/config.toml: would_create" "fresh dry-run codex"
+assert_contains "$FRESH_DRY" "[dry-run] [antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: would_create" "fresh dry-run antigravity"
+assert_contains "$FRESH_DRY" "$REPO_ROOT/mcp-server/bin/wx-todo-mcp" "default command path"
+assert_not_contains "$FRESH_DRY" '"env"' "fresh dry-run env absent"
+[ ! -e "$FRESH_HOME/.claude.json" ] || fail "fresh dry-run created claude config"
+[ ! -e "$FRESH_HOME/.codex" ] || fail "fresh dry-run created .codex dir"
+[ ! -e "$FRESH_HOME/.gemini" ] || fail "fresh dry-run created .gemini dir"
+
+FRESH_OUT="$(python3 "$SETUP" --user-home "$FRESH_HOME" 2>&1)" || fail "fresh setup failed: $FRESH_OUT"
+assert_contains "$FRESH_OUT" "[claude] $FRESH_HOME/.claude.json: created" "fresh create claude"
+assert_contains "$FRESH_OUT" "[codex] $FRESH_HOME/.codex/config.toml: created" "fresh create codex"
+assert_contains "$FRESH_OUT" "[antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: created" "fresh create antigravity"
+python3 - "$FRESH_HOME" "$REPO_ROOT/mcp-server/bin/wx-todo-mcp" <<'PY'
+import json, os, sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+home, cmd = sys.argv[1:]
+claude = json.load(open(os.path.join(home, ".claude.json"), encoding="utf-8"))
+entry = claude["mcpServers"]["wx-todo-studio"]
+assert entry == {"type": "stdio", "command": cmd, "args": []}
+anti = json.load(open(os.path.join(home, ".gemini", "config", "mcp_config.json"), encoding="utf-8"))
+assert anti["mcpServers"]["wx-todo-studio"] == {"command": cmd, "args": []}
+codex_text = open(os.path.join(home, ".codex", "config.toml"), encoding="utf-8").read()
+if tomllib:
+    codex = tomllib.loads(codex_text)
+    assert codex["mcp_servers"]["wx-todo-studio"] == {"command": cmd, "args": []}
+else:
+    assert "[mcp_servers.wx-todo-studio]" in codex_text
+    assert f"command = {json.dumps(cmd)}" in codex_text
+PY
+pass "setup_mcp_clients.py creates missing configs with default command and no stray env"
+
+# Symlinked config files are updated at their target, preserving the symlink.
+LINK_HOME="$TMP_ROOT/link home"
+DOTFILES_DIR="$TMP_ROOT/dotfiles dir"
+mkdir -p "$LINK_HOME" "$DOTFILES_DIR"
+printf '{"keep": true}\n' > "$DOTFILES_DIR/claude real.json"
+ln -s "$DOTFILES_DIR/claude real.json" "$LINK_HOME/.claude.json"
+LINK_OUT="$(python3 "$SETUP" --user-home "$LINK_HOME" --clients claude --command "/bin/echo" 2>&1)" \
+	|| fail "symlink config setup failed: $LINK_OUT"
+assert_contains "$LINK_OUT" "updated (backup:" "symlink config update"
+[ -L "$LINK_HOME/.claude.json" ] || fail "setup replaced symlink with regular file"
+python3 - "$DOTFILES_DIR/claude real.json" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1], encoding="utf-8"))
+assert data["keep"] is True
+assert data["mcpServers"]["wx-todo-studio"]["command"] == "/bin/echo"
+PY
+pass "setup_mcp_clients.py follows symlinked configs without replacing the symlink"
+
+CLIENT_FILTER_HOME="$TMP_ROOT/filter home"
+python3 "$SETUP" --user-home "$CLIENT_FILTER_HOME" --clients claude >/dev/null 2>&1 \
+	|| fail "client filter run failed"
+[ -f "$CLIENT_FILTER_HOME/.claude.json" ] || fail "client filter did not create claude config"
+[ ! -e "$CLIENT_FILTER_HOME/.codex" ] || fail "client filter touched codex"
+[ ! -e "$CLIENT_FILTER_HOME/.gemini" ] || fail "client filter touched antigravity"
+
+# Malformed JSON is never clobbered.
+BAD_HOME="$TMP_ROOT/bad json home"
+mkdir -p "$BAD_HOME"
+printf '{not valid json\n' > "$BAD_HOME/.claude.json"
+cp "$BAD_HOME/.claude.json" "$TMP_ROOT/bad-claude.orig"
+set +e
+BAD_OUT="$(python3 "$SETUP" --user-home "$BAD_HOME" --clients claude 2>&1)"
+BAD_RC=$?
+set -e
+[ "$BAD_RC" -ne 0 ] || fail "malformed JSON should exit non-zero"
+assert_contains "$BAD_OUT" "invalid JSON" "malformed json error"
+cmp -s "$BAD_HOME/.claude.json" "$TMP_ROOT/bad-claude.orig" || fail "malformed JSON file was modified"
+if find "$BAD_HOME" -type f -name '*.bak-*' | grep -q .; then
+	fail "malformed JSON should not create backup"
+fi
+
+# Conflicting inline Codex definition is detected safely.
+CONFLICT_HOME="$TMP_ROOT/conflict home"
+mkdir -p "$CONFLICT_HOME/.codex"
+printf '[mcp_servers]\nwx-todo-studio = { command = "/bin/x" }\n' > "$CONFLICT_HOME/.codex/config.toml"
+cp "$CONFLICT_HOME/.codex/config.toml" "$TMP_ROOT/conflict.orig"
+set +e
+CONFLICT_OUT="$(python3 "$SETUP" --user-home "$CONFLICT_HOME" --clients codex 2>&1)"
+CONFLICT_RC=$?
+set -e
+[ "$CONFLICT_RC" -ne 0 ] || fail "conflicting codex definition should exit non-zero"
+assert_contains "$CONFLICT_OUT" "conflicting" "conflict error"
+cmp -s "$CONFLICT_HOME/.codex/config.toml" "$TMP_ROOT/conflict.orig" || fail "conflicting codex config modified"
+
+# --remove on an empty home is a no-op and creates nothing.
+EMPTY_HOME="$TMP_ROOT/empty home"
+mkdir -p "$EMPTY_HOME"
+EMPTY_OUT="$(python3 "$SETUP" --user-home "$EMPTY_HOME" --remove 2>&1)" \
+	|| fail "remove on empty home failed: $EMPTY_OUT"
+assert_contains "$EMPTY_OUT" "unchanged" "remove empty unchanged"
+[ ! -e "$EMPTY_HOME/.claude.json" ] || fail "remove created claude config"
+[ ! -e "$EMPTY_HOME/.codex" ] || fail "remove created .codex dir"
+[ ! -e "$EMPTY_HOME/.gemini" ] || fail "remove created .gemini dir"
+
+# Argument validation.
+for bad_args in \
+	"--server-name ../evil --dry-run" \
+	"--clients bogus --dry-run" \
+	"--env NOEQUALS --dry-run" \
+	"--env BAD-KEY=1 --dry-run"; do
+	set +e
+	# shellcheck disable=SC2086
+	BAD_ARGS_OUT="$(python3 "$SETUP" --user-home "$EMPTY_HOME" $bad_args 2>&1)"
+	BAD_ARGS_RC=$?
+	set -e
+	[ "$BAD_ARGS_RC" -eq 2 ] || fail "expected exit 2 for [$bad_args], got $BAD_ARGS_RC: $BAD_ARGS_OUT"
+done
+for empty_flag in "--user-home=" "--command="; do
+	set +e
+	EMPTY_FLAG_OUT="$(python3 "$SETUP" "$empty_flag" --dry-run 2>&1)"
+	EMPTY_FLAG_RC=$?
+	set -e
+	[ "$EMPTY_FLAG_RC" -eq 2 ] || fail "expected exit 2 for [$empty_flag], got $EMPTY_FLAG_RC: $EMPTY_FLAG_OUT"
+done
+pass "setup_mcp_clients.py rejects malformed/conflicting configs and bad arguments safely"
+
+printf '\nAll ops tests passed (%d checks).\n' "$PASS"

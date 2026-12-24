@@ -1,0 +1,188 @@
+/* ==========================================================================
+   Theme Layer 1 · Design Tokens — `qq-2007` (Retro QQ 2007 / XP Luna Blue)
+   Only token declarations live here. Swap this file to re-skin every surface.
+   ========================================================================== */
+
+:root[data-theme='qq-2007'] {
+  color-scheme: light;
+
+  /* ---- Typography ------------------------------------------------------ */
+  --qq-font-ui: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif;
+  --qq-font-mono: 'SF Mono', 'Menlo', 'Monaco', 'PingFang SC', monospace;
+  --qq-fs-2xs: 9.5px;
+  --qq-fs-xs: 10.5px;
+  --qq-fs-sm: 11.5px;
+  --qq-fs-md: 12.5px;
+  --qq-fs-lg: 13px;
+  --qq-fs-xl: 15px;
+  --qq-fs-kpi: 18px;
+
+  /* ---- Ink ------------------------------------------------------------- */
+  --qq-text-strong: #0d2748;
+  --qq-text: #17365f;
+  --qq-text-soft: #33587f;
+  --qq-text-muted: #5a7899;
+  --qq-text-faint: #7f9bb9;
+  --qq-text-invert: #ffffff;
+
+  /* ---- Blue ramp (XP Luna / Frutiger Aero) ----------------------------- */
+  --qq-blue-900: #0d2f63;
+  --qq-blue-800: #12407f;
+  --qq-blue-700: #1d66c6;
+  --qq-blue-600: #2875d6;
+  --qq-blue-500: #3a8ae5;
+  --qq-blue-400: #5aa7f0;
+  --qq-blue-300: #8bb4e3;
+  --qq-blue-200: #b7d2ef;
+  --qq-blue-100: #d5e7fc;
+  --qq-blue-50: #eaf4ff;
+  --qq-ice: #f3f9ff;
+
+  /* ---- Accents --------------------------------------------------------- */
+  --qq-accent: #2875d6;
+  --qq-accent-strong: #1d66c6;
+  --qq-accent-deep: #144a9c;
+  --qq-accent-soft: #dcecff;
+  --qq-accent-tint: #eef6ff;
+  --qq-gold: #f0b530;
+  --qq-gold-deep: #a56a05;
+  --qq-gold-soft: #fff6dd;
+  --qq-green: #2c9c55;
+  --qq-green-deep: #146b33;
+  --qq-green-soft: #e6f8ec;
+  --qq-danger: #d94b5c;
+  --qq-danger-deep: #a9263a;
+  --qq-danger-soft: #ffeef0;
+  --qq-warn: #b07412;
+  --qq-warn-deep: #8a5a08;
+  --qq-warn-soft: #fff6dd;
+
+  /* ---- Borders & frames ------------------------------------------------ */
+  --qq-frame: #8bb4e3;
+  --qq-frame-soft: #a9c9ec;
+  --qq-frame-deep: #6f9ed6;
+  --qq-border: #b7d2ef;
+  --qq-border-strong: #7fa9dc;
+  --qq-border-input: #86afdd;
+  --qq-border-title: #1b58ab;
+
+  /* ---- Surfaces -------------------------------------------------------- */
+  --qq-paper: #ffffff;
+  --qq-paper-tint: #f6faff;
+  --qq-filter-bg: #f2f8ff;
+  --qq-sidebar-bg: #e8f3ff;
+  --qq-buddy-bg: #e9f4ff;
+
+  /* ---- Glossy gradients ------------------------------------------------ */
+  --qq-grad-titlebar: linear-gradient(
+    180deg,
+    #5aa8f2 0%,
+    #3b8ae5 13%,
+    #2875d6 45%,
+    #1d66c6 76%,
+    #2b7ad8 90%,
+    #4a95ea 100%
+  );
+  --qq-grad-titlebar-float: linear-gradient(180deg, #5aabf4 0%, #3690ea 18%, #2473d6 52%, #1c63c4 82%, #3588e8 100%);
+  --qq-grad-toolbar: linear-gradient(180deg, #f6fbff 0%, #eaf4ff 26%, #dcecff 60%, #c9e1fb 88%, #bad7f7 100%);
+  --qq-grad-toolbar-hover: linear-gradient(180deg, #ffffff 0%, #eaf7ff 42%, #cdeeff 72%, #e6f7ff 100%);
+  --qq-grad-toolbar-active: linear-gradient(180deg, #d9eeff 0%, #b9dffc 45%, #9fd0fb 80%, #d0ebff 100%);
+  --qq-grad-subhead: linear-gradient(180deg, #f3f9ff 0%, #ebf4ff 46%, #d5e7fc 100%);
+  --qq-grad-sidebar: linear-gradient(180deg, #eef7ff 0%, #e8f3ff 42%, #e2f0ff 100%);
+  --qq-grad-group-head: linear-gradient(180deg, #f9fcff 0%, #e8f3ff 46%, #d3e7fc 100%);
+  --qq-grad-group-head-hover: linear-gradient(180deg, #ffffff 0%, #eef7ff 50%, #dcedfe 100%);
+  --qq-grad-row-active: linear-gradient(180deg, #eaf5ff 0%, #cbe4ff 45%, #a9d3fb 100%);
+  --qq-grad-row-hover: linear-gradient(180deg, #ffffff 0%, #eaf4ff 100%);
+  --qq-grad-statusbar: linear-gradient(180deg, #e7f4ff 0%, #d9ecff 34%, #c5dffa 74%, #b5d5f4 100%);
+  --qq-grad-primary-btn: linear-gradient(
+    180deg,
+    #7cc3ff 0%,
+    #3e96f0 18%,
+    #2478de 52%,
+    #1c63c4 82%,
+    #2b7fe2 100%
+  );
+  --qq-grad-primary-btn-hover: linear-gradient(
+    180deg,
+    #96d2ff 0%,
+    #52a6f6 20%,
+    #2e84e8 54%,
+    #2170d2 84%,
+    #3b8fef 100%
+  );
+  --qq-grad-primary-btn-active: linear-gradient(180deg, #1f68c8 0%, #2878dc 45%, #3f96f0 100%);
+  --qq-grad-btn: linear-gradient(180deg, #ffffff 0%, #f0f7ff 40%, #dbeafc 80%, #c9dff9 100%);
+  --qq-grad-btn-hover: linear-gradient(180deg, #ffffff 0%, #eaf5ff 35%, #c9e5ff 78%, #b4d9fb 100%);
+  --qq-grad-xp-min: linear-gradient(180deg, #8fd0ff 0%, #4aa5f5 22%, #2278dd 55%, #1b62c2 82%, #3d91ef 100%);
+  --qq-grad-xp-close: linear-gradient(180deg, #ffb1a8 0%, #f26a5c 22%, #d8433a 55%, #b82a26 84%, #e8564c 100%);
+  --qq-grad-float-close: linear-gradient(180deg, #ff9d92 0%, #ef5f52 30%, #d23a30 64%, #b62922 100%);
+  --qq-grad-task-card: linear-gradient(180deg, #ffffff 0%, #fdfeff 60%, #f9fcff 100%);
+  --qq-grad-task-hover: linear-gradient(180deg, #f4faff 0%, #f0f7ff 100%);
+  --qq-grad-advance: linear-gradient(180deg, #fffdf4 0%, #fff8e2 58%, #fff3cf 100%);
+  --qq-grad-expired: linear-gradient(180deg, #fff8f9 0%, #ffeff2 58%, #ffe7eb 100%);
+  --qq-grad-done: linear-gradient(180deg, #fbfdff 0%, #f5f9fe 100%);
+  --qq-grad-pill: linear-gradient(
+    180deg,
+    #a8e2ff 0%,
+    #4aa4f4 16%,
+    #2478e0 48%,
+    #1a5cc0 78%,
+    #2c7ee2 92%,
+    #55a7f2 100%
+  );
+  --qq-grad-bubble: linear-gradient(180deg, #ffffff 0%, #f2f9ff 100%);
+  --qq-grad-card-head: linear-gradient(180deg, #ffffff 0%, #f2f8ff 100%);
+  --qq-grad-card: linear-gradient(180deg, #ffffff 0%, #fbfdff 100%);
+  --qq-grad-composer: linear-gradient(180deg, #f2f9ff 0%, #e2f0ff 55%, #d5e9fd 100%);
+  --qq-grad-btn-soft: linear-gradient(180deg, #fbfdff 0%, #edf6ff 100%);
+  --qq-grad-switch-on: linear-gradient(180deg, #5cb4ff 0%, #2478dd 100%);
+  --qq-grad-mascot-stage: radial-gradient(circle at 50% 34%, #ffffff 0%, #e8f6ff 34%, #cfeaff 65%, #b5dcfb 100%);
+
+  /* ---- Urgency / status accents --------------------------------------- */
+  --qq-stripe-normal: #79b0ee;
+  --qq-stripe-high: #ef6a78;
+  --qq-stripe-low: #b9c9dc;
+  --qq-stripe-advance: #dfa52c;
+  --qq-stripe-expired: #dd5a70;
+  --qq-border-advance: #e0b44c;
+  --qq-border-expired: #e08a9b;
+  --qq-border-done: #d5e3f2;
+
+  /* ---- Radii ----------------------------------------------------------- */
+  --qq-radius-xs: 3px;
+  --qq-radius-sm: 5px;
+  --qq-radius-md: 7px;
+  --qq-radius-lg: 10px;
+  --qq-radius-pill: 999px;
+
+  /* ---- Shadows --------------------------------------------------------- */
+  --qq-shadow-card: 0 1px 1px rgba(30, 80, 140, 0.07), inset 0 1px 0 #ffffff;
+  --qq-shadow-card-hover: 0 2px 6px rgba(45, 110, 200, 0.16), inset 0 1px 0 #ffffff;
+  --qq-shadow-inset: inset 0 1px 2px rgba(20, 60, 110, 0.12);
+  --qq-shadow-btn: 0 1px 1px rgba(16, 55, 108, 0.22), inset 0 1px 0 rgba(255, 255, 255, 0.75);
+  --qq-shadow-primary:
+    0 1px 2px rgba(13, 50, 104, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.5),
+    inset 0 -1px 0 rgba(9, 35, 80, 0.35);
+  --qq-shadow-xp:
+    0 1px 1px rgba(6, 25, 60, 0.35),
+    inset 0 1px 0 rgba(255, 255, 255, 0.65),
+    inset 0 -2px 2px rgba(8, 35, 84, 0.28);
+  --qq-shadow-window: 0 18px 48px rgba(7, 28, 64, 0.45), 0 0 0 1px rgba(14, 50, 110, 0.35);
+  --qq-shadow-popover: 0 8px 22px rgba(10, 40, 90, 0.32), inset 0 1px 0 rgba(255, 255, 255, 0.8);
+  --qq-shadow-toast: 0 4px 12px rgba(15, 50, 105, 0.25), inset 0 1px 0 #ffffff;
+  --qq-focus-ring: 0 0 0 2px rgba(255, 255, 255, 0.85), 0 0 0 4px rgba(70, 150, 240, 0.8);
+
+  /* ---- Layout metrics -------------------------------------------------- */
+  --qq-titlebar-h: 32px;
+  --qq-toolbar-h: 44px;
+  --qq-statusbar-h: 26px;
+  --qq-sidebar-w: 206px;
+  --qq-buddy-w: 216px;
+  --qq-subhead-h: 34px;
+
+  /* ---- Motion ---------------------------------------------------------- */
+  --qq-ease: cubic-bezier(0.25, 0.6, 0.35, 1);
+  --qq-t-fast: 110ms;
+  --qq-t-base: 160ms;
+}

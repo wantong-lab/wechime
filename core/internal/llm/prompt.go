@@ -1,0 +1,134 @@
+package llm
+
+import (
+	"fmt"
+	"strings"
+	"time"
+)
+
+// SystemPrompt instructs the model to extract personal to-dos from one chat
+// digest and emit strict JSON only.
+const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助手。输入是单个微信会话的最新消息摘要，每条消息均标注了真实角色：` + "`[我]`" + ` 表示本人发送，` + "`[对方: 姓名]`" + ` 表示他人发送。请严格区分谁提出要求、谁作出承诺、谁已经完成。
+
+只有需要「我」亲自去办、参加、赴约或记住截止时间的事项才提炼：
+1. 个人约定与承诺：见面、远程协助、办事、开会、代买/代发/帮忙处理等。
+2. 学习/课程/工作事项：作业、考试、调课、签到、汇报、讨论会、提交、打印、审批、回复等。
+3. 可选校园活动/讲座：有参考价值时保留，但 priority 必须是 "low"，标题以 "[活动通知/可选] " 开头。
+
+严格红线：
+- 忽略纯闲聊、表情包、转发新闻/视频、广告优惠券、系统通知、别人之间的事务。
+- 严禁重复输出「已有未完成待办」中的事项，严禁重开「已完成待办」中的任何事项。
+- deadline 必须忠实原文时间（不要编造）；比赛/报名/提交/审核/考试等有明确截止日期时输出标准 YYYY-MM-DD HH:MM 或 YYYY-MM-DD，无时间则留空字符串。
+- priority 只能是 high / normal / low。
+- 只输出 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。
+
+输出格式：
+{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal"}]}
+若没有真实待办，返回 {"tasks":[]}。`
+
+// Extract-strictness prompt guidance appended to SystemPrompt for non-default
+// modes. Balanced keeps the existing baseline prompt unchanged.
+const (
+	strictGuidance = `提炼严格度（strict）：只提炼明确需要「我」采取行动的具体承诺，或带有清晰截止时间的任务；忽略模糊提议、可选活动、他人之间的事务以及尚未确认的安排。`
+
+	relaxedGuidance = `提炼严格度（relaxed）：可适当纳入较温和的后续跟进、试探性提醒、待确认安排，以及明确涉及「我」或团队协作的隐含任务。`
+)
+
+// NormalizeExtractStrictness canonicalizes a strictness setting; unknown values
+// fall back to "balanced".
+func NormalizeExtractStrictness(strictness string) string {
+	switch strings.ToLower(strings.TrimSpace(strictness)) {
+	case "strict":
+		return "strict"
+	case "relaxed":
+		return "relaxed"
+	default:
+		return "balanced"
+	}
+}
+
+// SystemPromptFor returns the system prompt for the requested extraction
+// strictness. Balanced returns the baseline SystemPrompt unchanged.
+func SystemPromptFor(strictness string) string {
+	switch NormalizeExtractStrictness(strictness) {
+	case "strict":
+		return SystemPrompt + "\n\n" + strictGuidance
+	case "relaxed":
+		return SystemPrompt + "\n\n" + relaxedGuidance
+	default:
+		return SystemPrompt
+	}
+}
+
+// BuildUserPrompt renders the per-conversation extraction prompt.
+func BuildUserPrompt(req ExtractRequest) string {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	open := formatTitleBlock(req.ExistingOpenTitles, 30)
+	done := formatTitleBlock(req.DoneTitles, 25)
+	digest := strings.TrimSpace(req.Digest)
+	const maxDigestRunes = 6000
+	if r := []rune(digest); len(r) > maxDigestRunes {
+		digest = string(r[len(r)-maxDigestRunes:])
+	}
+	return fmt.Sprintf(
+		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\"}]}。没有真实事项时返回 {\"tasks\":[]}。",
+		now.Format("2006-01-02 15:04"), open, done, digest,
+	)
+}
+
+// BuildImageUserPrompt renders the per-image multimodal extraction prompt.
+func BuildImageUserPrompt(req ImageExtractRequest) string {
+	now := req.Now
+	if now.IsZero() {
+		now = time.Now()
+	}
+	session := strings.TrimSpace(req.SessionName)
+	if session == "" {
+		session = "未知会话"
+	}
+	sender := strings.TrimSpace(req.SenderName)
+	if sender == "" {
+		sender = "未知发送者"
+	}
+	iso := strings.TrimSpace(req.TimeISO)
+	if iso == "" {
+		iso = now.Format(time.RFC3339)
+	}
+	mime := strings.TrimSpace(req.MIMEType)
+	if mime == "" {
+		mime = "image/jpeg"
+	}
+	return fmt.Sprintf(
+		"当前时间：%s\n\n这是一条微信图片消息（会话：%s，发送者：%s，时间：%s，图片类型：%s）。请仔细查看图片内容（可能是文字截图、白板、课表、通知、聊天截图、票据或照片），提取其中需要「我」亲自去办、参加、赴约或记住截止时间的待办事项。\n\n严格红线：\n- 图片中的广告、优惠券、表情包、他人之间的事务、纯信息展示不要提炼。\n- 只提炼图片里有明确依据的事项，不要臆造未出现的时间或人物。\n- deadline 必须忠实图片原文时间；无明确时间则留空字符串。\n- priority 只能是 high / normal / low。\n- 只输出严格 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。\n\n输出格式：\n{\"tasks\":[{\"title\":\"简洁明确标题\",\"detail\":\"补充关键人物/时间/地点/事项\",\"deadline\":\"\",\"priority\":\"normal\"}]}\n图片中没有真实待办时返回 {\"tasks\":[]}。",
+		now.Format("2006-01-02 15:04"), session, sender, iso, mime,
+	)
+}
+
+func formatTitleBlock(titles []string, limit int) string {
+	if len(titles) == 0 {
+		return "（无）"
+	}
+	seen := make(map[string]struct{}, len(titles))
+	lines := make([]string, 0, limit)
+	for _, raw := range titles {
+		t := strings.Join(strings.Fields(raw), " ")
+		if t == "" {
+			continue
+		}
+		if _, dup := seen[t]; dup {
+			continue
+		}
+		seen[t] = struct{}{}
+		lines = append(lines, "- "+t)
+		if len(lines) >= limit {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return "（无）"
+	}
+	return strings.Join(lines, "\n")
+}

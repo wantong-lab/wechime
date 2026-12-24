@@ -1,0 +1,345 @@
+package wechat
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"wx-todo-studio/core/internal/redact"
+)
+
+const maxContextWindow = 20
+
+// ContextMessage is one message in a task context backtrace.
+type ContextMessage struct {
+	Seq            int64              `json:"seq"`
+	Time           int64              `json:"time"`
+	TimeISO        string             `json:"time_iso"`
+	Sender         string             `json:"sender"`
+	SenderName     string             `json:"sender_name"`
+	IsSelf         bool               `json:"is_self"`
+	Content        string             `json:"content"`
+	IsAnchor       bool               `json:"is_anchor"`
+	MsgType        int                `json:"msg_type,omitempty"`
+	ImageID        string             `json:"image_id,omitempty"`
+	ImageAvailable bool               `json:"image_available,omitempty"`
+	AppMsgType     int                `json:"app_msg_type,omitempty"`
+	AppMsgNoise    bool               `json:"app_msg_noise,omitempty"`
+	Quote          *MessageQuote      `json:"quote,omitempty"`
+	Attachment     *MessageAttachment `json:"attachment,omitempty"`
+	Card           *MessageCard       `json:"card,omitempty"`
+}
+
+// ContextResult is the surrounding conversation for one talker.
+type ContextResult struct {
+	Talker     string           `json:"talker"`
+	TalkerName string           `json:"talker_name"`
+	Messages   []ContextMessage `json:"messages"`
+}
+
+func clampContextWindow(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > maxContextWindow {
+		return maxContextWindow
+	}
+	return n
+}
+
+func compareContextMessages(a, b Message) int {
+	if a.Time != b.Time {
+		if a.Time < b.Time {
+			return -1
+		}
+		return 1
+	}
+	if a.Seq != b.Seq {
+		if a.Seq < b.Seq {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.DB, b.DB)
+}
+
+// GetContextAround reads up to before messages preceding the anchor plus the
+// anchor itself plus up to after following messages across all message_<N>.db
+// shards. The anchor is resolved by exact sort_seq (when sourceSeq > 0) or,
+// falling back, by the nearest message at or before sourceTime. Results are
+// ordered chronologically ascending and have secret tokens scrubbed from
+// message content. It never mutates the underlying databases.
+func (r *Reader) GetContextAround(ctx context.Context, talkerID string, sourceSeq, sourceTime int64, before, after int) (*ContextResult, error) {
+	talkerID = strings.TrimSpace(talkerID)
+	if talkerID == "" {
+		return nil, ErrInvalidTalker
+	}
+	before = clampContextWindow(before)
+	after = clampContextWindow(after)
+	msgDBs := r.messageDBs()
+	if len(msgDBs) == 0 {
+		return nil, ErrNotDecrypted
+	}
+
+	contacts := r.loadContacts(ctx)
+	talkerName := talkerID
+	if ce, ok := contacts[talkerID]; ok && ce.display != "" {
+		talkerName = ce.display
+	}
+	res := &ContextResult{
+		Talker:     talkerID,
+		TalkerName: talkerName,
+		Messages:   []ContextMessage{},
+	}
+
+	table := "Msg_" + md5Hex(talkerID)
+	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
+
+	type shard struct {
+		db  *sql.DB
+		rel string
+	}
+	var shards []shard
+	defer func() {
+		for _, sh := range shards {
+			_ = sh.db.Close()
+		}
+	}()
+	for _, mdb := range msgDBs {
+		db, err := openReadOnly(mdb.path)
+		if err != nil {
+			if errors.Is(err, ErrNotDecrypted) {
+				continue
+			}
+			return nil, err
+		}
+		var exists int
+		if err := db.QueryRowContext(ctx, "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", table).Scan(&exists); err != nil {
+			_ = db.Close()
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return nil, fmt.Errorf("inspect message table in %s: %w", mdb.rel, err)
+		}
+		shards = append(shards, shard{db: db, rel: mdb.rel})
+	}
+	if len(shards) == 0 {
+		return res, nil
+	}
+
+	// Resolve anchor: exact sort_seq when available, else nearest message at or
+	// before the task's source timestamp.
+	var anchor *Message
+	if sourceSeq > 0 {
+		for _, sh := range shards {
+			msgs, err := r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				" WHERE sort_seq = ?", []any{sourceSeq}, "ASC", 1)
+			if err != nil {
+				return nil, err
+			}
+			for i := range msgs {
+				cand := msgs[i]
+				if anchor == nil || compareContextMessages(cand, *anchor) < 0 {
+					c := cand
+					anchor = &c
+				}
+			}
+		}
+	}
+	if anchor == nil && sourceTime > 0 {
+		for _, sh := range shards {
+			msgs, err := r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				" WHERE create_time <= ?", []any{sourceTime}, "DESC", 1)
+			if err != nil {
+				return nil, err
+			}
+			if len(msgs) == 0 {
+				continue
+			}
+			cand := msgs[0]
+			if anchor == nil || compareContextMessages(cand, *anchor) > 0 {
+				c := cand
+				anchor = &c
+			}
+		}
+	}
+	if anchor == nil {
+		return res, nil
+	}
+
+	var beforeMsgs []Message
+	if before > 0 {
+		for _, sh := range shards {
+			msgs, err := r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				" WHERE (create_time < ? OR (create_time = ? AND sort_seq < ?))",
+				[]any{anchor.Time, anchor.Time, anchor.Seq}, "DESC", before)
+			if err != nil {
+				return nil, err
+			}
+			beforeMsgs = append(beforeMsgs, msgs...)
+		}
+		sort.SliceStable(beforeMsgs, func(i, j int) bool {
+			return compareContextMessages(beforeMsgs[i], beforeMsgs[j]) < 0
+		})
+		if len(beforeMsgs) > before {
+			beforeMsgs = beforeMsgs[len(beforeMsgs)-before:]
+		}
+	}
+
+	var afterMsgs []Message
+	if after > 0 {
+		for _, sh := range shards {
+			msgs, err := r.queryMessagesSQL(ctx, sh.db, table, talkerID, isChatroom, sh.rel,
+				" WHERE (create_time > ? OR (create_time = ? AND sort_seq > ?))",
+				[]any{anchor.Time, anchor.Time, anchor.Seq}, "ASC", after)
+			if err != nil {
+				return nil, err
+			}
+			afterMsgs = append(afterMsgs, msgs...)
+		}
+		sort.SliceStable(afterMsgs, func(i, j int) bool {
+			return compareContextMessages(afterMsgs[i], afterMsgs[j]) < 0
+		})
+		if len(afterMsgs) > after {
+			afterMsgs = afterMsgs[:after]
+		}
+	}
+
+	appendMsg := func(m Message, isAnchor bool) {
+		sender := strings.TrimSpace(m.Sender)
+		isSelf := m.IsSelf
+		if isSelf {
+			sender = "我"
+		} else if sender == "" && !isChatroom {
+			sender = talkerID
+		}
+		senderName := sender
+		if isSelf {
+			senderName = "我"
+		} else if sender != "" {
+			if ce, ok := contacts[sender]; ok && ce.display != "" {
+				senderName = ce.display
+			}
+		}
+		iso := m.TimeISO
+		if iso == "" {
+			iso = epochISO(m.Time)
+		}
+		content := redact.Scrub(m.Content)
+		imageID := ""
+		if m.Type == 3 {
+			imageID = strings.TrimSpace(m.ImageID)
+			if strings.TrimSpace(content) == "" || isWeChatImageXML(content) {
+				content = "[图片]"
+			}
+		}
+		res.Messages = append(res.Messages, ContextMessage{
+			Seq:         m.Seq,
+			Time:        m.Time,
+			TimeISO:     iso,
+			Sender:      sender,
+			SenderName:  senderName,
+			IsSelf:      isSelf,
+			Content:     content,
+			IsAnchor:    isAnchor,
+			MsgType:     m.Type,
+			ImageID:     imageID,
+			AppMsgType:  m.AppMsgType,
+			AppMsgNoise: m.AppMsgNoise,
+			Quote:       scrubMessageQuote(m.Quote),
+			Attachment:  scrubMessageAttachment(m.Attachment),
+			Card:        scrubMessageCard(m.Card),
+		})
+	}
+	for _, m := range beforeMsgs {
+		appendMsg(m, false)
+	}
+	appendMsg(*anchor, true)
+	for _, m := range afterMsgs {
+		appendMsg(m, false)
+	}
+	return res, nil
+}
+
+// GetContextAround reads surrounding conversation for a talker from the
+// resolved account's decrypted read-only databases and annotates image
+// availability for image messages.
+func (s *Service) GetContextAround(ctx context.Context, wxid, talkerID string, sourceSeq, sourceTime int64, before, after int) (*ContextResult, error) {
+	r, acc, err := s.ReaderFor(wxid)
+	if err != nil {
+		return nil, err
+	}
+	res, err := r.GetContextAround(ctx, talkerID, sourceSeq, sourceTime, before, after)
+	if err != nil {
+		return nil, err
+	}
+	s.annotateContextImages(ctx, acc, talkerID, res)
+	return res, nil
+}
+
+func scrubMessageQuote(q *MessageQuote) *MessageQuote {
+	if q == nil {
+		return nil
+	}
+	return &MessageQuote{
+		ReferSender:  redact.Scrub(q.ReferSender),
+		ReferContent: redact.Scrub(q.ReferContent),
+	}
+}
+
+func scrubMessageAttachment(a *MessageAttachment) *MessageAttachment {
+	if a == nil {
+		return nil
+	}
+	return &MessageAttachment{
+		FileName: redact.Scrub(a.FileName),
+		FileExt:  redact.Scrub(a.FileExt),
+		FileSize: a.FileSize,
+	}
+}
+
+func scrubMessageCard(c *MessageCard) *MessageCard {
+	if c == nil {
+		return nil
+	}
+	return &MessageCard{
+		Kind:        redact.Scrub(c.Kind),
+		Title:       redact.Scrub(c.Title),
+		Description: redact.Scrub(c.Description),
+		AppName:     redact.Scrub(c.AppName),
+	}
+}
+
+func (s *Service) annotateContextImages(ctx context.Context, acc *Account, talkerID string, res *ContextResult) {
+	if acc == nil || res == nil || len(res.Messages) == 0 {
+		return
+	}
+	hasImage := false
+	for _, m := range res.Messages {
+		if m.MsgType == 3 && m.ImageID != "" {
+			hasImage = true
+			break
+		}
+	}
+	if !hasImage {
+		return
+	}
+	keyConfigured := len(s.imageKeyCandidates(ctx, acc.Wxid)) > 0
+	for i := range res.Messages {
+		m := &res.Messages[i]
+		if m.MsgType != 3 || m.ImageID == "" {
+			continue
+		}
+		path, err := LocateImageDat(acc.AccountDir, talkerID, m.ImageID, m.Time)
+		if err != nil {
+			continue
+		}
+		if !keyConfigured && isV2ImageFile(path) {
+			continue
+		}
+		m.ImageAvailable = true
+	}
+}

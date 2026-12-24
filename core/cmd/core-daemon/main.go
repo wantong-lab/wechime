@@ -1,0 +1,229 @@
+// Command core-daemon is the unprivileged local WeChat todo engine daemon.
+// It listens exclusively on a 0600 Unix domain socket and never exposes TCP.
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+
+	"wx-todo-studio/core/internal/api"
+	"wx-todo-studio/core/internal/config"
+	"wx-todo-studio/core/internal/logx"
+	"wx-todo-studio/core/internal/pipeline"
+	"wx-todo-studio/core/internal/reminders"
+	"wx-todo-studio/core/internal/secrets"
+	"wx-todo-studio/core/internal/store"
+	"wx-todo-studio/core/internal/wechat"
+)
+
+const version = "0.1.0"
+
+type managerConfigProvider struct {
+	m *config.Manager
+}
+
+func (p managerConfigProvider) Current() config.Config { return p.m.Current() }
+
+func main() {
+	os.Exit(run())
+}
+
+func run() int {
+	// Restrict newly created files/sockets to the current user.
+	syscall.Umask(0o077)
+	var homeFlag string
+	var showVersion bool
+	fs := flag.NewFlagSet("core-daemon", flag.ContinueOnError)
+	fs.StringVar(&homeFlag, "home", "", "override runtime data directory (default $WX_TODO_HOME or Application Support)")
+	fs.BoolVar(&showVersion, "version", false, "print version and exit")
+	if err := fs.Parse(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "usage: core-daemon [--home DIR] [--version]")
+		return 2
+	}
+	if showVersion {
+		fmt.Println(version)
+		return 0
+	}
+	// Hard privilege separation: the daemon must run unprivileged.
+	if os.Geteuid() == 0 {
+		fmt.Fprintln(os.Stderr, "core-daemon must not run as root; run it as the logged-in user")
+		return 1
+	}
+	home, err := config.ResolveHome(homeFlag)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "resolve runtime home:", err)
+		return 1
+	}
+	if err := home.Ensure(); err != nil {
+		fmt.Fprintln(os.Stderr, "create runtime dirs:", err)
+		return 1
+	}
+	rot, err := logx.NewRotatingWriter(home.LogFile, 5*1024*1024, 3)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "open log file:", err)
+		return 1
+	}
+	defer rot.Close()
+	logger := slog.New(slog.NewJSONHandler(rot, &slog.HandlerOptions{Level: slog.LevelInfo}))
+
+	sigCtx, stopSignals := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSignals()
+
+	st, err := store.Open(sigCtx, home.AppDBPath)
+	if err != nil {
+		logger.Error("open app store failed", "error", err.Error())
+		return 1
+	}
+	if n, err := st.FailInterruptedSyncRuns(sigCtx); err == nil && n > 0 {
+		logger.Warn("marked interrupted sync runs as failed", "count", n)
+	}
+	cfgMgr, err := config.NewManager(home.ConfigPath)
+	if err != nil {
+		logger.Error("load config failed", "error", err.Error())
+		_ = st.Close()
+		return 1
+	}
+	sec, err := buildSecretStore(home)
+	if err != nil {
+		logger.Error("initialize secret store failed", "error", err.Error())
+		_ = st.Close()
+		return 1
+	}
+	cfg := cfgMgr.Current()
+	wechatRoot := strings.TrimSpace(cfg.WeChatRoot)
+	if wechatRoot == "" {
+		wechatRoot = wechat.DefaultAccountsRoot()
+	}
+	wechatSvc := wechat.NewService(wechat.ServiceOptions{
+		WeChatRoot:    wechatRoot,
+		DecryptedRoot: home.DecryptedDir,
+		SnapshotRoot:  home.SnapshotRoot,
+		State:         st,
+		Keys:          sec,
+	})
+	hub := api.NewHub()
+	remSyncer := reminders.NewSyncer(st, reminders.OsascriptRunner{})
+	orch, err := pipeline.NewOrchestrator(pipeline.OrchestratorOptions{
+		Store:     st,
+		WeChat:    wechatSvc,
+		Config:    managerConfigProvider{m: cfgMgr},
+		Secrets:   sec,
+		Events:    hub,
+		Logger:    logger,
+		Reminders: remSyncer,
+	})
+	if err != nil {
+		logger.Error("initialize orchestrator failed", "error", err.Error())
+		_ = st.Close()
+		return 1
+	}
+	srv, err := api.NewServer(api.Options{
+		SocketPath:   home.SocketPath,
+		Store:        st,
+		Orchestrator: orch,
+		WeChat:       wechatSvc,
+		Secrets:      sec,
+		Config:       cfgMgr,
+		Events:       hub,
+		Reminders:    remSyncer,
+		Logger:       logger,
+		Version:      version,
+	})
+	if err != nil {
+		logger.Error("initialize api server failed", "error", err.Error())
+		_ = st.Close()
+		return 1
+	}
+	if err := srv.Listen(); err != nil {
+		if errors.Is(err, api.ErrAlreadyRunning) {
+			logger.Error("core-daemon already running; refusing to start a second instance")
+		} else {
+			logger.Error("bind unix socket failed", "error", err.Error())
+		}
+		_ = st.Close()
+		return 1
+	}
+	logger.Info("core-daemon started", "socket", home.SocketPath, "version", version)
+
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+	serveErr := make(chan error, 1)
+	go func() { serveErr <- srv.Serve() }()
+	scheduler := pipeline.NewScheduler(pipeline.SchedulerOptions{
+		Orchestrator: orch,
+		Config:       managerConfigProvider{m: cfgMgr},
+		Logger:       logger,
+	})
+	schedDone := make(chan struct{})
+	go func() {
+		defer close(schedDone)
+		scheduler.Run(runCtx)
+	}()
+
+	exitCode := 0
+	select {
+	case <-sigCtx.Done():
+		logger.Info("shutdown signal received")
+	case err := <-serveErr:
+		if err != nil {
+			logger.Error("http server stopped unexpectedly", "error", err.Error())
+			exitCode = 1
+		}
+		cancelRun()
+	}
+
+	cancelRun()
+	schedTimer := time.NewTimer(3 * time.Second)
+	select {
+	case <-schedDone:
+	case <-schedTimer.C:
+		logger.Warn("scheduler shutdown incomplete")
+	}
+	schedTimer.Stop()
+	// Shut down the API first: it cancels active request contexts so long
+	// handlers (decrypt/LLM test/import) return and release their resources.
+	srvCtx, cancelSrv := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := srv.Shutdown(srvCtx); err != nil {
+		logger.Warn("server shutdown incomplete", "error", err.Error())
+	}
+	cancelSrv()
+	// Wait for any background sync (and its in-flight LLM/decrypt work) before
+	// closing the application store.
+	orchCtx, cancelOrch := context.WithTimeout(context.Background(), 15*time.Second)
+	if err := orch.Shutdown(orchCtx); err != nil {
+		logger.Warn("orchestrator shutdown incomplete", "error", err.Error())
+	}
+	cancelOrch()
+	if err := st.Close(); err != nil {
+		logger.Warn("store close failed", "error", err.Error())
+	}
+	logger.Info("core-daemon stopped")
+	return exitCode
+}
+
+func buildSecretStore(home config.Home) (secrets.Store, error) {
+	backend := strings.ToLower(strings.TrimSpace(os.Getenv("WX_TODO_SECRET_BACKEND")))
+	switch backend {
+	case "", "keychain":
+		return secrets.NewKeychainStore(), nil
+	case "memory":
+		return secrets.NewMemoryStore(), nil
+	case "file":
+		path := strings.TrimSpace(os.Getenv("WX_TODO_SECRET_FILE"))
+		if path == "" {
+			path = filepath.Join(home.Root, "secrets.json")
+		}
+		return secrets.NewFileStore(path)
+	default:
+		return nil, fmt.Errorf("unsupported WX_TODO_SECRET_BACKEND %q", backend)
+	}
+}
