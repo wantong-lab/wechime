@@ -52,10 +52,10 @@ sockets are refused without dialing.
 
 | Tool | Core API | Purpose |
 | :--- | :--- | :--- |
-| `todo_list` | `GET /v1/tasks?status&priority&platform&q` | List/filter local tasks (read-only). |
-| `todo_add` | `POST /v1/tasks` | Create a manual task (`title`, optional `detail`, `priority`, `deadline_raw`). |
-| `todo_complete` | `PATCH /v1/tasks/{id}` | Set task status (default `done`; use e.g. `pending` to reopen). |
-| `todo_sync_now` | `POST /v1/sync` | Trigger `incremental` or `rescan` sync with optional `lookback_hours` (1–8760). |
+| `todo_list` | `GET /v1/tasks?status&priority&platform&source_type&q&sort&limit&offset` | List/filter local tasks (`status`: `todo`/`done`/`all`; `source_type`: `wechat`/`manual`; optional `sort`, `limit` 1–1000, `offset` >= 0; read-only). |
+| `todo_add` | `POST /v1/tasks` | Create a manual task (`title` required, <=120 chars and <=500 UTF-8 bytes; optional `detail`, `priority`, `deadline_raw`). |
+| `todo_complete` | `PATCH /v1/tasks/{id}` | Set task status: `done` (complete, default) or `todo` (reopen). |
+| `todo_sync_now` | `POST /v1/sync` | Trigger `incremental` or `rescan` sync with optional `lookback_hours` (0–720). |
 | `wechat_status` | `GET /v1/wechat/status` | Masked WeChat DB readiness, key counts/previews, last sync. |
 | `core_health` | `GET /v1/health` | UDS connectivity and daemon version. |
 | `todo_context` | `GET /v1/tasks/{id}/context?before&after` | Read-only surrounding WeChat messages for a WeChat-derived task (`before`/`after` 0–20, defaults 5/3); secrets scrubbed. |

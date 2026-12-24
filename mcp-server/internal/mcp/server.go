@@ -19,7 +19,7 @@ import (
 
 const (
 	// DefaultVersion is the MCP server version reported in initialize.
-	DefaultVersion = "1.0.0"
+	DefaultVersion = "1.7.0"
 	// ServerName is the MCP serverInfo.name.
 	ServerName = "wx-todo-studio"
 
