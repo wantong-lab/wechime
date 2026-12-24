@@ -551,7 +551,9 @@ describe('v1.5 ChatSearchModal entry points, IME guards & search', () => {
       expect(within(dialog).getByRole('button', { name: label })).toBeTruthy();
     }
     expect(within(dialog).getByRole('button', { name: '全部' }).getAttribute('aria-pressed')).toBe('true');
-    expect(dialog.textContent).toContain('输入关键词或选择时间范围，开始只读检索');
+    expect(dialog.textContent).toContain('输入关键词、群聊或联系人，选择时间范围后开始只读检索');
+    expect(dialog.textContent).toContain('支持按关键词、群聊 / 联系人（可选）和今天 / 近 7 天 / 近 30 天筛选');
+    expect(dialog.textContent).not.toContain('发送人');
 
     // Escape must not close while a Chinese IME composition is active.
     const keyword = screen.getByLabelText('搜索聊天关键词');

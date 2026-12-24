@@ -340,9 +340,9 @@ export function ChatSearchModal() {
           {state.status === 'idle' ? (
             <div className="qq-chatsearch-state" role="status">
               <Glyph name="search" size={24} />
-              <p className="qq-chatsearch-state__title">输入关键词或选择时间范围，开始只读检索</p>
+              <p className="qq-chatsearch-state__title">输入关键词、群聊或联系人，选择时间范围后开始只读检索</p>
               <p className="qq-chatsearch-state__hint">
-                支持按群聊 / 联系人、发送人和今天 / 近 7 天 / 近 30 天筛选；所有内容仅在本机只读解密，不会发送或修改任何消息。
+                支持按关键词、群聊 / 联系人（可选）和今天 / 近 7 天 / 近 30 天筛选；所有内容仅在本机只读解密，不会发送或修改任何消息。
               </p>
             </div>
           ) : null}
