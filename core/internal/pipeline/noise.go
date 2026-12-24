@@ -347,8 +347,14 @@ func digestLine(m wechat.Message, name string, isGroup bool, loc *time.Location,
 		return "", false
 	}
 	if maxLineRunes > 0 {
-		if r := []rune(text); len(r) > maxLineRunes {
-			text = string(r[:maxLineRunes]) + "…"
+		limit := maxLineRunes
+		// Attachment summaries carry an explicit inline snippet marker; allow a
+		// larger bounded line so extracted text is not clipped away entirely.
+		if strings.Contains(text, "[附件正文摘要（") && limit < 800 {
+			limit = 800
+		}
+		if r := []rune(text); len(r) > limit {
+			text = string(r[:limit]) + "…"
 		}
 	}
 	role := roleLabel(m, name, isGroup)
@@ -415,7 +421,12 @@ func roleLabel(m wechat.Message, sessionName string, isGroup bool) string {
 	if m.IsSelf {
 		return "[我]"
 	}
-	sender := strings.TrimSpace(m.Sender)
+	// Prefer the resolved display name (contact remark / chat_room card /
+	// nickname / stranger) over the raw wxid sender when available.
+	sender := strings.TrimSpace(m.SenderName)
+	if sender == "" || sender == "我" {
+		sender = strings.TrimSpace(m.Sender)
+	}
 	if sender == "" || sender == "我" {
 		sender = sessionName
 	}

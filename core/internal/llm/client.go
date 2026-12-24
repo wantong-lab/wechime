@@ -57,12 +57,24 @@ type Settings struct {
 	Temperature    float64       // used when >0, else 0.1
 }
 
+// OpenTaskRef describes one active same-session todo offered to the model so
+// it can append progress/details via updates instead of creating duplicates.
+type OpenTaskRef struct {
+	ID            string `json:"id"`
+	Title         string `json:"title"`
+	DetailPreview string `json:"detail_preview,omitempty"`
+	Deadline      string `json:"deadline,omitempty"`
+}
+
 // ExtractRequest bundles one conversation digest and existing task context.
 type ExtractRequest struct {
 	Digest             string
 	ExistingOpenTitles []string
 	DoneTitles         []string
-	Now                time.Time
+	// SessionOpenTasks optionally lists up to 8 active undone tasks from the
+	// same source_talker, enabling context-aware updates.
+	SessionOpenTasks []OpenTaskRef
+	Now              time.Time
 	// Strictness selects extraction prompt guidance: strict | balanced | relaxed
 	// (empty defaults to balanced).
 	Strictness string
@@ -88,6 +100,22 @@ type TaskSuggestion struct {
 	Detail   string `json:"detail"`
 	Deadline string `json:"deadline"`
 	Priority string `json:"priority"`
+}
+
+// TaskUpdate is one LLM-requested append/update to an existing same-session
+// todo. Empty Deadline/Priority mean "leave unchanged".
+type TaskUpdate struct {
+	TaskID       string `json:"task_id"`
+	AppendDetail string `json:"append_detail"`
+	Deadline     string `json:"deadline"`
+	Priority     string `json:"priority"`
+}
+
+// ExtractResponse is the structured extraction result. It stays backward
+// compatible with legacy {"tasks":[...]} payloads (Updates may be empty).
+type ExtractResponse struct {
+	Tasks   []TaskSuggestion `json:"tasks"`
+	Updates []TaskUpdate     `json:"updates,omitempty"`
 }
 
 // Client is a bounded-concurrency unified LLM client.
@@ -267,20 +295,40 @@ func (c *Client) MaxConcurrency() int { return cap(c.sem) }
 // ExtractTasks sends one digest to the configured backend and parses the
 // suggested tasks. Concurrency is bounded by the client semaphore.
 func (c *Client) ExtractTasks(ctx context.Context, req ExtractRequest) ([]TaskSuggestion, error) {
+	resp, err := c.ExtractTasksWithUpdates(ctx, req)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Tasks, nil
+}
+
+// ExtractTasksWithUpdates sends one digest and parses both new tasks and
+// same-session updates. Concurrency is bounded by the client semaphore.
+func (c *Client) ExtractTasksWithUpdates(ctx context.Context, req ExtractRequest) (ExtractResponse, error) {
 	select {
 	case c.sem <- struct{}{}:
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return ExtractResponse{}, ctx.Err()
 	}
 	defer func() { <-c.sem }()
 
 	if c.backend == "deepseek" && c.apiKey == "" {
-		return nil, ErrMissingAPIKey
+		return ExtractResponse{}, ErrMissingAPIKey
 	}
 	system := SystemPromptFor(req.Strictness)
 	user := BuildUserPrompt(req)
 	body := c.buildChatPayload(system, user)
 	return c.doExtract(ctx, body)
+}
+
+// Extract is an alias for ExtractTasksWithUpdates.
+func (c *Client) Extract(ctx context.Context, req ExtractRequest) (ExtractResponse, error) {
+	return c.ExtractTasksWithUpdates(ctx, req)
+}
+
+// ExtractWithUpdates is an alias for ExtractTasksWithUpdates.
+func (c *Client) ExtractWithUpdates(ctx context.Context, req ExtractRequest) (ExtractResponse, error) {
+	return c.ExtractTasksWithUpdates(ctx, req)
 }
 
 // ExtractFromImage sends one WeChat image (base64) to the multimodal backend
@@ -310,24 +358,28 @@ func (c *Client) ExtractFromImage(ctx context.Context, req ImageExtractRequest) 
 	system := SystemPromptFor(req.Strictness)
 	user := BuildImageUserPrompt(req)
 	body := c.buildImageChatPayload(model, mime, system, user, req.ImageBase64)
-	return c.doExtract(ctx, body)
+	resp, err := c.doExtract(ctx, body)
+	if err != nil {
+		return nil, err
+	}
+	return resp.Tasks, nil
 }
 
-func (c *Client) doExtract(ctx context.Context, body any) ([]TaskSuggestion, error) {
+func (c *Client) doExtract(ctx context.Context, body any) (ExtractResponse, error) {
 	var lastErr error
 	for attempt := 1; attempt <= c.maxAttempts; attempt++ {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return ExtractResponse{}, err
 		}
 		content, err := c.doChat(ctx, body)
 		if err == nil {
-			tasks, perr := ParseTasks(content)
+			resp, perr := ParseExtractResponse(content)
 			if perr != nil {
 				// A structurally malformed answer is not automatically retried;
-				// defensive repair in ParseTasks handles common LLM drift.
-				return nil, perr
+				// defensive repair in ParseExtractResponse handles common LLM drift.
+				return ExtractResponse{}, perr
 			}
-			return tasks, nil
+			return resp, nil
 		}
 		lastErr = err
 		if !isRetryable(ctx, err) || attempt == c.maxAttempts {
@@ -338,14 +390,14 @@ func (c *Client) doExtract(ctx context.Context, body any) ([]TaskSuggestion, err
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return nil, ctx.Err()
+			return ExtractResponse{}, ctx.Err()
 		case <-timer.C:
 		}
 	}
 	if lastErr == nil {
 		lastErr = ErrInvalidResponse
 	}
-	return nil, lastErr
+	return ExtractResponse{}, lastErr
 }
 
 func ollamaTaskFormat() map[string]any {
@@ -363,6 +415,19 @@ func ollamaTaskFormat() map[string]any {
 						"priority": map[string]any{"type": "string", "enum": []string{"high", "normal", "low"}},
 					},
 					"required": []string{"title", "detail", "deadline", "priority"},
+				},
+			},
+			"updates": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"task_id":       map[string]any{"type": "string"},
+						"append_detail": map[string]any{"type": "string"},
+						"deadline":      map[string]any{"type": "string"},
+						"priority":      map[string]any{"type": "string"},
+					},
+					"required": []string{"task_id", "append_detail", "deadline", "priority"},
 				},
 			},
 		},
@@ -626,32 +691,46 @@ func StripThinking(raw string) string {
 var trailingCommaRe = regexp.MustCompile(`,\s*([}\]])`)
 
 // ParseTasks extracts and defensively repairs task JSON from model output.
-// Accepts {"tasks":[...]} objects, bare arrays of task objects, fenced JSON,
-// and common LLM drift (trailing commas, prose around JSON).
+// Accepts {"tasks":[...]} objects, {"tasks":[...],"updates":[...]} objects,
+// bare arrays of task objects, fenced JSON, and common LLM drift.
 func ParseTasks(raw string) ([]TaskSuggestion, error) {
+	resp, err := ParseExtractResponse(raw)
+	if err != nil {
+		return nil, err
+	}
+	if resp.Tasks == nil {
+		return []TaskSuggestion{}, nil
+	}
+	return resp.Tasks, nil
+}
+
+// ParseExtractResponse extracts and defensively repairs both tasks and
+// updates from model output, staying backward compatible with legacy
+// {"tasks":[...]} payloads.
+func ParseExtractResponse(raw string) (ExtractResponse, error) {
 	text := StripThinking(raw)
 	if text == "" {
-		return nil, ErrInvalidResponse
+		return ExtractResponse{}, ErrInvalidResponse
 	}
 	text = stripCodeFence(text)
-	if tasks, ok := tryParseTasksJSON(text); ok {
-		return tasks, nil
+	if resp, ok := tryParseExtractJSON(text); ok {
+		return resp, nil
 	}
 	// Extract the first balanced JSON object/array from surrounding prose.
 	if candidate, ok := extractBalancedJSON(text); ok {
-		if tasks, parsed := tryParseTasksJSON(candidate); parsed {
-			return tasks, nil
+		if resp, parsed := tryParseExtractJSON(candidate); parsed {
+			return resp, nil
 		}
 		candidate2 := repairJSON(candidate)
-		if tasks, parsed := tryParseTasksJSON(candidate2); parsed {
-			return tasks, nil
+		if resp, parsed := tryParseExtractJSON(candidate2); parsed {
+			return resp, nil
 		}
 	}
 	// Repair the whole text as a last resort.
-	if tasks, parsed := tryParseTasksJSON(repairJSON(text)); parsed {
-		return tasks, nil
+	if resp, parsed := tryParseExtractJSON(repairJSON(text)); parsed {
+		return resp, nil
 	}
-	return nil, ErrInvalidResponse
+	return ExtractResponse{}, ErrInvalidResponse
 }
 
 func stripCodeFence(s string) string {
@@ -692,47 +771,97 @@ func extractFence(s string) (string, bool) {
 	return strings.TrimSpace(s[:end]), true
 }
 
-func tryParseTasksJSON(text string) ([]TaskSuggestion, bool) {
+func tryParseExtractJSON(text string) (ExtractResponse, bool) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return nil, false
+		return ExtractResponse{}, false
 	}
-	// Bare array.
+	// Bare array of tasks.
 	if strings.HasPrefix(text, "[") {
 		var arr []TaskSuggestion
 		if err := json.Unmarshal([]byte(text), &arr); err == nil {
-			return normalizeSuggestions(arr), true
+			return ExtractResponse{Tasks: normalizeSuggestions(arr), Updates: []TaskUpdate{}}, true
 		}
+		return ExtractResponse{}, false
 	}
-	// Object with tasks key.
-	if strings.HasPrefix(text, "{") {
-		var fields map[string]json.RawMessage
-		if err := json.Unmarshal([]byte(text), &fields); err == nil {
-			if raw, ok := fields["tasks"]; ok {
-				trimmed := bytes.TrimSpace(raw)
-				if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
-					return []TaskSuggestion{}, true
-				}
-				var arr []TaskSuggestion
-				if err := json.Unmarshal(raw, &arr); err == nil {
-					return normalizeSuggestions(arr), true
-				}
+	if !strings.HasPrefix(text, "{") {
+		return ExtractResponse{}, false
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(text), &fields); err != nil {
+		return ExtractResponse{}, false
+	}
+	rawTasks, hasTasks := fields["tasks"]
+	rawUpdates, hasUpdates := fields["updates"]
+	if !hasTasks && !hasUpdates {
+		// Some models emit {"title": ...} directly for a single task.
+		var single TaskSuggestion
+		if err := json.Unmarshal([]byte(text), &single); err == nil && strings.TrimSpace(single.Title) != "" {
+			return ExtractResponse{Tasks: normalizeSuggestions([]TaskSuggestion{single}), Updates: []TaskUpdate{}}, true
+		}
+		return ExtractResponse{}, false
+	}
+	resp := ExtractResponse{Tasks: []TaskSuggestion{}, Updates: []TaskUpdate{}}
+	if hasTasks {
+		trimmed := bytes.TrimSpace(rawTasks)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var arr []TaskSuggestion
+			if err := json.Unmarshal(trimmed, &arr); err == nil {
+				resp.Tasks = normalizeSuggestions(arr)
+			} else {
 				// {"tasks": {single object}} tolerance.
 				var single TaskSuggestion
-				if err := json.Unmarshal(raw, &single); err == nil && strings.TrimSpace(single.Title) != "" {
-					return normalizeSuggestions([]TaskSuggestion{single}), true
+				if err := json.Unmarshal(trimmed, &single); err != nil || strings.TrimSpace(single.Title) == "" {
+					return ExtractResponse{}, false
 				}
-				return nil, false
+				resp.Tasks = normalizeSuggestions([]TaskSuggestion{single})
 			}
-			// Some models emit {"title": ...} directly for a single task.
-			var single TaskSuggestion
-			if err := json.Unmarshal([]byte(text), &single); err == nil && strings.TrimSpace(single.Title) != "" {
-				return normalizeSuggestions([]TaskSuggestion{single}), true
-			}
-			return nil, false
 		}
 	}
-	return nil, false
+	if hasUpdates {
+		trimmed := bytes.TrimSpace(rawUpdates)
+		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+			var updates []TaskUpdate
+			if err := json.Unmarshal(trimmed, &updates); err != nil {
+				return ExtractResponse{}, false
+			}
+			resp.Updates = normalizeUpdates(updates)
+		}
+	}
+	return resp, true
+}
+
+func normalizeUpdates(in []TaskUpdate) []TaskUpdate {
+	out := make([]TaskUpdate, 0, len(in))
+	for _, u := range in {
+		u.TaskID = strings.TrimSpace(u.TaskID)
+		if u.TaskID == "" {
+			continue
+		}
+		u.AppendDetail = strings.TrimSpace(u.AppendDetail)
+		if r := []rune(u.AppendDetail); len(r) > 500 {
+			u.AppendDetail = string(r[:500])
+		}
+		u.Deadline = strings.TrimSpace(u.Deadline)
+		if r := []rune(u.Deadline); len(r) > 80 {
+			u.Deadline = string(r[:80])
+		}
+		switch strings.ToLower(strings.TrimSpace(u.Priority)) {
+		case "high", "urgent":
+			u.Priority = "high"
+		case "low":
+			u.Priority = "low"
+		case "normal", "medium", "med":
+			u.Priority = "normal"
+		default:
+			u.Priority = ""
+		}
+		if u.AppendDetail == "" && u.Deadline == "" && u.Priority == "" {
+			continue
+		}
+		out = append(out, u)
+	}
+	return out
 }
 
 func normalizeSuggestions(in []TaskSuggestion) []TaskSuggestion {

@@ -17,35 +17,36 @@ import (
 
 // configView is the sanitized GET /v1/config response. Raw secrets are never included.
 type configView struct {
-	OK                     bool     `json:"ok"`
-	LLMBackend             string   `json:"llm_backend"`
-	LLMModel               string   `json:"llm_model"`
-	LLMBaseURL             string   `json:"llm_base_url"`
-	LLMKeepAlive           string   `json:"llm_keep_alive"`
-	LLMTimeoutSec          int      `json:"llm_timeout_sec"`
-	LLMMaxConcurrency      int      `json:"llm_max_concurrency"`
-	LLMRetries             int      `json:"llm_retries"`
-	VisionEnabled          bool     `json:"vision_enabled"`
-	VisionModel            string   `json:"vision_model"`
-	VisionMaxImagesPerSync int      `json:"vision_max_images_per_sync"`
-	SyncEnabled            bool     `json:"sync_enabled"`
-	SyncIntervalMin        int      `json:"sync_interval_minutes"`
-	QuietHoursStart        int      `json:"quiet_hours_start"`
-	QuietHoursEnd          int      `json:"quiet_hours_end"`
-	LookbackHours          int      `json:"lookback_hours"`
-	WatchSessions          []string `json:"watch_sessions"`
-	IgnoreSessions         []string `json:"ignore_sessions"`
-	ExtractStrictness      string   `json:"extract_strictness"`
-	NoiseKeywords          []string `json:"noise_keywords"`
-	MaxSessions            int      `json:"max_sessions"`
-	NotificationsEnabled   bool     `json:"notifications_enabled"`
-	ThemeID                string   `json:"theme_id"`
-	RemindersEnabled       bool     `json:"reminders_enabled"`
-	RemindersListName      string   `json:"reminders_list_name"`
-	WeChatAccount          string   `json:"wechat_account,omitempty"`
-	WeChatRoot             string   `json:"wechat_root,omitempty"`
-	APIKeySet              bool     `json:"api_key_set"`
-	APIKeyMasked           string   `json:"api_key_masked"`
+	OK                       bool     `json:"ok"`
+	LLMBackend               string   `json:"llm_backend"`
+	LLMModel                 string   `json:"llm_model"`
+	LLMBaseURL               string   `json:"llm_base_url"`
+	LLMKeepAlive             string   `json:"llm_keep_alive"`
+	LLMTimeoutSec            int      `json:"llm_timeout_sec"`
+	LLMMaxConcurrency        int      `json:"llm_max_concurrency"`
+	LLMRetries               int      `json:"llm_retries"`
+	VisionEnabled            bool     `json:"vision_enabled"`
+	VisionModel              string   `json:"vision_model"`
+	VisionMaxImagesPerSync   int      `json:"vision_max_images_per_sync"`
+	AttachmentExtractEnabled bool     `json:"attachment_extract_enabled"`
+	SyncEnabled              bool     `json:"sync_enabled"`
+	SyncIntervalMin          int      `json:"sync_interval_minutes"`
+	QuietHoursStart          int      `json:"quiet_hours_start"`
+	QuietHoursEnd            int      `json:"quiet_hours_end"`
+	LookbackHours            int      `json:"lookback_hours"`
+	WatchSessions            []string `json:"watch_sessions"`
+	IgnoreSessions           []string `json:"ignore_sessions"`
+	ExtractStrictness        string   `json:"extract_strictness"`
+	NoiseKeywords            []string `json:"noise_keywords"`
+	MaxSessions              int      `json:"max_sessions"`
+	NotificationsEnabled     bool     `json:"notifications_enabled"`
+	ThemeID                  string   `json:"theme_id"`
+	RemindersEnabled         bool     `json:"reminders_enabled"`
+	RemindersListName        string   `json:"reminders_list_name"`
+	WeChatAccount            string   `json:"wechat_account,omitempty"`
+	WeChatRoot               string   `json:"wechat_root,omitempty"`
+	APIKeySet                bool     `json:"api_key_set"`
+	APIKeyMasked             string   `json:"api_key_masked"`
 }
 
 func buildConfigView(cfg config.Config, apiKey string) configView {
@@ -59,35 +60,36 @@ func buildConfigView(cfg config.Config, apiKey string) configView {
 		cfg.NoiseKeywords = []string{}
 	}
 	return configView{
-		OK:                     true,
-		LLMBackend:             cfg.LLMBackend,
-		LLMModel:               cfg.LLMModel,
-		LLMBaseURL:             cfg.LLMBaseURL,
-		LLMKeepAlive:           cfg.LLMKeepAlive,
-		LLMTimeoutSec:          cfg.LLMTimeoutSec,
-		LLMMaxConcurrency:      cfg.LLMMaxConcurrency,
-		LLMRetries:             cfg.LLMRetries,
-		VisionEnabled:          cfg.VisionEnabled,
-		VisionModel:            cfg.VisionModel,
-		VisionMaxImagesPerSync: cfg.VisionMaxImagesPerSync,
-		SyncEnabled:            cfg.SyncEnabled,
-		SyncIntervalMin:        cfg.SyncIntervalMin,
-		QuietHoursStart:        cfg.QuietHoursStart,
-		QuietHoursEnd:          cfg.QuietHoursEnd,
-		LookbackHours:          cfg.LookbackHours,
-		WatchSessions:          cfg.WatchSessions,
-		IgnoreSessions:         cfg.IgnoreSessions,
-		ExtractStrictness:      cfg.ExtractStrictness,
-		NoiseKeywords:          cfg.NoiseKeywords,
-		MaxSessions:            cfg.MaxSessions,
-		NotificationsEnabled:   cfg.NotificationsEnabled,
-		ThemeID:                cfg.ThemeID,
-		RemindersEnabled:       cfg.RemindersEnabled,
-		RemindersListName:      cfg.RemindersListName,
-		WeChatAccount:          cfg.WeChatAccount,
-		WeChatRoot:             cfg.WeChatRoot,
-		APIKeySet:              strings.TrimSpace(apiKey) != "",
-		APIKeyMasked:           secrets.MaskKey(apiKey),
+		OK:                       true,
+		LLMBackend:               cfg.LLMBackend,
+		LLMModel:                 cfg.LLMModel,
+		LLMBaseURL:               cfg.LLMBaseURL,
+		LLMKeepAlive:             cfg.LLMKeepAlive,
+		LLMTimeoutSec:            cfg.LLMTimeoutSec,
+		LLMMaxConcurrency:        cfg.LLMMaxConcurrency,
+		LLMRetries:               cfg.LLMRetries,
+		VisionEnabled:            cfg.VisionEnabled,
+		VisionModel:              cfg.VisionModel,
+		VisionMaxImagesPerSync:   cfg.VisionMaxImagesPerSync,
+		AttachmentExtractEnabled: cfg.AttachmentExtractEnabled,
+		SyncEnabled:              cfg.SyncEnabled,
+		SyncIntervalMin:          cfg.SyncIntervalMin,
+		QuietHoursStart:          cfg.QuietHoursStart,
+		QuietHoursEnd:            cfg.QuietHoursEnd,
+		LookbackHours:            cfg.LookbackHours,
+		WatchSessions:            cfg.WatchSessions,
+		IgnoreSessions:           cfg.IgnoreSessions,
+		ExtractStrictness:        cfg.ExtractStrictness,
+		NoiseKeywords:            cfg.NoiseKeywords,
+		MaxSessions:              cfg.MaxSessions,
+		NotificationsEnabled:     cfg.NotificationsEnabled,
+		ThemeID:                  cfg.ThemeID,
+		RemindersEnabled:         cfg.RemindersEnabled,
+		RemindersListName:        cfg.RemindersListName,
+		WeChatAccount:            cfg.WeChatAccount,
+		WeChatRoot:               cfg.WeChatRoot,
+		APIKeySet:                strings.TrimSpace(apiKey) != "",
+		APIKeyMasked:             secrets.MaskKey(apiKey),
 	}
 }
 
@@ -346,6 +348,13 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	} else if present {
 		v := boolVal
 		addMutator(func(c *config.Config) { c.VisionEnabled = v })
+	}
+	if _, present, err := decodeField(raw, []string{"attachment_extract_enabled"}, &boolVal); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	} else if present {
+		v := boolVal
+		addMutator(func(c *config.Config) { c.AttachmentExtractEnabled = v })
 	}
 	if _, present, err := decodeField(raw, []string{"notifications_enabled"}, &boolVal); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())

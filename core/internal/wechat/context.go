@@ -23,14 +23,14 @@ type ContextMessage struct {
 	IsSelf         bool               `json:"is_self"`
 	Content        string             `json:"content"`
 	IsAnchor       bool               `json:"is_anchor"`
-	MsgType        int                `json:"msg_type,omitempty"`
-	ImageID        string             `json:"image_id,omitempty"`
-	ImageAvailable bool               `json:"image_available,omitempty"`
-	AppMsgType     int                `json:"app_msg_type,omitempty"`
+	MsgType        int                `json:"msg_type"`
+	ImageID        string             `json:"image_id"`
+	ImageAvailable bool               `json:"image_available"`
+	AppMsgType     int                `json:"app_msg_type"`
 	AppMsgNoise    bool               `json:"app_msg_noise,omitempty"`
-	Quote          *MessageQuote      `json:"quote,omitempty"`
-	Attachment     *MessageAttachment `json:"attachment,omitempty"`
-	Card           *MessageCard       `json:"card,omitempty"`
+	Quote          *MessageQuote      `json:"quote"`
+	Attachment     *MessageAttachment `json:"attachment"`
+	Card           *MessageCard       `json:"card"`
 }
 
 // ContextResult is the surrounding conversation for one talker.
@@ -40,14 +40,21 @@ type ContextResult struct {
 	Messages   []ContextMessage `json:"messages"`
 }
 
-func clampContextWindow(n int) int {
+func clampContextWindowTo(n, maxWindow int) int {
 	if n < 0 {
 		return 0
 	}
-	if n > maxContextWindow {
-		return maxContextWindow
+	if maxWindow <= 0 {
+		maxWindow = maxContextWindow
+	}
+	if n > maxWindow {
+		return maxWindow
 	}
 	return n
+}
+
+func clampContextWindow(n int) int {
+	return clampContextWindowTo(n, maxContextWindow)
 }
 
 func compareContextMessages(a, b Message) int {
@@ -73,12 +80,16 @@ func compareContextMessages(a, b Message) int {
 // ordered chronologically ascending and have secret tokens scrubbed from
 // message content. It never mutates the underlying databases.
 func (r *Reader) GetContextAround(ctx context.Context, talkerID string, sourceSeq, sourceTime int64, before, after int) (*ContextResult, error) {
+	return r.getContextAround(ctx, talkerID, sourceSeq, sourceTime, before, after, maxContextWindow)
+}
+
+func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSeq, sourceTime int64, before, after, maxWindow int) (*ContextResult, error) {
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return nil, ErrInvalidTalker
 	}
-	before = clampContextWindow(before)
-	after = clampContextWindow(after)
+	before = clampContextWindowTo(before, maxWindow)
+	after = clampContextWindowTo(after, maxWindow)
 	msgDBs := r.messageDBs()
 	if len(msgDBs) == 0 {
 		return nil, ErrNotDecrypted
@@ -208,60 +219,61 @@ func (r *Reader) GetContextAround(ctx context.Context, talkerID string, sourceSe
 		}
 	}
 
-	appendMsg := func(m Message, isAnchor bool) {
-		sender := strings.TrimSpace(m.Sender)
-		isSelf := m.IsSelf
-		if isSelf {
-			sender = "我"
-		} else if sender == "" && !isChatroom {
-			sender = talkerID
-		}
-		senderName := sender
-		if isSelf {
-			senderName = "我"
-		} else if sender != "" {
-			if ce, ok := contacts[sender]; ok && ce.display != "" {
-				senderName = ce.display
-			}
-		}
-		iso := m.TimeISO
-		if iso == "" {
-			iso = epochISO(m.Time)
-		}
-		content := redact.Scrub(m.Content)
-		imageID := ""
-		if m.Type == 3 {
-			imageID = strings.TrimSpace(m.ImageID)
-			if strings.TrimSpace(content) == "" || isWeChatImageXML(content) {
-				content = "[图片]"
-			}
-		}
-		res.Messages = append(res.Messages, ContextMessage{
-			Seq:         m.Seq,
-			Time:        m.Time,
-			TimeISO:     iso,
-			Sender:      sender,
-			SenderName:  senderName,
-			IsSelf:      isSelf,
-			Content:     content,
-			IsAnchor:    isAnchor,
-			MsgType:     m.Type,
-			ImageID:     imageID,
-			AppMsgType:  m.AppMsgType,
-			AppMsgNoise: m.AppMsgNoise,
-			Quote:       scrubMessageQuote(m.Quote),
-			Attachment:  scrubMessageAttachment(m.Attachment),
-			Card:        scrubMessageCard(m.Card),
-		})
-	}
 	for _, m := range beforeMsgs {
-		appendMsg(m, false)
+		res.Messages = append(res.Messages, r.contextMessageFrom(ctx, talkerID, isChatroom, m, false))
 	}
-	appendMsg(*anchor, true)
+	res.Messages = append(res.Messages, r.contextMessageFrom(ctx, talkerID, isChatroom, *anchor, true))
 	for _, m := range afterMsgs {
-		appendMsg(m, false)
+		res.Messages = append(res.Messages, r.contextMessageFrom(ctx, talkerID, isChatroom, m, false))
 	}
 	return res, nil
+}
+
+// contextMessageFrom converts one decoded Message into the scrubbed
+// ContextMessage shape shared by task context backtraces and chat history.
+func (r *Reader) contextMessageFrom(ctx context.Context, talkerID string, isChatroom bool, m Message, isAnchor bool) ContextMessage {
+	sender := strings.TrimSpace(m.Sender)
+	isSelf := m.IsSelf
+	if isSelf {
+		sender = "我"
+	} else if sender == "" && !isChatroom {
+		sender = talkerID
+	}
+	senderName := sender
+	if isSelf {
+		senderName = "我"
+	} else if sender != "" {
+		senderName = r.ResolveSenderDisplayName(ctx, talkerID, sender)
+	}
+	iso := m.TimeISO
+	if iso == "" {
+		iso = epochISO(m.Time)
+	}
+	content := redact.Scrub(m.Content)
+	imageID := ""
+	if m.Type == 3 {
+		imageID = strings.TrimSpace(m.ImageID)
+		if strings.TrimSpace(content) == "" || isWeChatImageXML(content) {
+			content = "[图片]"
+		}
+	}
+	return ContextMessage{
+		Seq:         m.Seq,
+		Time:        m.Time,
+		TimeISO:     iso,
+		Sender:      sender,
+		SenderName:  senderName,
+		IsSelf:      isSelf,
+		Content:     content,
+		IsAnchor:    isAnchor,
+		MsgType:     m.Type,
+		ImageID:     imageID,
+		AppMsgType:  m.AppMsgType,
+		AppMsgNoise: m.AppMsgNoise,
+		Quote:       scrubMessageQuote(m.Quote),
+		Attachment:  scrubMessageAttachment(m.Attachment),
+		Card:        scrubMessageCard(m.Card),
+	}
 }
 
 // GetContextAround reads surrounding conversation for a talker from the

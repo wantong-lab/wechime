@@ -1,0 +1,305 @@
+package wechat
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"wx-todo-studio/core/internal/testutil"
+)
+
+func TestResolveGroupMemberNamePriorityAndChatAPI(t *testing.T) {
+	const (
+		wxidRemark         = "wxid_remark"
+		wxidNick           = "wxid_nick"
+		wxidRoom           = "wxid_room"
+		wxidNickOnly       = "wxid_nick_only"
+		wxidStrangerRemark = "wxid_stranger_remark"
+		wxidStrangerNick   = "wxid_stranger_nick"
+		wxidRaw            = "wxid_raw_no_meta"
+	)
+	base := int64(1798020000)
+	roomData := protoRoomData(
+		[2]string{wxidRemark, "群名片A"},
+		[2]string{wxidNick, "群名片B"},
+		[2]string{wxidRoom, "群名片C"},
+		[2]string{wxidStrangerRemark, ""},
+		[2]string{wxidRaw, ""},
+	)
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{
+			{Username: testFriend, Remark: "小明", NickName: "小明昵称"},
+			{Username: testGroup, Remark: "架构评审群", NickName: "群昵称"},
+			{Username: wxidRemark, Remark: "备注名", NickName: "昵称A"},
+			{Username: wxidNick, NickName: "昵称B"},
+			{Username: wxidRoom},
+			{Username: wxidNickOnly, NickName: "仅昵称"},
+		},
+		ChatRooms: []testutil.ChatRoomRow{
+			{Username: testGroup, Owner: wxidRemark, ExtBuffer: roomData},
+		},
+		Strangers: []testutil.StrangerRow{
+			{Username: wxidStrangerRemark, Remark: "陌生备注", NickName: "陌生昵称"},
+			{Username: wxidStrangerNick, NickName: "陌生昵称2"},
+		},
+		Messages: []testutil.MessageRow{
+			{Talker: testGroup, Seq: 1, Time: base, Type: 1, Content: wxidRemark + ":\n明天上午开会，会议讨论"},
+			{Talker: testGroup, Seq: 2, Time: base + 10, Type: 1, Content: wxidNick + ":\n收到会议材料"},
+			{Talker: testGroup, Seq: 3, Time: base + 20, Type: 1, Content: "张三:\n非联系人"},
+			{Talker: testGroup, Seq: 4, Time: base + 30, Type: 1, Content: wxidStrangerRemark + ":\n陌生备注消息"},
+			{Talker: testGroup, Seq: 5, Time: base + 40, Type: 1, Content: wxidStrangerNick + ":\n陌生昵称消息"},
+			{Talker: testGroup, Seq: 6, Time: base + 50, Type: 1, Content: wxidRaw + ":\n原始 wxid 消息"},
+			{Talker: testGroup, Seq: 7, Time: base + 60, Type: 1, Content: "我说一句", IsSelf: true},
+			{Talker: testFriend, Seq: 1, Time: base + 20, Type: 1, Content: "私下消息"},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+
+	cases := []struct {
+		member string
+		want   string
+	}{
+		{wxidRemark, "备注名"},          // 1. contact.remark wins over room card
+		{wxidRoom, "群名片C"},           // 2. chat_room displayName over empty contact
+		{wxidNick, "群名片B"},           // 2. chat_room displayName wins over contact.nick_name
+		{wxidNickOnly, "仅昵称"},        // 3. contact.nick_name when no room card
+		{wxidStrangerRemark, "陌生备注"}, // 4. stranger.remark
+		{wxidStrangerNick, "陌生昵称2"},  // 4. stranger.nick_name
+		{wxidRaw, wxidRaw},           // 5. raw wxid fallback
+		{"", ""},
+	}
+	for _, tc := range cases {
+		if got := r.ResolveGroupMemberName(ctx, testGroup, tc.member); got != tc.want {
+			t.Errorf("ResolveGroupMemberName(%q) = %q, want %q", tc.member, got, tc.want)
+		}
+	}
+	// Repeated calls are cached and deterministic.
+	if got := r.ResolveGroupMemberName(ctx, testGroup, wxidRemark); got != "备注名" {
+		t.Fatalf("cached resolution = %q", got)
+	}
+
+	msgs, err := r.GetMessages(ctx, testGroup, MessageQuery{})
+	if err != nil {
+		t.Fatalf("GetMessages group: %v", err)
+	}
+	if len(msgs) != 7 {
+		t.Fatalf("group messages = %d", len(msgs))
+	}
+	wantNames := []string{"备注名", "群名片B", "张三", "陌生备注", "陌生昵称2", wxidRaw, "我"}
+	for i, want := range wantNames {
+		if msgs[i].SenderName != want {
+			t.Errorf("message seq %d sender_name = %q, want %q", msgs[i].Seq, msgs[i].SenderName, want)
+		}
+	}
+	if msgs[0].Sender != wxidRemark || msgs[6].Sender != "我" || !msgs[6].IsSelf {
+		t.Fatalf("raw sender identity changed: %+v %+v", msgs[0], msgs[6])
+	}
+
+	res, err := r.GetContextAround(ctx, testGroup, 1, 0, 0, 2)
+	if err != nil {
+		t.Fatalf("GetContextAround: %v", err)
+	}
+	if res.Messages[0].SenderName != "备注名" || res.Messages[1].SenderName != "群名片B" || res.Messages[2].SenderName != "张三" {
+		t.Fatalf("context sender names = %+v", res.Messages)
+	}
+
+	// Chat search resolves display-name talker filters and group nicknames, and
+	// scrubs secrets from returned content.
+	hits, err := r.SearchMessages(ctx, ChatSearchQuery{Q: "会议", Talkers: []string{"架构评审群"}, Limit: 10})
+	if err != nil {
+		t.Fatalf("SearchMessages: %v", err)
+	}
+	if len(hits.Results) != 2 || hits.Results[0].Seq != 2 || hits.Results[1].Seq != 1 {
+		t.Fatalf("search hits = %+v", hits)
+	}
+	if hits.Results[0].Talker != testGroup || hits.Results[0].TalkerName != "架构评审群" || !hits.Results[0].IsGroup {
+		t.Fatalf("search talker metadata = %+v", hits.Results[0])
+	}
+	if hits.Results[0].SenderName != "群名片B" || hits.Results[1].SenderName != "备注名" {
+		t.Fatalf("search sender names = %q %q", hits.Results[0].SenderName, hits.Results[1].SenderName)
+	}
+	if hits.TotalMatched != 2 || hits.Truncated {
+		t.Fatalf("search totals = %+v", hits)
+	}
+
+	// Sender filter by resolved display name and by raw wxid.
+	byName, err := r.SearchMessages(ctx, ChatSearchQuery{Q: "会议", Talkers: []string{testGroup}, Sender: "群名片B", Limit: 10})
+	if err != nil || len(byName.Results) != 1 || byName.Results[0].Seq != 2 {
+		t.Fatalf("sender display filter = %+v %v", byName, err)
+	}
+	byWxid, err := r.SearchMessages(ctx, ChatSearchQuery{Q: "开会", Talkers: []string{testGroup}, Sender: wxidRemark, Limit: 10})
+	if err != nil || len(byWxid.Results) != 1 || byWxid.Results[0].Seq != 1 {
+		t.Fatalf("sender wxid filter = %+v %v", byWxid, err)
+	}
+
+	// History anchor mode uses group nickname resolution and marks the anchor.
+	hist, err := r.GetChatHistory(ctx, testGroup, ChatHistoryOptions{
+		HasAnchor: true, AnchorSeq: 2, Before: 1, After: 1,
+	})
+	if err != nil {
+		t.Fatalf("GetChatHistory anchor: %v", err)
+	}
+	if len(hist.Messages) != 3 || hist.Messages[0].Seq != 1 || !hist.Messages[1].IsAnchor || hist.Messages[1].Seq != 2 || hist.Messages[2].Seq != 3 {
+		t.Fatalf("anchor history = %+v", hist.Messages)
+	}
+	if hist.Messages[0].SenderName != "备注名" || hist.TalkerName != "架构评审群" || !hist.IsGroup {
+		t.Fatalf("anchor history metadata = %+v", hist)
+	}
+
+	// History range mode returns chronological messages.
+	rangeHist, err := r.GetChatHistory(ctx, testGroup, ChatHistoryOptions{
+		StartTime: base, EndTime: base + 20, Limit: 10, Latest: false,
+	})
+	if err != nil || len(rangeHist.Messages) != 3 || rangeHist.Messages[0].Seq != 1 || rangeHist.Messages[2].Seq != 3 {
+		t.Fatalf("range history = %+v %v", rangeHist, err)
+	}
+	for _, m := range rangeHist.Messages {
+		if m.IsAnchor {
+			t.Fatalf("range history message unexpectedly marked anchor: %+v", m)
+		}
+	}
+
+	// Contacts query exposes groups, member counts and resolved member names.
+	contacts, err := r.ListContacts(ctx, ContactsQuery{Type: "group", IncludeMembers: true, Limit: 10})
+	if err != nil {
+		t.Fatalf("ListContacts: %v", err)
+	}
+	if len(contacts) != 1 {
+		t.Fatalf("group contacts = %+v", contacts)
+	}
+	group := contacts[0]
+	if group.Username != testGroup || group.DisplayName != "架构评审群" || !group.IsGroup {
+		t.Fatalf("group contact = %+v", group)
+	}
+	if group.MemberCount != 5 || len(group.Members) != 5 {
+		t.Fatalf("group member count = %d members=%+v", group.MemberCount, group.Members)
+	}
+	memberNames := map[string]string{}
+	for _, m := range group.Members {
+		memberNames[m.Username] = m.DisplayName
+	}
+	if memberNames[wxidRemark] != "备注名" || memberNames[wxidNick] != "群名片B" ||
+		memberNames[wxidRoom] != "群名片C" || memberNames[wxidStrangerRemark] != "陌生备注" ||
+		memberNames[wxidRaw] != wxidRaw {
+		t.Fatalf("group member names = %v", memberNames)
+	}
+	// Without include_members, members is an empty array and count still present.
+	noMembers, err := r.ListContacts(ctx, ContactsQuery{Type: "group", Limit: 10})
+	if err != nil || len(noMembers) != 1 || len(noMembers[0].Members) != 0 || noMembers[0].MemberCount != 5 {
+		t.Fatalf("group contacts without members = %+v %v", noMembers, err)
+	}
+	// type=contact excludes groups; q filters by display/remark/nickname.
+	contactsOnly, err := r.ListContacts(ctx, ContactsQuery{Type: "contact", Q: "小明", Limit: 10})
+	if err != nil || len(contactsOnly) != 1 || contactsOnly[0].Username != testFriend {
+		t.Fatalf("contact filter = %+v %v", contactsOnly, err)
+	}
+}
+
+func TestGetMessagesShardTimeRangePruning(t *testing.T) {
+	base := int64(1798020000)
+	_ = base
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testFriend, Remark: "小明"}},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: 100, Content: "旧消息"},
+			{Talker: testFriend, Seq: 2, Time: 1200, Content: "窗口内"},
+			{Talker: testFriend, Seq: 5, Time: 1550, Content: "水位后"},
+		},
+		ExtraMessageShards: map[int][]testutil.MessageRow{
+			5: {{Talker: testFriend, Seq: 3, Time: 2200, Content: "后分片"}},
+			6: {{Talker: testFriend, Seq: 4, Time: 3000, Content: "未知分片"}},
+		},
+		Shard:           4,
+		ShardTimestamps: map[int]int64{4: 1000, 5: 2000}, // shard 6 has no TimeStamp table
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+
+	// EndTime=500: shard 4 has a message at time 100, but its TimeStamp is 1000
+	// so the shard is pruned; shard 5 starts at 2000 (pruned); shard 6 has an
+	// unknown TimeStamp and is always scanned (its 3000 message is out of range).
+	got, err := svc.GetMessages(ctx, acc.Wxid, testFriend, MessageQuery{EndTime: 500})
+	if err != nil {
+		t.Fatalf("GetMessages end only: %v", err)
+	}
+	if len(got) != 0 {
+		t.Fatalf("pruned query returned %+v", got)
+	}
+
+	// StartTime=1100 EndTime=1300: only shard 4's window overlaps; seq 2 returned.
+	got, err = svc.GetMessages(ctx, acc.Wxid, testFriend, MessageQuery{StartTime: 1100, EndTime: 1300})
+	if err != nil || len(got) != 1 || got[0].Seq != 2 {
+		t.Fatalf("window query = %+v %v", got, err)
+	}
+
+	// StartTime=2500 EndTime=3100: shard 4 window ends at 2000 (skipped);
+	// shard 6 unknown is always included -> seq 4.
+	got, err = svc.GetMessages(ctx, acc.Wxid, testFriend, MessageQuery{StartTime: 2500, EndTime: 3100})
+	if err != nil || len(got) != 1 || got[0].Seq != 4 {
+		t.Fatalf("late window query = %+v %v", got, err)
+	}
+
+	// Watermark-aware pruning: same-second higher-seq message at 1550 returned.
+	got, err = svc.GetMessages(ctx, acc.Wxid, testFriend, MessageQuery{WatermarkTS: 1500, WatermarkSeq: 1, EndTime: 1600})
+	if err != nil || len(got) != 1 || got[0].Seq != 5 {
+		t.Fatalf("watermark query = %+v %v", got, err)
+	}
+
+	// SearchMessages uses the same shard pruning path.
+	res, err := svc.SearchMessages(ctx, acc.Wxid, ChatSearchQuery{Q: "旧消息", EndTime: 500})
+	if err != nil || len(res.Results) != 0 {
+		t.Fatalf("search pruned = %+v %v", res, err)
+	}
+}
+
+func TestReaderResolveTalkerDisplayNames(t *testing.T) {
+	now := time.Now().Add(-time.Hour).Unix()
+	opts := testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{
+			{Username: testFriend, Remark: "小明", NickName: "小明昵称"},
+			{Username: testGroup, Remark: "项目群"},
+		},
+		Messages: []testutil.MessageRow{
+			{Talker: testFriend, Seq: 1, Time: now, Content: "你好"},
+			{Talker: testGroup, Seq: 1, Time: now + 1, Content: "张三:\n大家好"},
+		},
+		Shard: 4,
+	}
+	acc := buildAccount(t, opts)
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	r := svc.NewReader(acc.Wxid)
+	if id, name, isGroup := r.ResolveTalker(ctx, "小明"); id != testFriend || name != "小明" || isGroup {
+		t.Fatalf("resolve remark = %q %q %v", id, name, isGroup)
+	}
+	if id, name, isGroup := r.ResolveTalker(ctx, "项目群"); id != testGroup || name != "项目群" || !isGroup {
+		t.Fatalf("resolve group = %q %q %v", id, name, isGroup)
+	}
+	if id, _, _ := r.ResolveTalker(ctx, testFriend); id != testFriend {
+		t.Fatalf("resolve wxid = %q", id)
+	}
+	if id, name, _ := r.ResolveTalker(ctx, "不存在的会话"); id != "不存在的会话" || name != "不存在的会话" {
+		t.Fatalf("resolve fallback = %q %q", id, name)
+	}
+	if _, err := svc.GetChatHistory(ctx, acc.Wxid, "小明", ChatHistoryOptions{HasAnchor: true, AnchorSeq: 1, Before: 0, After: 0}); err != nil {
+		t.Fatalf("service history by display name: %v", err)
+	}
+	hist, err := svc.GetChatHistory(ctx, acc.Wxid, "项目群", ChatHistoryOptions{HasAnchor: true, AnchorSeq: 1, Before: 0, After: 0})
+	if err != nil || hist.Talker != testGroup || hist.TalkerName != "项目群" || !hist.IsGroup {
+		t.Fatalf("service history group = %+v %v", hist, err)
+	}
+}

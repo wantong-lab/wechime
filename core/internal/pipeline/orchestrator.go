@@ -133,6 +133,8 @@ type OrchestratorOptions struct {
 	NewExtractor          ExtractorFactory
 	Noise                 *NoiseFilter
 	MaxMessagesPerSession int
+	// SessionWorkers bounds concurrent per-session processing (default 3).
+	SessionWorkers int
 	// Reminders optionally mirrors newly created tasks to Apple Reminders in a
 	// best-effort background pass when cfg.RemindersEnabled is true.
 	Reminders reminders.SyncEngine
@@ -141,17 +143,18 @@ type OrchestratorOptions struct {
 // Orchestrator executes single-flight incremental/rescan sync runs and
 // maintains per-session watermarks.
 type Orchestrator struct {
-	store        *store.Store
-	wechat       WeChatBackend
-	config       ConfigProvider
-	secrets      APIKeyProvider
-	events       EventSink
-	logger       *slog.Logger
-	now          func() time.Time
-	newExtractor ExtractorFactory
-	noise        *NoiseFilter
-	maxPerSess   int
-	reminders    reminders.SyncEngine
+	store          *store.Store
+	wechat         WeChatBackend
+	config         ConfigProvider
+	secrets        APIKeyProvider
+	events         EventSink
+	logger         *slog.Logger
+	now            func() time.Time
+	newExtractor   ExtractorFactory
+	noise          *NoiseFilter
+	maxPerSess     int
+	sessionWorkers int
+	reminders      reminders.SyncEngine
 
 	mu           sync.Mutex
 	running      bool
@@ -196,21 +199,29 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 	if maxPerSess <= 0 {
 		maxPerSess = 200
 	}
+	sessionWorkers := opts.SessionWorkers
+	if sessionWorkers <= 0 {
+		sessionWorkers = 3
+	}
+	if sessionWorkers > 16 {
+		sessionWorkers = 16
+	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Orchestrator{
-		store:        opts.Store,
-		wechat:       opts.WeChat,
-		config:       opts.Config,
-		secrets:      opts.Secrets,
-		events:       opts.Events,
-		logger:       logger,
-		now:          nowFn,
-		newExtractor: factory,
-		noise:        noise,
-		maxPerSess:   maxPerSess,
-		reminders:    opts.Reminders,
-		rootCtx:      rootCtx,
-		rootCancel:   rootCancel,
+		store:          opts.Store,
+		wechat:         opts.WeChat,
+		config:         opts.Config,
+		secrets:        opts.Secrets,
+		events:         opts.Events,
+		logger:         logger,
+		now:            nowFn,
+		newExtractor:   factory,
+		noise:          noise,
+		maxPerSess:     maxPerSess,
+		sessionWorkers: sessionWorkers,
+		reminders:      opts.Reminders,
+		rootCtx:        rootCtx,
+		rootCancel:     rootCancel,
 	}, nil
 }
 
@@ -577,6 +588,8 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	openTitles := make([]string, 0, len(allTasks))
 	doneTitles := make([]string, 0)
 	existingCandidates := map[dedupScopeKey][]DedupCandidate{}
+	openTasksByTalker := map[string][]llm.OpenTaskRef{}
+	openTaskIDsByTalker := map[string]map[string]struct{}{}
 	for _, t := range allTasks {
 		if strings.TrimSpace(t.Title) == "" {
 			continue
@@ -592,6 +605,19 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 				Title:        t.Title,
 				DeadlineDate: t.DeadlineDate,
 			})
+			if t.Status != "done" {
+				talkerKey := strings.TrimSpace(t.SourceTalker)
+				if t.Status == "todo" {
+					if ids := openTaskIDsByTalker[talkerKey]; ids == nil {
+						openTaskIDsByTalker[talkerKey] = map[string]struct{}{t.ID: {}}
+					} else {
+						ids[t.ID] = struct{}{}
+					}
+				}
+				if len(openTasksByTalker[talkerKey]) < 8 {
+					openTasksByTalker[talkerKey] = append(openTasksByTalker[talkerKey], openTaskRefFromTask(t))
+				}
+			}
 		}
 	}
 
@@ -599,6 +625,9 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	workers := cfg.EffectiveConcurrency()
 	if workers < 1 {
 		workers = 1
+	}
+	if workers > o.sessionWorkers {
+		workers = o.sessionWorkers
 	}
 	if workers > len(sessions) && len(sessions) > 0 {
 		workers = len(sessions)
@@ -672,9 +701,16 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		go func() {
 			defer wg.Done()
 			for sess := range jobs {
+				talkerKey := strings.TrimSpace(sess.Username)
+				sessionOpenTasks := append([]llm.OpenTaskRef(nil), openTasksByTalker[talkerKey]...)
+				sessionOpenTaskIDs := make(map[string]struct{}, len(openTaskIDsByTalker[talkerKey]))
+				for id := range openTaskIDsByTalker[talkerKey] {
+					sessionOpenTaskIDs[id] = struct{}{}
+				}
 				out := o.processSession(
-					ctx, acc.Wxid, sess, req.Mode, floorTS, now, cfg,
-					openTitles, doneTitles, existingCandidates, getExtractor, o.maxPerSess, &imageBudget,
+					ctx, acc.Wxid, acc.AccountDir, sess, req.Mode, floorTS, now, cfg,
+					openTitles, doneTitles, existingCandidates, sessionOpenTasks, sessionOpenTaskIDs,
+					getExtractor, o.maxPerSess, &imageBudget,
 				)
 				resMu.Lock()
 				res.SessionsScanned++
@@ -873,6 +909,7 @@ func messagePosition(msgs []wechat.Message) (maxSeq, maxTS int64) {
 func (o *Orchestrator) processSession(
 	ctx context.Context,
 	account string,
+	accountDir string,
 	sess wechat.Session,
 	mode string,
 	floorTS int64,
@@ -880,6 +917,8 @@ func (o *Orchestrator) processSession(
 	cfg config.Config,
 	openTitles, doneTitles []string,
 	existing map[dedupScopeKey][]DedupCandidate,
+	sessionOpenTasks []llm.OpenTaskRef,
+	openTaskIDs map[string]struct{},
 	getExtractor func() (TaskExtractor, error),
 	maxMessages int,
 	imageBudget *atomic.Int64,
@@ -899,6 +938,12 @@ func (o *Orchestrator) processSession(
 	if err != nil {
 		out.failed = true
 		out.errMsg = "load watermark failed"
+		return out
+	}
+	// Watermark pre-skip: in incremental mode a session whose newest known
+	// message is strictly older than its saved watermark cannot have fresh
+	// messages. Strict '<' preserves same-second higher-seq messages.
+	if mode != "rescan" && wm != nil && wm.LastTS > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < wm.LastTS {
 		return out
 	}
 
@@ -1034,6 +1079,12 @@ func (o *Orchestrator) processSession(
 				return false
 			}
 			localCandidates = append(localCandidates, DedupCandidate{Title: created.Title, DeadlineDate: created.DeadlineDate})
+			if openTaskIDs != nil {
+				openTaskIDs[created.ID] = struct{}{}
+			}
+			if len(sessionOpenTasks) < 8 {
+				sessionOpenTasks = append(sessionOpenTasks, openTaskRefFromTask(created))
+			}
 			out.tasks++
 			EnrichTask(&created, now)
 			out.created = append(out.created, created)
@@ -1171,6 +1222,43 @@ func (o *Orchestrator) processSession(
 			actionableIdx[ai] = len(fresh) - 1
 		}
 	}
+	// Bounded read-only attachment text extraction (DOCX/XLSX/text PDF):
+	// at most 3 attachments per session sync; errors are non-fatal and keep the
+	// original "[文件] <name>" line intact.
+	if cfg.AttachmentExtractEnabled && strings.TrimSpace(accountDir) != "" {
+		used := 0
+		for i := range filtered.Actionable {
+			if used >= maxAttachmentsPerSession {
+				break
+			}
+			m := &filtered.Actionable[i]
+			if m.Type != 49 || m.AppMsgType != 6 || m.Attachment == nil {
+				continue
+			}
+			fileName := strings.TrimSpace(m.Attachment.FileName)
+			if fileName == "" {
+				continue
+			}
+			used++
+			path, lerr := wechat.LocateAttachmentFile(accountDir, fileName, m.Time)
+			if lerr != nil {
+				o.logger.Debug("attachment locate skipped", "error", sanitizeSyncError(lerr))
+				continue
+			}
+			snippet, eerr := wechat.ExtractAttachmentText(path, attachmentDigestMaxRunes)
+			if eerr != nil {
+				o.logger.Debug("attachment extract skipped", "error", sanitizeSyncError(eerr))
+				continue
+			}
+			snippet = strings.TrimSpace(snippet)
+			if snippet == "" {
+				continue
+			}
+			safeName := redact.Scrub(fileName)
+			m.Content = strings.TrimSpace(m.Content) + " [附件正文摘要（" + safeName + "）：" + snippet + "]"
+		}
+	}
+
 	batches := chunkDigestBatches(sessionName, sess.IsGroup, filtered.Actionable)
 	// Process in digest-sized chronological batches so no actionable message is
 	// silently dropped by digest line/rune clipping before the watermark moves.
@@ -1205,10 +1293,15 @@ func (o *Orchestrator) processSession(
 			return out
 		}
 		out.llmCalls++
-		suggestions, err := ex.ExtractTasks(ctx, llm.ExtractRequest{
+		openSnapshot := append([]llm.OpenTaskRef(nil), sessionOpenTasks...)
+		if len(openSnapshot) > 8 {
+			openSnapshot = openSnapshot[:8]
+		}
+		resp, err := extractWithUpdates(ctx, ex, llm.ExtractRequest{
 			Digest:             digest,
 			ExistingOpenTitles: openTitles,
 			DoneTitles:         doneTitles,
+			SessionOpenTasks:   openSnapshot,
 			Now:                now,
 			Strictness:         cfg.ExtractStrictness,
 		})
@@ -1218,8 +1311,13 @@ func (o *Orchestrator) processSession(
 			out.errMsg = "LLM extraction failed: " + sanitizeSyncError(err)
 			return out
 		}
-		if !processSuggestions(suggestions, batchMaxSeq, batchMaxTS) {
+		if !processSuggestions(resp.Tasks, batchMaxSeq, batchMaxTS) {
 			return out
+		}
+		if len(resp.Updates) > 0 {
+			if !o.applyTaskUpdates(ctx, talker, resp.Updates, openTaskIDs, sessionOpenTasks, now, &out) {
+				return out
+			}
 		}
 	}
 
@@ -1228,6 +1326,168 @@ func (o *Orchestrator) processSession(
 	// any trailing noise) as one atomic per-session decision.
 	advanceTo(maxSeq, maxTS)
 	return out
+}
+
+const (
+	maxAttachmentsPerSession = 3
+	attachmentDigestMaxRunes = 500
+)
+
+func previewRunes(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+func openTaskRefFromTask(t store.Task) llm.OpenTaskRef {
+	return llm.OpenTaskRef{
+		ID:            t.ID,
+		Title:         strings.TrimSpace(t.Title),
+		DetailPreview: previewRunes(t.Detail, 120),
+		Deadline:      strings.TrimSpace(t.Deadline),
+	}
+}
+
+// extractWithUpdates uses the context-aware extractor method when available,
+// falling back to the legacy ExtractTasks method for older implementations.
+func extractWithUpdates(ctx context.Context, ex TaskExtractor, req llm.ExtractRequest) (llm.ExtractResponse, error) {
+	switch e := ex.(type) {
+	case interface {
+		ExtractTasksWithUpdates(context.Context, llm.ExtractRequest) (llm.ExtractResponse, error)
+	}:
+		return e.ExtractTasksWithUpdates(ctx, req)
+	case interface {
+		ExtractWithUpdates(context.Context, llm.ExtractRequest) (llm.ExtractResponse, error)
+	}:
+		return e.ExtractWithUpdates(ctx, req)
+	case interface {
+		Extract(context.Context, llm.ExtractRequest) (llm.ExtractResponse, error)
+	}:
+		return e.Extract(ctx, req)
+	}
+	tasks, err := ex.ExtractTasks(ctx, req)
+	if err != nil {
+		return llm.ExtractResponse{}, err
+	}
+	return llm.ExtractResponse{Tasks: tasks}, nil
+}
+
+var errSkipTaskUpdate = errors.New("pipeline: skip task update")
+
+func normalizeUpdatePriority(raw string) string {
+	switch strings.ToLower(strings.TrimSpace(raw)) {
+	case "high", "urgent":
+		return "high"
+	case "low":
+		return "low"
+	case "normal", "medium", "med":
+		return "normal"
+	default:
+		return ""
+	}
+}
+
+// applyTaskUpdates safely appends LLM-provided updates to same-session open
+// todos. Unknown/cross-session/done task IDs are ignored; detail text is
+// scrubbed and capped; status is never downgraded and tasks are never deleted.
+func (o *Orchestrator) applyTaskUpdates(
+	ctx context.Context,
+	talker string,
+	updates []llm.TaskUpdate,
+	openTaskIDs map[string]struct{},
+	sessionOpenTasks []llm.OpenTaskRef,
+	now time.Time,
+	out *sessionOutcome,
+) bool {
+	for _, upd := range updates {
+		id := strings.TrimSpace(upd.TaskID)
+		if id == "" {
+			continue
+		}
+		if _, ok := openTaskIDs[id]; !ok {
+			continue
+		}
+		appendDetail := previewRunes(redact.Scrub(strings.TrimSpace(upd.AppendDetail)), 500)
+		deadline := previewRunes(strings.TrimSpace(upd.Deadline), 80)
+		priority := normalizeUpdatePriority(upd.Priority)
+		if appendDetail == "" && deadline == "" && priority == "" {
+			continue
+		}
+		var changed bool
+		updated, err := o.store.UpdateTaskWith(ctx, id, func(task *store.Task) error {
+			changed = false
+			if strings.TrimSpace(task.SourceTalker) != talker || task.Status != "todo" {
+				return errSkipTaskUpdate
+			}
+			if appendDetail != "" && !strings.Contains(task.Detail, appendDetail) {
+				if strings.TrimSpace(task.Detail) == "" {
+					task.Detail = appendDetail
+				} else {
+					task.Detail = task.Detail + "\n" + appendDetail
+				}
+				changed = true
+			}
+			if deadline != "" {
+				created := time.Time{}
+				if task.CreatedAt > 0 {
+					created = time.Unix(task.CreatedAt, 0).In(now.Location())
+				}
+				lt := ParseLeadTime(deadline, task.Title, task.Detail, created, now)
+				if lt.HasDeadline {
+					if task.Deadline != deadline ||
+						task.DeadlineAt != lt.DeadlineAt ||
+						task.DeadlineDate != lt.DeadlineDate ||
+						task.DeadlineTime != lt.DeadlineTime ||
+						task.LeadDays != lt.LeadDays ||
+						task.LeadCategory != lt.LeadCategory ||
+						task.EarlyStartDate != lt.EarlyStartDate {
+						changed = true
+					}
+					task.Deadline = deadline
+					task.DeadlineAt = lt.DeadlineAt
+					task.DeadlineDate = lt.DeadlineDate
+					task.DeadlineTime = lt.DeadlineTime
+					task.LeadDays = lt.LeadDays
+					task.LeadCategory = lt.LeadCategory
+					task.EarlyStartDate = lt.EarlyStartDate
+					if task.DedupHash != "" {
+						task.DedupHash = DedupHash(task.SourceAccount, task.SourceTalker, strings.TrimSpace(task.Title), task.DeadlineDate)
+					}
+				}
+			}
+			if priority != "" && task.Priority != priority {
+				task.Priority = priority
+				changed = true
+			}
+			if !changed {
+				return errSkipTaskUpdate
+			}
+			return nil
+		})
+		if err != nil {
+			if errors.Is(err, errSkipTaskUpdate) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDuplicateTask) {
+				continue
+			}
+			out.failed = true
+			out.errMsg = "update task failed"
+			return false
+		}
+		for i := range sessionOpenTasks {
+			if sessionOpenTasks[i].ID == updated.ID {
+				sessionOpenTasks[i].DetailPreview = previewRunes(updated.Detail, 120)
+				sessionOpenTasks[i].Deadline = strings.TrimSpace(updated.Deadline)
+			}
+		}
+		EnrichTask(&updated, now)
+		o.publish("task.changed", map[string]any{"action": "updated", "task": updated})
+	}
+	return true
 }
 
 func normalizeSuggestionPriority(p string) string {

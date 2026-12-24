@@ -220,7 +220,7 @@ func TestToolsListSchemas(t *testing.T) {
 		if !ok {
 			t.Fatalf("response %d tools is not an array: %v", i, result)
 		}
-		wantNames := []string{"todo_list", "todo_add", "todo_complete", "todo_sync_now", "wechat_status", "core_health", "todo_context", "todo_digest"}
+		wantNames := []string{"todo_list", "todo_add", "todo_complete", "todo_sync_now", "wechat_status", "core_health", "todo_context", "todo_digest", "chat_search", "chat_history", "contact_query"}
 		if len(tools) != len(wantNames) {
 			t.Fatalf("got %d tools, want %d", len(tools), len(wantNames))
 		}
@@ -327,6 +327,48 @@ func TestToolsListSchemas(t *testing.T) {
 				}
 				if annotations["readOnlyHint"] != true {
 					t.Fatalf("todo_digest readOnlyHint = %v", annotations["readOnlyHint"])
+				}
+			case "chat_search":
+				for _, field := range []string{"q", "talker", "sender", "start", "end", "limit"} {
+					if _, ok := props[field]; !ok {
+						t.Fatalf("chat_search missing property %s", field)
+					}
+				}
+				if _, hasRequired := schema["required"]; hasRequired {
+					t.Fatalf("chat_search should have no required properties: %v", schema["required"])
+				}
+				if annotations["readOnlyHint"] != true || annotations["destructiveHint"] != false {
+					t.Fatalf("chat_search annotations = %v", annotations)
+				}
+				if desc, _ := tool["description"].(string); !strings.Contains(desc, "chat_history") || !strings.Contains(desc, "2-step") {
+					t.Fatalf("chat_search description missing 2-step workflow guidance: %q", desc)
+				}
+			case "chat_history":
+				required, _ := schema["required"].([]any)
+				if len(required) != 1 || required[0] != "talker" {
+					t.Fatalf("chat_history required = %v, want [talker]", schema["required"])
+				}
+				for _, field := range []string{"talker", "anchor_seq", "before", "after", "start", "end", "limit"} {
+					if _, ok := props[field]; !ok {
+						t.Fatalf("chat_history missing property %s", field)
+					}
+				}
+				if annotations["readOnlyHint"] != true {
+					t.Fatalf("chat_history readOnlyHint = %v", annotations["readOnlyHint"])
+				}
+			case "contact_query":
+				for _, field := range []string{"q", "type", "limit", "include_members"} {
+					if _, ok := props[field]; !ok {
+						t.Fatalf("contact_query missing property %s", field)
+					}
+				}
+				typeProp := props["type"].(map[string]any)
+				enumValues, _ := typeProp["enum"].([]any)
+				if len(enumValues) != 3 || enumValues[0] != "all" || enumValues[1] != "contact" || enumValues[2] != "group" {
+					t.Fatalf("contact_query type enum = %v", typeProp["enum"])
+				}
+				if annotations["readOnlyHint"] != true {
+					t.Fatalf("contact_query readOnlyHint = %v", annotations["readOnlyHint"])
 				}
 			}
 		}

@@ -259,6 +259,156 @@ func toolDefinitions() []map[string]any {
 				"openWorldHint":   false,
 			},
 		},
+		{
+			"name":        "chat_search",
+			"description": "Search local read-only WeChat chat messages by keyword, talker, sender or time range. Recommended 2-step workflow: first call chat_search to locate matching messages (note the returned talker and seq/time), then call chat_history with that talker and anchor_seq to read surrounding context. Read-only: never sends messages or modifies WeChat; secrets are scrubbed before returning.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"q": map[string]any{
+						"type":        "string",
+						"description": "Case-insensitive keyword to search in message content, quotes, cards and attachment names (max 128 characters).",
+						"maxLength":   128,
+					},
+					"talker": map[string]any{
+						"type":        "string",
+						"description": "Optional comma-separated list of up to 5 talker wxids or display/group names to restrict the search.",
+						"maxLength":   512,
+					},
+					"sender": map[string]any{
+						"type":        "string",
+						"description": "Optional sender filter: raw wxid or resolved display name.",
+						"maxLength":   256,
+					},
+					"start": map[string]any{
+						"type":        "string",
+						"description": "Optional range start: unix seconds, YYYY-MM-DD, YYYY-MM-DD/HH:MM, or RFC3339.",
+						"maxLength":   64,
+					},
+					"end": map[string]any{
+						"type":        "string",
+						"description": "Optional range end: unix seconds, YYYY-MM-DD, YYYY-MM-DD/HH:MM, or RFC3339 (date-only includes 23:59:59 local time).",
+						"maxLength":   64,
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum number of newest matching messages to return (1..100).",
+						"minimum":     1,
+						"maximum":     100,
+						"default":     30,
+					},
+				},
+				"additionalProperties": false,
+			},
+			"annotations": map[string]any{
+				"title":           "Search chat messages",
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+		},
+		{
+			"name":        "chat_history",
+			"description": "Read chronological chat history for one WeChat conversation from the local read-only decrypted database copies. Use this after chat_search to inspect context around a matched message: pass talker plus anchor_seq with before/after, or pass start/end with limit for a time window. Read-only; secrets are scrubbed before returning.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"talker": map[string]any{
+						"type":        "string",
+						"description": "Conversation wxid or display/group name (required).",
+						"minLength":   1,
+						"maxLength":   256,
+					},
+					"anchor_seq": map[string]any{
+						"type":        "integer",
+						"description": "Optional anchor message sort_seq around which to read context (typically a seq returned by chat_search).",
+						"minimum":     0,
+						"maximum":     9007199254740991,
+					},
+					"before": map[string]any{
+						"type":        "integer",
+						"description": "Messages included before the anchor (0..30, default 8).",
+						"minimum":     0,
+						"maximum":     30,
+						"default":     8,
+					},
+					"after": map[string]any{
+						"type":        "integer",
+						"description": "Messages included after the anchor (0..30, default 8).",
+						"minimum":     0,
+						"maximum":     30,
+						"default":     8,
+					},
+					"start": map[string]any{
+						"type":        "string",
+						"description": "Optional range start: unix seconds, YYYY-MM-DD, YYYY-MM-DD/HH:MM, or RFC3339.",
+						"maxLength":   64,
+					},
+					"end": map[string]any{
+						"type":        "string",
+						"description": "Optional range end: unix seconds, YYYY-MM-DD, YYYY-MM-DD/HH:MM, or RFC3339.",
+						"maxLength":   64,
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum messages for time-window history (1..100, default 40).",
+						"minimum":     1,
+						"maximum":     100,
+						"default":     40,
+					},
+				},
+				"required":             []string{"talker"},
+				"additionalProperties": false,
+			},
+			"annotations": map[string]any{
+				"title":           "Chat history",
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+		},
+		{
+			"name":        "contact_query",
+			"description": "Query local WeChat contacts and groups by name/remark, optionally resolving group members (contact remark > chat_room ext_buffer display name > nickname > stranger > raw wxid). Read-only; secrets are scrubbed before returning.",
+			"inputSchema": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"q": map[string]any{
+						"type":        "string",
+						"description": "Optional case-insensitive keyword matched against wxid, display name, remark and nickname.",
+						"maxLength":   256,
+					},
+					"type": map[string]any{
+						"type":        "string",
+						"enum":        []string{"all", "contact", "group"},
+						"default":     "all",
+						"description": "Filter contacts, groups or both.",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"description": "Maximum contacts to return (1..100, default 30).",
+						"minimum":     1,
+						"maximum":     100,
+						"default":     30,
+					},
+					"include_members": map[string]any{
+						"type":        "boolean",
+						"description": "When true, include resolved members for group entries.",
+						"default":     false,
+					},
+				},
+				"additionalProperties": false,
+			},
+			"annotations": map[string]any{
+				"title":           "Query contacts",
+				"readOnlyHint":    true,
+				"destructiveHint": false,
+				"idempotentHint":  true,
+				"openWorldHint":   false,
+			},
+		},
 	}
 }
 
@@ -305,6 +455,12 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 		return s.toolTodoContext(ctx, rawArgs)
 	case "todo_digest":
 		return s.toolTodoDigest(ctx, rawArgs)
+	case "chat_search":
+		return s.toolChatSearch(ctx, rawArgs)
+	case "chat_history":
+		return s.toolChatHistory(ctx, rawArgs)
+	case "contact_query":
+		return s.toolContactQuery(ctx, rawArgs)
 	default:
 		return nil, invalidParams(fmt.Sprintf("Unknown tool: %s", name))
 	}
@@ -537,6 +693,151 @@ func (s *Server) toolTodoDigest(ctx context.Context, rawArgs json.RawMessage) (a
 	return toolSuccessJSON(json.RawMessage(encoded)), nil
 }
 
+func (s *Server) toolChatSearch(ctx context.Context, rawArgs json.RawMessage) (any, *RPCError) {
+	args, rpcErr := decodeArgs(rawArgs, "q", "talker", "sender", "start", "end", "limit")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	query := url.Values{}
+	for _, spec := range []struct {
+		name     string
+		maxRunes int
+	}{
+		{"q", 128},
+		{"talker", 512},
+		{"sender", 256},
+		{"start", 64},
+		{"end", 64},
+	} {
+		value, present, err := argString(args, spec.name, false, spec.maxRunes)
+		if err != nil {
+			return nil, err
+		}
+		if present && strings.TrimSpace(value) != "" {
+			query.Set(spec.name, value)
+		}
+	}
+	limit, rpcErr := argInt(args, "limit", false, 1, 100)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if limit != nil {
+		query.Set("limit", strconv.FormatInt(*limit, 10))
+	}
+	raw, err := s.core.DoJSON(ctx, http.MethodGet, "/v1/chat/search", query, nil, 0)
+	if err != nil {
+		return s.toolError(err), nil
+	}
+	return toolSuccessJSON(raw), nil
+}
+
+func (s *Server) toolChatHistory(ctx context.Context, rawArgs json.RawMessage) (any, *RPCError) {
+	args, rpcErr := decodeArgs(rawArgs, "talker", "anchor_seq", "before", "after", "start", "end", "limit")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	talker, _, rpcErr := argString(args, "talker", true, 256)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	talker = strings.TrimSpace(talker)
+	if talker == "" {
+		return nil, invalidParams(`argument "talker" must not be empty`)
+	}
+	query := url.Values{}
+	query.Set("talker", talker)
+	anchor, rpcErr := argInt(args, "anchor_seq", false, 0, 9007199254740991)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if anchor != nil {
+		query.Set("anchor_seq", strconv.FormatInt(*anchor, 10))
+	}
+	for _, spec := range []struct {
+		name     string
+		maxRunes int
+	}{
+		{"start", 64},
+		{"end", 64},
+	} {
+		value, present, err := argString(args, spec.name, false, spec.maxRunes)
+		if err != nil {
+			return nil, err
+		}
+		if present && strings.TrimSpace(value) != "" {
+			query.Set(spec.name, value)
+		}
+	}
+	for _, name := range []string{"before", "after"} {
+		value, rpcErr := argInt(args, name, false, 0, 30)
+		if rpcErr != nil {
+			return nil, rpcErr
+		}
+		if value != nil {
+			query.Set(name, strconv.FormatInt(*value, 10))
+		}
+	}
+	limit, rpcErr := argInt(args, "limit", false, 1, 100)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if limit != nil {
+		query.Set("limit", strconv.FormatInt(*limit, 10))
+	}
+	raw, err := s.core.DoJSON(ctx, http.MethodGet, "/v1/chat/history", query, nil, 0)
+	if err != nil {
+		return s.toolError(err), nil
+	}
+	return toolSuccessJSON(raw), nil
+}
+
+func (s *Server) toolContactQuery(ctx context.Context, rawArgs json.RawMessage) (any, *RPCError) {
+	args, rpcErr := decodeArgs(rawArgs, "q", "type", "limit", "include_members")
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	query := url.Values{}
+	q, present, rpcErr := argString(args, "q", false, 256)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if present && strings.TrimSpace(q) != "" {
+		query.Set("q", q)
+	}
+	kind, present, rpcErr := argString(args, "type", false, 16)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if present {
+		kind = strings.ToLower(strings.TrimSpace(kind))
+		switch kind {
+		case "all", "contact", "group":
+			query.Set("type", kind)
+		default:
+			return nil, invalidParams(`argument "type" must be "all", "contact" or "group"`)
+		}
+	}
+	limit, rpcErr := argInt(args, "limit", false, 1, 100)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if limit != nil {
+		query.Set("limit", strconv.FormatInt(*limit, 10))
+	}
+	includeMembers, rpcErr := argBool(args, "include_members", false)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if includeMembers != nil {
+		query.Set("include_members", strconv.FormatBool(*includeMembers))
+	}
+	raw, err := s.core.DoJSON(ctx, http.MethodGet, "/v1/chat/contacts", query, nil, 0)
+	if err != nil {
+		return s.toolError(err), nil
+	}
+	return toolSuccessJSON(raw), nil
+}
+
 // ---- argument parsing helpers ----
 
 func decodeArgs(raw json.RawMessage, allowed ...string) (map[string]json.RawMessage, *RPCError) {
@@ -627,6 +928,27 @@ func argInt(args map[string]json.RawMessage, name string, required bool, min, ma
 		return nil, invalidParams(fmt.Sprintf("argument %q must be between %d and %d", name, min, max))
 	}
 	return &parsed, nil
+}
+
+func argBool(args map[string]json.RawMessage, name string, required bool) (*bool, *RPCError) {
+	raw, ok := args[name]
+	if !ok {
+		if required {
+			return nil, invalidParams(fmt.Sprintf("missing required argument %q", name))
+		}
+		return nil, nil
+	}
+	if isJSONNull(raw) {
+		if required {
+			return nil, invalidParams(fmt.Sprintf("argument %q is required and must be a boolean", name))
+		}
+		return nil, nil
+	}
+	var value bool
+	if err := json.Unmarshal(raw, &value); err != nil {
+		return nil, invalidParams(fmt.Sprintf("argument %q must be a boolean", name))
+	}
+	return &value, nil
 }
 
 // ---- result helpers ----

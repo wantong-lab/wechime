@@ -121,8 +121,8 @@ func TestMainBinaryStdio(t *testing.T) {
 			t.Fatalf("protocolVersion = %v", initResult["protocolVersion"])
 		}
 		toolsList := responses[1]["result"].(map[string]any)["tools"].([]any)
-		if len(toolsList) != 8 {
-			t.Fatalf("tools/list returned %d tools, want 8", len(toolsList))
+		if len(toolsList) != 11 {
+			t.Fatalf("tools/list returned %d tools, want 11", len(toolsList))
 		}
 		health := expectToolResult(t, responses[2])
 		if health.IsError || health.Structured["status"] != "ok" {

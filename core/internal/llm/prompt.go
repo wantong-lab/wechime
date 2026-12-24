@@ -22,9 +22,14 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 - priority 只能是 high / normal / low。
 - 只输出 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。
 
+精准度规则：
+1. 同事件合并：同一会话中围绕同一件事/同一交付物的多个步骤（如“看报告→测绕过→做优化”），合并为 1 条待办，把具体步骤写进 detail，不要拆成多条碎片待办。
+2. 已有待办追加更新：如果新消息是「本会话已有未完成待办」的补充材料/进展/临时凭证/新截止时间，放入 updates（填写对应 task_id 与 append_detail），不要重复新建一条待办。
+3. 优先级克制准则：只有当天截止、紧急生产故障、限时协助或明确高紧迫度事项才标 high；常规月底/抽空跟进/一般回复统一标 normal；可选活动标 low。
+
 输出格式：
-{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal"}]}
-若没有真实待办，返回 {"tasks":[]}。`
+{"tasks":[{"title":"简洁明确标题","detail":"补充关键人物/时间/地点/事项","deadline":"","priority":"normal"}],"updates":[{"task_id":"已有待办ID","append_detail":"补充关键进展/参数/新截止时间","deadline":"","priority":""}]}
+若没有新建待办，tasks 返回 []；若没有追加更新，updates 返回 []。只输出 JSON。`
 
 // Extract-strictness prompt guidance appended to SystemPrompt for non-default
 // modes. Balanced keeps the existing baseline prompt unchanged.
@@ -68,15 +73,55 @@ func BuildUserPrompt(req ExtractRequest) string {
 	}
 	open := formatTitleBlock(req.ExistingOpenTitles, 30)
 	done := formatTitleBlock(req.DoneTitles, 25)
+	sessionOpen := formatOpenTasks(req.SessionOpenTasks, 8)
 	digest := strings.TrimSpace(req.Digest)
 	const maxDigestRunes = 6000
 	if r := []rune(digest); len(r) > maxDigestRunes {
 		digest = string(r[len(r)-maxDigestRunes:])
 	}
 	return fmt.Sprintf(
-		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\"}]}。没有真实事项时返回 {\"tasks\":[]}。",
-		now.Format("2006-01-02 15:04"), open, done, digest,
+		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\"}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\"}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
+		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digest,
 	)
+}
+
+// formatOpenTasks renders up to limit same-session open tasks with their IDs
+// so the model can target updates precisely.
+func formatOpenTasks(tasks []OpenTaskRef, limit int) string {
+	if len(tasks) == 0 || limit <= 0 {
+		return "（无）"
+	}
+	seen := make(map[string]struct{}, len(tasks))
+	lines := make([]string, 0, limit)
+	for _, task := range tasks {
+		id := strings.TrimSpace(task.ID)
+		title := strings.Join(strings.Fields(task.Title), " ")
+		if id == "" || title == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		line := "- [task_id: " + id + "] " + title
+		if deadline := strings.TrimSpace(task.Deadline); deadline != "" {
+			line += " | 截止: " + deadline
+		}
+		if preview := strings.Join(strings.Fields(task.DetailPreview), " "); preview != "" {
+			if r := []rune(preview); len(r) > 120 {
+				preview = string(r[:120]) + "…"
+			}
+			line += " | 详情: " + preview
+		}
+		lines = append(lines, line)
+		if len(lines) >= limit {
+			break
+		}
+	}
+	if len(lines) == 0 {
+		return "（无）"
+	}
+	return strings.Join(lines, "\n")
 }
 
 // BuildImageUserPrompt renders the per-image multimodal extraction prompt.

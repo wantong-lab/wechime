@@ -44,6 +44,20 @@ type Contact struct {
 	NickName string
 }
 
+// ChatRoomRow is a synthetic chat_room row with a raw ext_buffer payload.
+type ChatRoomRow struct {
+	Username  string
+	Owner     string
+	ExtBuffer []byte
+}
+
+// StrangerRow is a synthetic stranger row.
+type StrangerRow struct {
+	Username string
+	Remark   string
+	NickName string
+}
+
 // SessionRow is a synthetic SessionTable row.
 type SessionRow struct {
 	Username      string
@@ -78,14 +92,19 @@ type SyntheticAccountOptions struct {
 	FolderSuffix       string
 	KeyHex             string // optional fixed key for all DBs
 	Contacts           []Contact
+	ChatRooms          []ChatRoomRow
+	Strangers          []StrangerRow
 	Sessions           []SessionRow
 	Messages           []MessageRow
 	Shard              int // message shard for Messages (default 4)
 	ExtraMessageShards map[int][]MessageRow
-	ContactVariant     string // default | user_name | username_nickname
-	SkipContactDB      bool
-	SkipSessionDB      bool
-	IncludeNoiseDBs    bool // default true if using zero value? set explicitly true in helper
+	// ShardTimestamps optionally populates each message shard's TimeStamp table
+	// with one row. Shards absent from the map keep no TimeStamp table.
+	ShardTimestamps map[int]int64
+	ContactVariant  string // default | user_name | username_nickname
+	SkipContactDB   bool
+	SkipSessionDB   bool
+	IncludeNoiseDBs bool // default true if using zero value? set explicitly true in helper
 
 	// WeChat 4.x/4.2.x attribution and key-derivation fixtures.
 	Name2IdWithSession   bool     // create Name2Id(user_name, is_session) with implicit rowid
@@ -258,7 +277,7 @@ func BuildSyntheticAccount(root string, opts SyntheticAccountOptions) (*Syntheti
 	// contact/contact.db
 	if !opts.SkipContactDB {
 		plain := filepath.Join(workDir, "contact.db")
-		if err := createContactDB(plain, opts.ContactVariant, contacts); err != nil {
+		if err := createContactDB(plain, opts.ContactVariant, contacts, opts.ChatRooms, opts.Strangers); err != nil {
 			return nil, err
 		}
 		if err := emit("contact/contact.db", plain); err != nil {
@@ -287,7 +306,12 @@ func BuildSyntheticAccount(root string, opts SyntheticAccountOptions) (*Syntheti
 			continue
 		}
 		plain := filepath.Join(workDir, fmt.Sprintf("message_%d.db", sh))
-		if err := createMessageDB(plain, rows, opts); err != nil {
+		var shardTS int64
+		hasShardTS := false
+		if opts.ShardTimestamps != nil {
+			shardTS, hasShardTS = opts.ShardTimestamps[sh]
+		}
+		if err := createMessageDB(plain, rows, opts, shardTS, hasShardTS); err != nil {
 			return nil, err
 		}
 		if err := emit(fmt.Sprintf("message/message_%d.db", sh), plain); err != nil {
@@ -361,7 +385,7 @@ func vacuumAndClose(db *sql.DB, path string) error {
 	return nil
 }
 
-func createContactDB(path, variant string, contacts []Contact) error {
+func createContactDB(path, variant string, contacts []Contact, rooms []ChatRoomRow, strangers []StrangerRow) error {
 	db, err := openPlainDB(path)
 	if err != nil {
 		return err
@@ -386,6 +410,32 @@ func createContactDB(path, variant string, contacts []Contact) error {
 		if _, err := db.Exec(insert, c.Username, c.Remark, c.NickName); err != nil {
 			db.Close()
 			return err
+		}
+	}
+	if rooms != nil {
+		if _, err := db.Exec(`CREATE TABLE chat_room (username TEXT, owner TEXT, ext_buffer BLOB)`); err != nil {
+			db.Close()
+			return err
+		}
+		for _, r := range rooms {
+			if _, err := db.Exec(`INSERT INTO chat_room(username, owner, ext_buffer) VALUES (?,?,?)`,
+				r.Username, r.Owner, r.ExtBuffer); err != nil {
+				db.Close()
+				return err
+			}
+		}
+	}
+	if strangers != nil {
+		if _, err := db.Exec(`CREATE TABLE stranger (username TEXT, remark TEXT, nick_name TEXT)`); err != nil {
+			db.Close()
+			return err
+		}
+		for _, st := range strangers {
+			if _, err := db.Exec(`INSERT INTO stranger(username, remark, nick_name) VALUES (?,?,?)`,
+				st.Username, st.Remark, st.NickName); err != nil {
+				db.Close()
+				return err
+			}
 		}
 	}
 	return vacuumAndClose(db, path)
@@ -430,10 +480,20 @@ func zstdCompress(s string) ([]byte, error) {
 	return enc.EncodeAll([]byte(s), nil), nil
 }
 
-func createMessageDB(path string, rows []MessageRow, opts SyntheticAccountOptions) error {
+func createMessageDB(path string, rows []MessageRow, opts SyntheticAccountOptions, shardTS int64, hasShardTS bool) error {
 	db, err := openPlainDB(path)
 	if err != nil {
 		return err
+	}
+	if hasShardTS {
+		if _, err := db.Exec(`CREATE TABLE TimeStamp (timestamp INTEGER)`); err != nil {
+			db.Close()
+			return err
+		}
+		if _, err := db.Exec(`INSERT INTO TimeStamp(timestamp) VALUES (?)`, shardTS); err != nil {
+			db.Close()
+			return err
+		}
 	}
 	if !opts.SkipName2Id {
 		name2idSchema := `CREATE TABLE Name2Id (user_name TEXT)`

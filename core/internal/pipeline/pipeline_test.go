@@ -321,6 +321,7 @@ type fakeBackend struct {
 	decryptErr   error
 	decryptCalls int
 	queries      map[string][]wechat.MessageQuery
+	accountDir   string
 }
 
 func newFakeBackend(sessions []wechat.Session, messages map[string][]wechat.Message) *fakeBackend {
@@ -328,7 +329,7 @@ func newFakeBackend(sessions []wechat.Session, messages map[string][]wechat.Mess
 }
 
 func (f *fakeBackend) ResolveAccount(wxid string) (*wechat.Account, error) {
-	return &wechat.Account{Wxid: "acct1", DBStorageDir: "/nonexistent"}, nil
+	return &wechat.Account{Wxid: "acct1", DBStorageDir: "/nonexistent", AccountDir: f.accountDir}, nil
 }
 
 func (f *fakeBackend) DecryptAccount(ctx context.Context, wxid string, opts wechat.DecryptOptions) (*wechat.DecryptReport, error) {

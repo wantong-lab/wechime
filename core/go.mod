@@ -3,6 +3,7 @@ module wx-todo-studio/core
 go 1.24.0
 
 require (
+	github.com/dslipak/pdf v0.0.2
 	github.com/ebitengine/purego v0.8.4
 	github.com/klauspost/compress v1.18.2
 	modernc.org/sqlite v1.44.3

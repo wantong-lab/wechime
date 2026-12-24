@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -62,16 +63,17 @@ type Session struct {
 
 // Message is one decoded WeChat message.
 type Message struct {
-	Talker  string `json:"talker"`
-	Seq     int64  `json:"seq"`
-	Time    int64  `json:"time"`
-	TimeISO string `json:"time_iso,omitempty"`
-	Type    int    `json:"type"`
-	Content string `json:"content"`
-	IsSelf  bool   `json:"is_self"`
-	Sender  string `json:"sender"`
-	Source  string `json:"source,omitempty"`
-	DB      string `json:"db,omitempty"`
+	Talker     string `json:"talker"`
+	Seq        int64  `json:"seq"`
+	Time       int64  `json:"time"`
+	TimeISO    string `json:"time_iso,omitempty"`
+	Type       int    `json:"type"`
+	Content    string `json:"content"`
+	IsSelf     bool   `json:"is_self"`
+	Sender     string `json:"sender"`
+	SenderName string `json:"sender_name,omitempty"`
+	Source     string `json:"source,omitempty"`
+	DB         string `json:"db,omitempty"`
 	// ImageID is the 32-hex WeChat image file ID for local_type == 3 messages.
 	ImageID string `json:"image_id,omitempty"`
 	// Compressed is true when Content was decoded from the zstd compress_content column.
@@ -106,6 +108,12 @@ type MessageQuery struct {
 type Reader struct {
 	Root     string
 	SelfWxid string
+
+	cacheMu     sync.RWMutex
+	cacheLoaded bool
+	contacts    map[string]contactEntry
+	strangers   map[string]contactEntry
+	roomMembers map[string]map[string]string
 }
 
 // NewReader creates a reader for a decrypted account directory.
@@ -116,9 +124,11 @@ func NewReader(accountRoot string) *Reader {
 var messageDBNameRe = regexp.MustCompile(`^message_(\d+)\.db$`)
 
 type messageDB struct {
-	rel   string
-	path  string
-	shard int
+	rel       string
+	path      string
+	shard     int
+	startTime int64
+	endTime   int64
 }
 
 func (r *Reader) messageDBs() []messageDB {
@@ -254,14 +264,30 @@ func FirstNonEmpty(vals ...string) string {
 	return ""
 }
 
-func (r *Reader) loadContacts(ctx context.Context) map[string]contactEntry {
-	out := map[string]contactEntry{}
-	path := filepath.Join(r.Root, "contact", "contact.db")
-	db, err := openReadOnly(path)
-	if err != nil {
-		return out
+// ensureCaches lazily loads contact.db metadata (contacts, strangers and
+// chat_room.ext_buffer member display names) once per Reader instance. Missing
+// tables, columns or the database itself degrade to empty caches.
+func (r *Reader) ensureCaches(ctx context.Context) {
+	r.cacheMu.Lock()
+	defer r.cacheMu.Unlock()
+	if r.cacheLoaded {
+		return
 	}
-	defer db.Close()
+	r.contacts = map[string]contactEntry{}
+	r.strangers = map[string]contactEntry{}
+	r.roomMembers = map[string]map[string]string{}
+	path := filepath.Join(r.Root, "contact", "contact.db")
+	if db, err := openReadOnly(path); err == nil {
+		r.contacts = loadContactTable(ctx, db)
+		r.strangers = loadStrangerTable(ctx, db)
+		r.roomMembers = loadChatRoomTable(ctx, db)
+		_ = db.Close()
+	}
+	r.cacheLoaded = true
+}
+
+func loadContactTable(ctx context.Context, db *sql.DB) map[string]contactEntry {
+	out := map[string]contactEntry{}
 	queries := []string{
 		"SELECT username, remark, nick_name FROM contact",
 		"SELECT user_name, remark, nick_name FROM contact",
@@ -298,6 +324,273 @@ func (r *Reader) loadContacts(ctx context.Context) map[string]contactEntry {
 		}
 	}
 	return out
+}
+
+func loadStrangerTable(ctx context.Context, db *sql.DB) map[string]contactEntry {
+	out := map[string]contactEntry{}
+	queries := []string{
+		"SELECT username, remark, nick_name FROM stranger",
+		"SELECT user_name, remark, nick_name FROM stranger",
+		"SELECT username, remark, nickname FROM stranger",
+	}
+	for _, q := range queries {
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var uname, remark, nick any
+			if err := rows.Scan(&uname, &remark, &nick); err != nil {
+				continue
+			}
+			u := strings.TrimSpace(asString(uname))
+			if u == "" {
+				continue
+			}
+			rem := strings.TrimSpace(asString(remark))
+			nk := strings.TrimSpace(asString(nick))
+			out[u] = contactEntry{
+				display:  FirstNonEmpty(rem, nk, u),
+				remark:   rem,
+				nickname: nk,
+			}
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			continue
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out
+}
+
+func loadChatRoomTable(ctx context.Context, db *sql.DB) map[string]map[string]string {
+	out := map[string]map[string]string{}
+	queries := []string{
+		"SELECT username, owner, ext_buffer FROM chat_room",
+		"SELECT user_name, owner, ext_buffer FROM chat_room",
+		"SELECT username, ext_buffer FROM chat_room",
+	}
+	for _, q := range queries {
+		rows, err := db.QueryContext(ctx, q)
+		if err != nil {
+			continue
+		}
+		hasOwner := strings.Contains(q, "owner")
+		for rows.Next() {
+			var uname, ext any
+			if hasOwner {
+				var owner any
+				if err := rows.Scan(&uname, &owner, &ext); err != nil {
+					continue
+				}
+			} else if err := rows.Scan(&uname, &ext); err != nil {
+				continue
+			}
+			u := strings.TrimSpace(asString(uname))
+			if u == "" {
+				continue
+			}
+			members := ParseRoomData(asBytes(ext))
+			if len(members) > 0 {
+				out[u] = members
+			}
+		}
+		_ = rows.Close()
+		if err := rows.Err(); err != nil {
+			continue
+		}
+		if len(out) > 0 {
+			break
+		}
+	}
+	return out
+}
+
+func (r *Reader) loadContacts(ctx context.Context) map[string]contactEntry {
+	r.ensureCaches(ctx)
+	r.cacheMu.RLock()
+	defer r.cacheMu.RUnlock()
+	return r.contacts
+}
+
+// ResolveGroupMemberName resolves the display name of a group participant in
+// deterministic priority order:
+//  1. contact.remark
+//  2. chat_room member displayName from ext_buffer
+//  3. contact.nick_name
+//  4. stranger.remark -> stranger.nick_name
+//  5. raw wxid
+//
+// Metadata is cached per Reader instance.
+func (r *Reader) ResolveGroupMemberName(ctx context.Context, chatroomID, memberWxid string) string {
+	member := strings.TrimSpace(memberWxid)
+	if member == "" {
+		return ""
+	}
+	room := strings.TrimSpace(chatroomID)
+	r.ensureCaches(ctx)
+	r.cacheMu.RLock()
+	defer r.cacheMu.RUnlock()
+	if ce, ok := r.contacts[member]; ok && ce.remark != "" {
+		return ce.remark
+	}
+	if room != "" {
+		if members, ok := r.roomMembers[room]; ok {
+			if name := strings.TrimSpace(members[member]); name != "" {
+				return name
+			}
+		}
+	}
+	if ce, ok := r.contacts[member]; ok && ce.nickname != "" {
+		return ce.nickname
+	}
+	if st, ok := r.strangers[member]; ok {
+		if st.remark != "" {
+			return st.remark
+		}
+		if st.nickname != "" {
+			return st.nickname
+		}
+	}
+	return member
+}
+
+// ResolveSenderDisplayName maps a raw sender id (or already-resolved display
+// name) to a human-readable name using group member priority in chatrooms and
+// contact remark/nickname in private chats.
+func (r *Reader) ResolveSenderDisplayName(ctx context.Context, talkerID, sender string) string {
+	sender = strings.TrimSpace(sender)
+	if sender == "" || sender == "我" {
+		return sender
+	}
+	if strings.HasSuffix(strings.TrimSpace(talkerID), "@chatroom") {
+		return r.ResolveGroupMemberName(ctx, talkerID, sender)
+	}
+	r.ensureCaches(ctx)
+	r.cacheMu.RLock()
+	defer r.cacheMu.RUnlock()
+	if ce, ok := r.contacts[sender]; ok {
+		if ce.display != "" {
+			return ce.display
+		}
+		if ce.remark != "" {
+			return ce.remark
+		}
+		if ce.nickname != "" {
+			return ce.nickname
+		}
+	}
+	if st, ok := r.strangers[sender]; ok {
+		if st.remark != "" {
+			return st.remark
+		}
+		if st.nickname != "" {
+			return st.nickname
+		}
+	}
+	return sender
+}
+
+type talkerDirEntry struct {
+	username string
+	display  string
+	remark   string
+	nickname string
+	isGroup  bool
+}
+
+func (r *Reader) talkerDirectory(ctx context.Context) []talkerDirEntry {
+	contacts := r.loadContacts(ctx)
+	byName := make(map[string]*talkerDirEntry, len(contacts))
+	for u, ce := range contacts {
+		byName[u] = &talkerDirEntry{
+			username: u,
+			display:  FirstNonEmpty(ce.display, u),
+			remark:   ce.remark,
+			nickname: ce.nickname,
+			isGroup:  strings.HasSuffix(u, "@chatroom"),
+		}
+	}
+	if sessions, err := r.ListSessions(ctx); err == nil {
+		for _, s := range sessions {
+			u := strings.TrimSpace(s.Username)
+			if u == "" {
+				continue
+			}
+			e := byName[u]
+			if e == nil {
+				e = &talkerDirEntry{username: u, display: u, isGroup: s.IsGroup}
+				byName[u] = e
+			}
+			if d := strings.TrimSpace(s.DisplayName); d != "" {
+				e.display = d
+			}
+			if e.remark == "" {
+				e.remark = strings.TrimSpace(s.Remark)
+			}
+			if e.nickname == "" {
+				e.nickname = strings.TrimSpace(s.Nickname)
+			}
+			if e.display == "" {
+				e.display = u
+			}
+			e.isGroup = e.isGroup || s.IsGroup
+		}
+	}
+	out := make([]talkerDirEntry, 0, len(byName))
+	for _, e := range byName {
+		out = append(out, *e)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].username < out[j].username })
+	return out
+}
+
+func resolveTalkerFromDir(dir []talkerDirEntry, token string) (id, name string, isGroup bool, matched bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", "", false, false
+	}
+	for _, e := range dir {
+		if e.username == token {
+			return e.username, e.display, e.isGroup, true
+		}
+	}
+	for _, e := range dir {
+		if strings.EqualFold(e.username, token) {
+			return e.username, e.display, e.isGroup, true
+		}
+	}
+	lower := strings.ToLower(token)
+	for _, e := range dir {
+		if strings.ToLower(e.display) == lower ||
+			strings.ToLower(e.remark) == lower ||
+			strings.ToLower(e.nickname) == lower {
+			return e.username, e.display, e.isGroup, true
+		}
+	}
+	return "", "", false, false
+}
+
+// ResolveTalker resolves an exact wxid or a display/remark/nickname to the
+// canonical talker wxid and display name. Unresolved tokens are returned
+// unchanged so direct wxid queries still work.
+func (r *Reader) ResolveTalker(ctx context.Context, token string) (id, name string, isGroup bool) {
+	token = strings.TrimSpace(token)
+	if token == "" {
+		return "", "", false
+	}
+	dir := r.talkerDirectory(ctx)
+	if id, name, isGroup, ok := resolveTalkerFromDir(dir, token); ok {
+		return id, name, isGroup
+	}
+	name = token
+	if ce, ok := r.loadContacts(ctx)[token]; ok && ce.display != "" {
+		name = ce.display
+	}
+	return token, name, strings.HasSuffix(token, "@chatroom")
 }
 
 // ListSessions lists sessions ordered by most recent activity. It primarily
@@ -516,10 +809,11 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 	if talkerID == "" {
 		return nil, ErrInvalidTalker
 	}
-	msgDBs := r.messageDBs()
-	if len(msgDBs) == 0 {
+	allDBs := r.messageDBs()
+	if len(allDBs) == 0 {
 		return nil, ErrNotDecrypted
 	}
+	msgDBs := filterMessageDBsByTimeRange(ctx, allDBs, q)
 	table := "Msg_" + md5Hex(talkerID)
 	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
 	out := []Message{}
@@ -558,6 +852,76 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 		}
 	}
 	return out, nil
+}
+
+func queryShardStartTime(ctx context.Context, path string) int64 {
+	db, err := openReadOnly(path)
+	if err != nil {
+		return 0
+	}
+	defer db.Close()
+	var raw any
+	if err := db.QueryRowContext(ctx, "SELECT timestamp FROM TimeStamp LIMIT 1").Scan(&raw); err != nil {
+		return 0
+	}
+	ts := asInt64(raw)
+	if ts < 0 {
+		return 0
+	}
+	return ts
+}
+
+// filterMessageDBsByTimeRange prunes message shards whose TimeStamp-derived
+// [StartTime, EndTime) window cannot overlap the requested create_time range.
+// Shards with an unknown StartTime (0) are always included for safety.
+func filterMessageDBsByTimeRange(ctx context.Context, dbs []messageDB, q MessageQuery) []messageDB {
+	if len(dbs) == 0 {
+		return dbs
+	}
+	if q.StartTime <= 0 && q.WatermarkTS <= 0 && q.EndTime <= 0 {
+		return dbs
+	}
+	for i := range dbs {
+		dbs[i].startTime = queryShardStartTime(ctx, dbs[i].path)
+	}
+	sort.SliceStable(dbs, func(i, j int) bool {
+		if dbs[i].startTime != dbs[j].startTime {
+			return dbs[i].startTime < dbs[j].startTime
+		}
+		return dbs[i].shard < dbs[j].shard
+	})
+	for i := range dbs {
+		if i == len(dbs)-1 {
+			dbs[i].endTime = math.MaxInt64
+		} else if dbs[i+1].startTime > 0 {
+			dbs[i].endTime = dbs[i+1].startTime
+		} else {
+			dbs[i].endTime = math.MaxInt64
+		}
+	}
+	lower := int64(0)
+	if q.StartTime > lower {
+		lower = q.StartTime
+	}
+	if q.WatermarkTS > lower {
+		lower = q.WatermarkTS
+	}
+	upper := q.EndTime
+	out := make([]messageDB, 0, len(dbs))
+	for _, mdb := range dbs {
+		if mdb.startTime == 0 {
+			out = append(out, mdb)
+			continue
+		}
+		if upper > 0 && mdb.startTime > upper {
+			continue
+		}
+		if lower > 0 && mdb.endTime <= lower {
+			continue
+		}
+		out = append(out, mdb)
+	}
+	return out
 }
 
 func (r *Reader) queryMessages(ctx context.Context, db *sql.DB, table, talkerID string, isChatroom bool, rel string, q MessageQuery) ([]Message, error) {
@@ -843,6 +1207,14 @@ func (r *Reader) queryMessagesSQL(ctx context.Context, db *sql.DB, table, talker
 		} else if sender == "" && mappedSender != "" && (!isChatroom || mappedSender != talkerID) {
 			sender = mappedSender
 		}
+		senderName := ""
+		if isSelf {
+			senderName = "我"
+		} else if sender != "" {
+			senderName = r.ResolveSenderDisplayName(ctx, talkerID, sender)
+		} else if !isChatroom {
+			senderName = r.ResolveSenderDisplayName(ctx, talkerID, talkerID)
+		}
 		ct := asInt64(createTime)
 		out = append(out, Message{
 			Talker:      talkerID,
@@ -853,6 +1225,7 @@ func (r *Reader) queryMessagesSQL(ctx context.Context, db *sql.DB, table, talker
 			Content:     content,
 			IsSelf:      isSelf,
 			Sender:      sender,
+			SenderName:  senderName,
 			Source:      source,
 			DB:          rel,
 			ImageID:     imageID,

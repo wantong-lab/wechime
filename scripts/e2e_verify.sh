@@ -345,9 +345,13 @@ try:
         "core_health",
         "todo_context",
         "todo_digest",
+        "chat_search",
+        "chat_history",
+        "contact_query",
     }
     missing = expected - names
     assert not missing, f"tools/list missing: {sorted(missing)}"
+    assert len(tools) == len(expected), f"tools/list exposed {len(tools)} tools, want {len(expected)}"
     print(f"e2e: OK MCP tools/list exposes all {len(expected)} tools")
 
     # core_health
@@ -366,6 +370,32 @@ try:
         status = text_json(status_text)
         assert isinstance(status, dict), f"unexpected wechat_status: {status_text}"
         print("e2e: OK MCP wechat_status (no raw keys)")
+
+    # chat_search / chat_history / contact_query: hermetic home has no
+    # decrypted WeChat data, so they must degrade cleanly with available=false
+    # (zero crashes, zero raw secret leaks).
+    API_SECRET_RE = re.compile(r"sk-[A-Za-z0-9_-]{8,}")
+    search_result, search_text = raw_tool_call("chat_search", {"q": "测试", "limit": 5})
+    assert not search_result.get("isError"), f"chat_search should degrade cleanly: {search_text}"
+    assert not HEX_SECRET_RE.search(search_text), "raw key leaked in chat_search"
+    assert not API_SECRET_RE.search(search_text), "API key leaked in chat_search"
+    search = text_json(search_text)
+    assert isinstance(search, dict), f"unexpected chat_search result: {search_text}"
+    assert search.get("ok") is True, f"chat_search ok != true: {search_text}"
+    assert search.get("available") is False, f"chat_search should be unavailable without WeChat DB: {search_text}"
+    assert search.get("results") == [], f"chat_search results should be empty: {search_text}"
+    print("e2e: OK MCP chat_search returns clean available=false without WeChat DB")
+
+    for tool_name, tool_args in (("chat_history", {"talker": "wxid_not_present"}), ("contact_query", {})):
+        tool_result, tool_text = raw_tool_call(tool_name, tool_args)
+        assert not tool_result.get("isError"), f"{tool_name} should degrade cleanly: {tool_text}"
+        assert not HEX_SECRET_RE.search(tool_text), f"raw key leaked in {tool_name}"
+        assert not API_SECRET_RE.search(tool_text), f"API key leaked in {tool_name}"
+        payload = text_json(tool_text)
+        assert isinstance(payload, dict) and payload.get("available") is False, (
+            f"{tool_name} should be unavailable without WeChat DB: {tool_text}"
+        )
+    print("e2e: OK MCP chat_history/contact_query return clean available=false without WeChat DB")
 
     # todo_add
     title = "E2E smoke task for packaging pipeline"
