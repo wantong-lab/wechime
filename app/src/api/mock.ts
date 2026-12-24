@@ -251,7 +251,7 @@ function defaultConfig(): CoreConfig {
     quietHoursStart: '23:00',
     quietHoursEnd: '08:00',
     maxSessions: 30,
-    watchSessions: ['研究生通知群', '项目交付群', '实验室周会群'],
+    watchSessions: ['123456@chatroom', '234567@chatroom', '345678@chatroom'],
     ignoreSessions: [],
     selfAliases: [],
     mentionOnlySessions: [],
@@ -292,6 +292,12 @@ const MOCK_SESSION_SEEDS: Array<{ talker: string; name: string; isGroup: boolean
   { talker: 'wxid_chen', name: '陈经理', isGroup: false, unread: 0, minutesAgo: 420 },
   { talker: '678901@chatroom', name: '开题答辩筹备组', isGroup: true, unread: 0, minutesAgo: 610 },
 ];
+
+function talkerForChatName(name: string | null | undefined): string | null {
+  const target = (name ?? '').trim();
+  if (!target) return null;
+  return MOCK_SESSION_SEEDS.find((session) => session.name === target)?.talker ?? null;
+}
 
 const BEFORE_CONTEXT_LINES = [
   '大家上午好，同步一下本周的安排。',
@@ -1526,12 +1532,16 @@ export class MockCoreClient implements CoreClient {
     const nextConfig: CoreConfig = { ...this.config };
     if (input.mute_chat && task.chatName) {
       mutedChat = task.chatName;
-      if (!nextConfig.ignoreSessions.includes(task.chatName)) {
-        nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, task.chatName]);
+      const talker = talkerForChatName(task.chatName);
+      const ignoreKey = talker ?? task.chatName;
+      if (!nextConfig.ignoreSessions.includes(ignoreKey)) {
+        nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, ignoreKey]);
         configChanged = true;
       }
-      if (nextConfig.watchSessions.includes(task.chatName)) {
-        nextConfig.watchSessions = nextConfig.watchSessions.filter((name) => name !== task.chatName);
+      const watchKeys = new Set([ignoreKey, task.chatName]);
+      const nextWatch = nextConfig.watchSessions.filter((entry) => !watchKeys.has(entry));
+      if (nextWatch.length !== nextConfig.watchSessions.length) {
+        nextConfig.watchSessions = nextWatch;
         configChanged = true;
       }
     }

@@ -301,6 +301,50 @@ describe('v1.7 done_total & clear-done confirmation (#01)', () => {
     expect(useAppStore.getState().tasks).toHaveLength(before.length);
   });
 
+  it('adjusts a numeric doneTotal locally on delete/update/restore and clamps at zero', async () => {
+    await bootStore();
+    const store = () => useAppStore.getState();
+    expect(store().doneTotal).toBe(2);
+
+    // todo -> done increments, and undoing the status patch decrements.
+    await store().updateTask('tsk_mock_001', { status: 'done' });
+    expect(store().doneTotal).toBe(3);
+    expect(store().undoEntry?.kind).toBe('patch');
+    await store().undoLast();
+    expect(store().doneTotal).toBe(2);
+    expect(store().tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('todo');
+
+    // done -> todo decrements, and undoing the status patch increments.
+    await store().updateTask('tsk_mock_010', { status: 'todo' });
+    expect(store().doneTotal).toBe(1);
+    await store().undoLast();
+    expect(store().doneTotal).toBe(2);
+
+    // Deleting a done task decrements; undoing its restore increments.
+    await store().deleteTask('tsk_mock_009');
+    expect(store().doneTotal).toBe(1);
+    await store().undoLast();
+    expect(store().doneTotal).toBe(2);
+
+    // Deleting/restoring a todo task leaves doneTotal unchanged.
+    await store().deleteTask('tsk_mock_002');
+    expect(store().doneTotal).toBe(2);
+    await store().undoLast();
+    expect(store().doneTotal).toBe(2);
+
+    // Populated counts clamp at zero.
+    useAppStore.setState({ doneTotal: 0 });
+    const doneTask = store().tasks.find((task) => task.status === 'done')!;
+    await store().deleteTask(doneTask.id);
+    expect(store().doneTotal).toBe(0);
+
+    // Null counts stay null (never invented locally).
+    useAppStore.setState({ doneTotal: null });
+    const todoTask = store().tasks.find((task) => task.status === 'todo')!;
+    await store().updateTask(todoTask.id, { status: 'done' });
+    expect(store().doneTotal).toBeNull();
+  });
+
   uiIt('uses doneTotal for the overflow button and confirmation count even when local done tasks are fewer', async () => {
     const client = installFastMock();
     const originalListTasks = client.listTasks.bind(client);
@@ -364,12 +408,31 @@ describe('v1.7 watch_sessions exact talker alignment (#04)', () => {
     const picker = container.querySelector('.qq-session-picker') as HTMLElement;
     await waitFor(() => expect(picker.querySelectorAll('.qq-session-row').length).toBeGreaterThanOrEqual(6));
 
+    // Seeded watch talkers resolve to display names in chips and mark watched rows as 已关注.
+    const seededWatchChips = Array.from(container.querySelectorAll<HTMLElement>('.qq-chip--watch'));
+    expect(seededWatchChips.map((chip) => chip.getAttribute('data-watch-talker'))).toEqual([
+      '123456@chatroom',
+      '234567@chatroom',
+      '345678@chatroom',
+    ]);
+    expect(seededWatchChips.map((chip) => chip.querySelector('.qq-chip__name')?.textContent)).toEqual([
+      '研究生通知群',
+      '项目交付群',
+      '实验室周会群',
+    ]);
+    const seededWatchedRow = picker.querySelector('[data-session-name="研究生通知群"]') as HTMLElement;
+    expect(
+      within(seededWatchedRow).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed'),
+    ).toBe('true');
+    expect(within(seededWatchedRow).queryByRole('button', { name: '+ 关注' })).toBeNull();
+
     const row = picker.querySelector('[data-session-name="家庭群"]') as HTMLElement;
     fireEvent.click(within(row).getByRole('button', { name: '+ 关注' }));
     const watchChip = container.querySelector('.qq-chip--watch[data-watch-talker="567890@chatroom"]') as HTMLElement;
     expect(watchChip).toBeTruthy();
     expect(watchChip.querySelector('.qq-chip__name')?.textContent).toBe('家庭群');
-    expect(within(row).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row).queryByRole('button', { name: '+ 关注' })).toBeNull();
 
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(updateSpy).toHaveBeenCalled());
@@ -381,6 +444,7 @@ describe('v1.7 watch_sessions exact talker alignment (#04)', () => {
     // Switching the same session to 屏蔽 moves the exact talker to ignore_sessions.
     fireEvent.click(within(row).getByRole('button', { name: '屏蔽' }));
     expect(container.querySelector('.qq-chip--watch[data-watch-talker="567890@chatroom"]')).toBeNull();
+    expect(within(row).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('false');
     const ignoreChip = container.querySelector('.qq-chip--ignore[data-ignore-talker="567890@chatroom"]') as HTMLElement;
     expect(ignoreChip).toBeTruthy();
     expect(ignoreChip.querySelector('.qq-chip__name')?.textContent).toBe('家庭群');
@@ -794,6 +858,10 @@ describe('v1.7 SettingsTab self role profile, TagInput cap & quiet-hour selects'
     );
     expect(container.querySelector('.qq-form-counter')?.textContent).toBe('0/300');
 
+    // Counter uses Unicode code points so surrogate pairs match Go rune validation.
+    fireEvent.change(textarea, { target: { value: '😀😀😀' } });
+    expect(container.querySelector('.qq-form-counter')?.textContent).toBe('3/300');
+
     // IME composition guards Enter while keeping the textarea usable.
     const composingEnter = new KeyboardEvent('keydown', {
       key: 'Enter',
@@ -863,6 +931,8 @@ describe('v1.7 SettingsTab self role profile, TagInput cap & quiet-hour selects'
     await waitFor(() => expect(screen.getByRole('heading', { name: '微信本地数据库' })).toBeTruthy());
     fireEvent.click(screen.getByRole('tab', { name: '同步与提醒' }));
     await waitFor(() => expect(screen.getByRole('heading', { name: '同步策略' })).toBeTruthy());
+    expect(container.querySelector('.qq-form-grid--2')).toBeTruthy();
+    expect(container.querySelector('.qq-form-grid--3')).toBeNull();
 
     const start = screen.getByLabelText('免打扰开始') as HTMLSelectElement;
     const end = screen.getByLabelText('免打扰结束') as HTMLSelectElement;
@@ -1021,6 +1091,10 @@ describe('v1.7 AGENTS.md Section 4 clean copy & single shield indicator', () => 
       // Watch/ignore textareas are gone; only the AI tab keeps the role-profile textarea.
       expect(container.querySelectorAll('textarea').length).toBe(tab === 'ai' ? 1 : 0);
       if (tab === 'ai') expect(container.querySelector('#llm-role-profile')).toBeTruthy();
+      if (tab === 'system') {
+        expect(container.textContent).not.toContain('当前构建固定为 Mock 预览模式');
+        expect(container.textContent).not.toContain('实时模式，核心服务未启动时会自动重连');
+      }
     }
 
     // Main workspace modal surfaces.

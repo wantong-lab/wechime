@@ -555,15 +555,15 @@ describe('v1.2 False-positive noise dismissal', () => {
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.id === 'tsk_mock_001')).toBe(false));
     await waitFor(() => expect(useAppStore.getState().config?.noiseKeywords).toEqual(['打卡']));
     const config = useAppStore.getState().config!;
-    expect(config.ignoreSessions).toContain('研究生通知群');
-    expect(config.watchSessions).not.toContain('研究生通知群');
+    expect(config.ignoreSessions).toContain('123456@chatroom');
+    expect(config.watchSessions).not.toContain('123456@chatroom');
     expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已标记为非待办'))).toBe(true);
     expect(container.querySelector('.qq-undo-bar')).toBeTruthy();
     expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已标记为非待办（撤销仅恢复待办）');
 
     const persisted = await client.getConfig();
     expect(persisted.noiseKeywords).toEqual(['打卡']);
-    expect(persisted.ignoreSessions).toContain('研究生通知群');
+    expect(persisted.ignoreSessions).toContain('123456@chatroom');
 
     fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('开题报告终稿'))).toBe(true));
@@ -771,8 +771,8 @@ describe('v1.2 Daily digest copy', () => {
     const after = await client.listTasks();
     expect(after.tasks.some((task) => task.id === 'tsk_mock_003')).toBe(false);
     const config = await client.getConfig();
-    expect(config.ignoreSessions).toContain('实验室周会群');
-    expect(config.watchSessions).not.toContain('实验室周会群');
+    expect(config.ignoreSessions).toContain('345678@chatroom');
+    expect(config.watchSessions).not.toContain('345678@chatroom');
     expect(config.noiseKeywords).toEqual(['打卡']);
 
     const bulkDeleted = await client.bulkTasks(['tsk_mock_004', 'tsk_mock_005'], 'delete');

@@ -525,6 +525,12 @@ function syncToastFor(summary: LastSyncSummary, status = 'completed'): { kind: T
   return { kind: 'success', text: `同步完成 · 新增 ${summary.tasksCreated} 条待办` };
 }
 
+/** Adjust the known full-DB done count for local single-task mutations, clamped >= 0. */
+function adjustDoneTotal(doneTotal: number | null, delta: number): number | null {
+  if (typeof doneTotal !== 'number' || !Number.isFinite(doneTotal) || delta === 0) return doneTotal;
+  return Math.max(0, doneTotal + delta);
+}
+
 function progressMessageForPhase(phase: string): string {
   switch (phase) {
     case 'discover':
@@ -1033,10 +1039,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         const updated = await getActiveProvider().client.updateTask(id, patch);
+        let doneDelta = 0;
+        if (previous?.status === 'todo' && updated.status === 'done') doneDelta = 1;
+        else if (previous?.status === 'done' && updated.status === 'todo') doneDelta = -1;
         bumpResourceVersion('tasks');
         set((state) => ({
           tasks: state.tasks.map((task) => (task.id === id ? updated : task)),
           updatingIds: { ...state.updatingIds, [id]: false },
+          ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
         }));
         if (previous) {
           if (statusOnly && patch.status !== undefined) {
@@ -1085,11 +1095,16 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         await getActiveProvider().client.deleteTask(id);
+        const doneDelta = previous?.status === 'done' ? -1 : 0;
         bumpResourceVersion('tasks');
         set((state) => {
           const nextUpdating = { ...state.updatingIds };
           delete nextUpdating[id];
-          return { tasks: state.tasks.filter((task) => task.id !== id), updatingIds: nextUpdating };
+          return {
+            tasks: state.tasks.filter((task) => task.id !== id),
+            updatingIds: nextUpdating,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+          };
         });
         if (previous) {
           armUndo({ kind: 'restore', label: '已删除待办', snapshots: [taskToRestoreInput(previous)] });
@@ -1175,7 +1190,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
 
         if (action === 'delete') {
-          set((state) => ({ tasks: state.tasks.filter((task) => !affectedSet.has(task.id)), bulkBusy: false }));
+          const doneDelta = -affectedSelected.filter((task) => task.status === 'done').length;
+          set((state) => ({
+            tasks: state.tasks.filter((task) => !affectedSet.has(task.id)),
+            bulkBusy: false,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+          }));
           const snapshots = affectedSelected.map(taskToRestoreInput);
           if (snapshots.length > 0) {
             armUndo({ kind: 'restore', label: `已批量删除 ${snapshots.length} 项`, snapshots });
@@ -1183,6 +1203,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
           get().pushToast('info', `已批量删除 ${affected} 项待办`);
         } else {
           const nextStatus: TaskStatus = action === 'done' ? 'done' : 'todo';
+          const doneDelta =
+            nextStatus === 'done'
+              ? affectedSelected.filter((task) => task.status === 'todo').length
+              : -affectedSelected.filter((task) => task.status === 'done').length;
           set((state) => ({
             tasks: state.tasks.map((task) =>
               affectedSet.has(task.id)
@@ -1190,6 +1214,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
                 : task,
             ),
             bulkBusy: false,
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
           }));
           if (previous.length > 0) {
             armUndo({
@@ -1218,8 +1243,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
           mute_chat: muteChat,
           noise_keyword: noiseKeyword || undefined,
         });
+        const doneDelta = task?.status === 'done' ? -1 : 0;
         bumpResourceVersion('tasks');
-        set((state) => ({ tasks: state.tasks.filter((item) => item.id !== id) }));
+        set((state) => ({
+          tasks: state.tasks.filter((item) => item.id !== id),
+          ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+        }));
         const mutedChat = result.mutedChat ?? (muteChat && task?.chatName ? task.chatName : null);
         const addedKeyword = result.addedKeyword ?? (noiseKeyword || null);
         if (task) {
@@ -1274,10 +1303,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const client = getActiveProvider().client;
       try {
         if (entry.kind === 'patch') {
+          const beforeStatus = get().tasks.find((task) => task.id === entry.taskId)?.status;
           const updated = await client.updateTask(entry.taskId, entry.patch);
+          let doneDelta = 0;
+          if (beforeStatus === 'todo' && updated.status === 'done') doneDelta = 1;
+          else if (beforeStatus === 'done' && updated.status === 'todo') doneDelta = -1;
           bumpResourceVersion('tasks');
           set((state) => ({
             tasks: state.tasks.map((task) => (task.id === entry.taskId ? updated : task)),
+            ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
           }));
         } else if (entry.kind === 'bulk-status') {
           const todoIds = entry.previous.filter((item) => item.status === 'todo').map((item) => item.id);
@@ -1286,11 +1320,18 @@ export const useAppStore = create<AppStore>()((set, get) => {
             await client.bulkTasks(todoIds, 'todo');
             bumpResourceVersion('tasks');
             const todoIdSet = new Set(todoIds);
-            set((state) => ({
-              tasks: state.tasks.map((task) =>
-                todoIdSet.has(task.id) ? { ...task, status: 'todo', completedAt: null } : task,
-              ),
-            }));
+            set((state) => {
+              let doneDelta = 0;
+              const tasks = state.tasks.map((task) => {
+                if (!todoIdSet.has(task.id)) return task;
+                if (task.status === 'done') doneDelta -= 1;
+                return { ...task, status: 'todo' as const, completedAt: null };
+              });
+              return {
+                tasks,
+                ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+              };
+            });
             if (doneIds.length > 0) {
               // Todo items are restored now; shrink the pending Undo entry to
               // the remaining done items so a retry never replays finished work.
@@ -1305,13 +1346,22 @@ export const useAppStore = create<AppStore>()((set, get) => {
             await client.bulkTasks(doneIds, 'done');
             bumpResourceVersion('tasks');
             const doneIdSet = new Set(doneIds);
-            set((state) => ({
-              tasks: state.tasks.map((task) =>
-                doneIdSet.has(task.id)
-                  ? { ...task, status: 'done', completedAt: task.completedAt ?? new Date().toISOString() }
-                  : task,
-              ),
-            }));
+            set((state) => {
+              let doneDelta = 0;
+              const tasks = state.tasks.map((task) => {
+                if (!doneIdSet.has(task.id)) return task;
+                if (task.status !== 'done') doneDelta += 1;
+                return {
+                  ...task,
+                  status: 'done' as const,
+                  completedAt: task.completedAt ?? new Date().toISOString(),
+                };
+              });
+              return {
+                tasks,
+                ...(doneDelta !== 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+              };
+            });
           }
           await get().refreshTasks();
         } else if (entry.kind === 'restore') {
@@ -1325,21 +1375,27 @@ export const useAppStore = create<AppStore>()((set, get) => {
                 // Merge the tasks already restored and shrink the pending
                 // entry so retrying Undo never duplicates them.
                 const restoredIds = new Set(restored.map((task) => task.id));
+                const doneDelta = restored.filter((task) => task.status === 'done').length;
                 set((state) => ({
                   tasks: [...restored, ...state.tasks.filter((task) => !restoredIds.has(task.id))],
                   ...(state.undoEntry?.opId === opId
                     ? { undoEntry: { ...entry, snapshots: entry.snapshots.slice(index) } }
                     : {}),
+                  ...(doneDelta > 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
                 }));
               }
               throw error;
             }
           }
           bumpResourceVersion('tasks');
+          const doneDelta = restored.filter((task) => task.status === 'done').length;
           set((state) => {
             const restoredIds = new Set(restored.map((task) => task.id));
             const remaining = state.tasks.filter((task) => !restoredIds.has(task.id));
-            return { tasks: [...restored, ...remaining] };
+            return {
+              tasks: [...restored, ...remaining],
+              ...(doneDelta > 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
+            };
           });
         }
         if (isCurrentEntry()) {

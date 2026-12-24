@@ -657,7 +657,7 @@ export function SettingsTab() {
                     title="自动识别 V2 图片密钥"
                   >
                     <Glyph name="sparkle" size={12} />
-                    <span>{imageKeySaving ? '识别中…' : '自动识别（免 sudo）'}</span>
+                    <span>{imageKeySaving ? '识别中…' : '自动识别'}</span>
                   </button>
                   <button
                     type="button"
@@ -989,7 +989,7 @@ export function SettingsTab() {
                   spellCheck={false}
                 />
                 <span className="qq-form-counter" aria-label="字数统计">
-                  {selfRoleProfile.length}/{SELF_ROLE_PROFILE_MAX}
+                  {Array.from(selfRoleProfile).length}/{SELF_ROLE_PROFILE_MAX}
                 </span>
               </div>
             </div>
@@ -1076,7 +1076,7 @@ export function SettingsTab() {
             </label>
           </header>
           <div className="qq-card__body">
-            <div className="qq-form-grid qq-form-grid--3">
+            <div className="qq-form-grid qq-form-grid--2">
               <div className="qq-field">
                 <label htmlFor="sync-interval">同步间隔（分钟）</label>
                 <input
@@ -1312,7 +1312,7 @@ export function SettingsTab() {
                             title={watching ? `取消关注：${name}` : `关注会话：${name}`}
                             onClick={() => handleToggleWatchSession(name, session.talker)}
                           >
-                            + 关注
+                            {watching ? '已关注' : '+ 关注'}
                           </button>
                           <button
                             type="button"
@@ -1531,11 +1531,7 @@ export function SettingsTab() {
                   />
                 </label>
               </div>
-            ) : (
-              <p className="qq-form-hint">
-                {providerMode === 'mock' ? '当前构建固定为 Mock 预览模式。' : '实时模式，核心服务未启动时会自动重连。'}
-              </p>
-            )}
+            ) : null}
             {health?.version ? <p className="qq-form-hint">核心版本：{health.version}</p> : null}
           </div>
         </section>

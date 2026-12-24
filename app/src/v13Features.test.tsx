@@ -430,7 +430,7 @@ describe('v1.3 TaskContextModal inline image preview & lightbox', () => {
     const dialog = await screen.findByRole('dialog', { name: '查看微信原话' });
     await waitFor(() =>
       expect(dialog.textContent).toContain(
-        '需要配置微信 V2 图片密钥（前往「微信数据」点击「自动识别（免 sudo）」）',
+        '需要配置微信 V2 图片密钥（前往「微信数据」点击「自动识别」）',
       ),
     );
     expect(dialog.querySelector('img.qq-chat-image-thumb')).toBeNull();
@@ -777,7 +777,7 @@ describe('v1.3 SettingsTab image key & vision controls', () => {
     expect(input.value).toBe('');
 
     // Auto-derive button invokes POST /v1/wechat/image-key/auto without sudo or raw key leakage.
-    const autoBtn = within(details!).getByRole('button', { name: '自动识别（免 sudo）' });
+    const autoBtn = within(details!).getByRole('button', { name: '自动识别' });
     fireEvent.click(autoBtn);
     await waitFor(() =>
       expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已离线自动识别并保存 V2 图片密钥'))).toBe(true),

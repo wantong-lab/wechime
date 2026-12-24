@@ -302,14 +302,14 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
     expect(within(row('陈经理')).queryByRole('button', { name: '仅 @我' })).toBeNull();
 
     // 关注 and 仅 @我 may coexist; exact talker is stored and chip resolves the group name.
-    expect(within(row('项目交付群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe(
+    expect(within(row('项目交付群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe(
       'true',
     );
     fireEvent.click(within(row('项目交付群')).getByRole('button', { name: '仅 @我' }));
     expect(within(row('项目交付群')).getByRole('button', { name: '仅 @我' }).getAttribute('aria-pressed')).toBe(
       'true',
     );
-    expect(within(row('项目交付群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe(
+    expect(within(row('项目交付群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe(
       'true',
     );
     expect(row('项目交付群').className).toContain('is-mention-only');
@@ -382,7 +382,7 @@ describe('v1.6 SettingsTab per-group 仅 @我', () => {
       return config;
     });
     expect(saved?.ignoreSessions).toEqual(['234567@chatroom']);
-    expect(saved?.watchSessions).toEqual(['研究生通知群', '实验室周会群']);
+    expect(saved?.watchSessions).toEqual(['123456@chatroom', '345678@chatroom']);
     const lastUpdate = updateSpy.mock.calls.at(-1)?.[0];
     expect(lastUpdate?.mentionOnlySessions).toEqual(['345678@chatroom']);
     expect(lastUpdate?.ignore_sessions).toEqual(['234567@chatroom']);

@@ -412,7 +412,7 @@ function ContextImageAttachment({
         } else if (parsed.status === 413) {
           message = '图片体积超过本地预览上限';
         } else if (parsed.status === 422 || /image[_ -]?key|图片密钥|v2\s*图片/i.test(parsed.message)) {
-          message = '需要配置微信 V2 图片密钥（前往「微信数据」点击「自动识别（免 sudo）」）';
+          message = '需要配置微信 V2 图片密钥（前往「微信数据」点击「自动识别」）';
         } else {
           message = parsed.message || '图片读取失败';
         }

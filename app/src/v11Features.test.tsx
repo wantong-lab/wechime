@@ -363,7 +363,7 @@ describe('Settings visual session picker & notifications', () => {
 
     const row = (name: string): HTMLElement => picker.querySelector(`[data-session-name="${name}"]`) as HTMLElement;
     // Seed config watches three groups.
-    expect(within(row('研究生通知群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row('研究生通知群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe('true');
     expect(within(row('家庭群')).getByRole('button', { name: '屏蔽' }).getAttribute('aria-pressed')).toBe('false');
     expect(container.querySelectorAll('.qq-chip--watch').length).toBe(3);
 
@@ -389,7 +389,7 @@ describe('Settings visual session picker & notifications', () => {
     fireEvent.click(within(row('家庭群')).getByRole('button', { name: '+ 关注' }));
     expect(row('家庭群').className).toContain('is-watching');
     expect(row('家庭群').className).not.toContain('is-ignored');
-    expect(within(row('家庭群')).getByRole('button', { name: '+ 关注' }).getAttribute('aria-pressed')).toBe('true');
+    expect(within(row('家庭群')).getByRole('button', { name: '已关注' }).getAttribute('aria-pressed')).toBe('true');
     expect(within(row('家庭群')).getByRole('button', { name: '屏蔽' }).getAttribute('aria-pressed')).toBe('false');
     expect(screen.queryByRole('button', { name: '取消屏蔽：家庭群' })).toBeNull();
     expect(screen.getByRole('button', { name: '移除关注：家庭群' })).toBeTruthy();
@@ -407,7 +407,9 @@ describe('Settings visual session picker & notifications', () => {
 
     expect(screen.getByText('● 有未保存的修改')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
-    await waitFor(() => expect(useAppStore.getState().config?.watchSessions).toEqual(['研究生通知群', '实验室周会群']));
+    await waitFor(() =>
+      expect(useAppStore.getState().config?.watchSessions).toEqual(['123456@chatroom', '345678@chatroom']),
+    );
     expect(useAppStore.getState().config?.ignoreSessions).toEqual(['234567@chatroom']);
     expect(useAppStore.getState().config?.notificationsEnabled).toBe(true);
     expect((await client.getConfig()).ignoreSessions).toEqual(['234567@chatroom']);
@@ -417,7 +419,7 @@ describe('Settings visual session picker & notifications', () => {
     expect(screen.queryByRole('button', { name: '取消屏蔽：项目交付群' })).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.ignoreSessions).toEqual([]));
-    expect(useAppStore.getState().config?.watchSessions).toEqual(['研究生通知群', '实验室周会群']);
+    expect(useAppStore.getState().config?.watchSessions).toEqual(['123456@chatroom', '345678@chatroom']);
 
     // Test notification button invokes the native transport.
     fireEvent.click(screen.getByRole('button', { name: '测试通知' }));
