@@ -122,16 +122,20 @@ func BuildUserPrompt(req ExtractRequest) string {
 		modeLine = "\n\n仅更新模式：本段未检测到对我的直接点名/指派，严禁新建 tasks（tasks 必须为 []），只允许在 updates 中补充「本会话已有未完成待办」的进展。"
 	}
 	nativeLine := ""
+	nativeSchemaSuffix := ""
+	nativeEmptySuffix := ""
 	if len(req.Images) > 0 {
 		nativeLine = "\n\n本段包含原生附图（摘要行以 [附图 img_k] 标注）：请结合对话语境联合理解图片，并按系统规则同时输出 image_notes 数组：[{\"image_id\":\"img_1\",\"kind\":\"notice|blocker|demo|error_only|code_only\",\"fact\":\"简短客观描述\"}]。严禁把附图中的验证码、远程协助码或临时密码抄入 title、detail 或 append_detail，统一写为「已提供远程/临时凭证（请查看原图）」。"
+		nativeSchemaSuffix = `,"image_notes":[]`
+		nativeEmptySuffix = `,"image_notes":[]`
 	}
 	background := fmt.Sprintf("当前时间：%s", now.Format("2006-01-02 15:04"))
 	if selfProfile := formatSelfRoleProfile(req.SelfRoleProfile); selfProfile != "" {
 		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + selfProfile
 	}
 	return fmt.Sprintf(
-		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine, nativeLine,
+		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]%s}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]%s}。",
+		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine, nativeLine, nativeSchemaSuffix, nativeEmptySuffix,
 	)
 }
 

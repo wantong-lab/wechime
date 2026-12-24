@@ -886,10 +886,21 @@ func bodyIndicatesVisionUnsupported(body string) bool {
 		"too large", "payload", "entity too large", "context length", "context_length",
 		"maximum context", "too many tokens", "token limit", "rate limit", "rate_limit",
 		"quota", "corrupt", "invalid base64", "base64", "malformed image", "image format",
-		"invalid image", "failed to decode", "decode image", "image decode",
+		"failed to decode", "decode image", "image decode",
 		"invalid data url", "invalid data:url",
 	} {
 		if strings.Contains(lower, excluded) {
+			return false
+		}
+	}
+	// Image size/dimension/resolution/aspect/format/pixel failures are image
+	// validation errors, never model-capability denials. Use token boundaries so
+	// e.g. "information" never matches "format".
+	for _, token := range []string{
+		"size", "sizes", "dimension", "dimensions", "resolution", "resolutions",
+		"aspect", "larger", "width", "height", "pixel", "pixels", "format", "formats",
+	} {
+		if containsWordToken(lower, token) {
 			return false
 		}
 	}
@@ -932,6 +943,33 @@ func bodyIndicatesVisionUnsupported(body string) bool {
 		return true
 	}
 	return false
+}
+
+// containsWordToken reports whether s contains tok delimited by non-alphanumeric
+// boundaries (ASCII letters/digits), avoiding false matches like "information"
+// for "format".
+func containsWordToken(s, tok string) bool {
+	if tok == "" || s == "" {
+		return false
+	}
+	isAlnum := func(b byte) bool {
+		return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+	}
+	from := 0
+	for {
+		idx := strings.Index(s[from:], tok)
+		if idx < 0 {
+			return false
+		}
+		idx += from
+		end := idx + len(tok)
+		leftOK := idx == 0 || !isAlnum(s[idx-1])
+		rightOK := end == len(s) || !isAlnum(s[end])
+		if leftOK && rightOK {
+			return true
+		}
+		from = idx + 1
+	}
 }
 
 func isRetryable(ctx context.Context, err error) bool {

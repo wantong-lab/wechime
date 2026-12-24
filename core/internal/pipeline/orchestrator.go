@@ -548,6 +548,12 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		}
 		if res.VisionUnsupported {
 			run.VisionUnsupported = true
+			// Keep the bounded error code consistent with the vision flag so a
+			// reload via scanSyncRun always derives the same state.
+			run.ErrorCode = store.SessionErrVisionUnsupported
+			if res.ErrorCode == "" {
+				res.ErrorCode = store.SessionErrVisionUnsupported
+			}
 		}
 		res.Summary = fmt.Sprintf(
 			"sessions=%d with_new=%d failed=%d deferred=%d messages=%d tasks_created=%d duplicates=%d watermarks_advanced=%d skipped_voice=%d",

@@ -176,6 +176,18 @@ func TestV181VisionUnsupportedClassification(t *testing.T) {
 		{"invalid_base64", 400, `{"error":{"message":"invalid base64 image data"}}`, false},
 		{"corrupt_image", 400, `{"error":{"message":"could not decode image: corrupt stream"}}`, false},
 		{"unsupported_image_format", 400, `{"error":{"message":"unsupported image format"}}`, false},
+		{"invalid_image_plain", 400, `{"error":{"message":"invalid image"}}`, false},
+		{"invalid_image_url_plain", 400, `{"error":{"message":"invalid image_url"}}`, false},
+		{"unsupported_image_size", 400, `{"error":{"message":"unsupported image size"}}`, false},
+		{"image_dimensions_not_supported", 400, `{"error":{"message":"image dimensions not supported"}}`, false},
+		{"unsupported_image_resolution", 400, `{"error":{"message":"unsupported image resolution"}}`, false},
+		{"image_larger_than_5mb", 400, `{"error":{"message":"cannot handle image larger than 5MB"}}`, false},
+		{"image_width_height_pixel", 400, `{"error":{"message":"image width/height exceeds pixel limit"}}`, false},
+		{"image_aspect_format", 400, `{"error":{"message":"unsupported image aspect ratio or format"}}`, false},
+		{"invalid_image_url_with_model_capability_denial", 400, `{"error":{"message":"invalid image_url: model does not support image input"}}`, true},
+		{"invalid_image_url_with_does_not_support_images", 400, `{"error":{"message":"invalid image_url: does not support images"}}`, true},
+		{"invalid_image_url_with_image_input_not_supported", 400, `{"error":{"message":"invalid image_url: image input is not supported"}}`, true},
+		{"information_does_not_hide_capability_denial", 400, `{"error":{"message":"For more information: this model does not support image input"}}`, true},
 		{"payload_too_large_status", 413, `{"error":{"message":"payload too large; does not support image"}}`, false},
 		{"payload_too_large_body", 400, `{"error":{"message":"payload too large"}}`, false},
 		{"rate_limit", 400, `{"error":{"message":"rate limit exceeded"}}`, false},
@@ -327,5 +339,25 @@ func TestV181ScrubBeforeTruncateInLLMNormalization(t *testing.T) {
 	}
 	if len([]rune(resp.ImageNotes[0].Fact)) > 240 {
 		t.Fatalf("image note fact exceeds cap: %d", len([]rune(resp.ImageNotes[0].Fact)))
+	}
+}
+
+func TestV181BuildUserPromptImageNotesSchemaSuffix(t *testing.T) {
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.FixedZone("CST", 8*3600))
+	req := ExtractRequest{
+		Digest: "会话名称：联系人甲（私聊）\n#1 [对方: 联系人甲]: [附图 img_1]",
+		Now:    now,
+	}
+	plain := BuildUserPrompt(req)
+	if strings.Contains(plain, `"image_notes":[]`) {
+		t.Fatalf("non-image prompt unexpectedly includes image_notes schema suffix:\n%s", plain)
+	}
+	req.Images = []DigestImage{{ID: "img_1", LineNum: 1, MIMEType: "image/png", Data: []byte("img")}}
+	withImages := BuildUserPrompt(req)
+	if !strings.Contains(withImages, `],"image_notes":[]}`) {
+		t.Fatalf("image prompt trailing JSON schema missing image_notes:[]\n%s", withImages)
+	}
+	if !strings.Contains(withImages, `{"tasks":[],"updates":[],"image_notes":[]}`) {
+		t.Fatalf("image prompt empty-result schema missing image_notes:[]\n%s", withImages)
 	}
 }
