@@ -31,17 +31,17 @@ func TestV153BuildUserPromptGroupOwnershipHeader(t *testing.T) {
 		Digest:       digest,
 		Now:          now,
 		IsGroup:      true,
-		SelfNames:    []string{"皖桐", "皖桐", "我的备注", "wxid_should_skip", "第四个别名", "超出的别名", "第五个别名"},
+		SelfNames:    []string{"皖桐", "皖桐", "我的备注", "wxid_should_skip", "第四个别名", "超出的别名", "第五个别名", "第六个别名", "第七个别名", "第八个别名", "第九个别名"},
 		SelfMsgCount: 2,
 		AtSelfCount:  1,
 		AtAllCount:   3,
 	})
-	wantHeader := "会话归属信息：群聊 | 我的称呼：皖桐、我的备注、第四个别名、超出的别名 | 本段消息中 [我] 发言 2 条、被 @ 1 次、@所有人 3 次"
+	wantHeader := "会话归属信息：群聊 | 我的称呼：皖桐、我的备注、第四个别名、超出的别名、第五个别名、第六个别名、第七个别名、第八个别名 | 本段消息中 [我] 发言 2 条、被 @ 1 次、@所有人 3 次"
 	if !strings.Contains(prompt, wantHeader) {
 		t.Fatalf("group prompt missing ownership header %q:\n%s", wantHeader, prompt)
 	}
-	if strings.Contains(prompt, "wxid_should_skip") || strings.Contains(prompt, "第五个别名") {
-		t.Fatalf("group prompt leaked raw wxid or exceeded 4 aliases:\n%s", prompt)
+	if strings.Contains(prompt, "wxid_should_skip") || strings.Contains(prompt, "第九个别名") {
+		t.Fatalf("group prompt leaked raw wxid or exceeded 8 aliases:\n%s", prompt)
 	}
 	headerIdx := strings.Index(prompt, "会话归属信息：")
 	digestIdx := strings.Index(prompt, digest)

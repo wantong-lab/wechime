@@ -105,12 +105,16 @@ func BuildUserPrompt(req ExtractRequest) string {
 	)
 }
 
+// maxRenderedSelfAliases bounds the number of self aliases rendered into
+// prompts, matching the merged alias cap (wechat.MaxSelfAliases).
+const maxRenderedSelfAliases = 8
+
 // formatGroupOwnershipHeader renders the deterministic group-chat ownership
 // context placed directly above the digest: the signed-in account's aliases
 // and the current batch's self/mention counts.
 func formatGroupOwnershipHeader(req ExtractRequest) string {
 	names := "未设置（仅以 [我] 标识）"
-	cleaned := make([]string, 0, 4)
+	cleaned := make([]string, 0, maxRenderedSelfAliases)
 	seen := make(map[string]struct{}, len(req.SelfNames))
 	for _, raw := range req.SelfNames {
 		name := strings.Join(strings.Fields(strings.TrimSpace(raw)), " ")
@@ -131,7 +135,7 @@ func formatGroupOwnershipHeader(req ExtractRequest) string {
 		}
 		seen[key] = struct{}{}
 		cleaned = append(cleaned, name)
-		if len(cleaned) >= 4 {
+		if len(cleaned) >= maxRenderedSelfAliases {
 			break
 		}
 	}
@@ -219,7 +223,7 @@ func BuildImageUserPrompt(req ImageExtractRequest) string {
 	}
 	groupBlock := ""
 	if req.IsGroup {
-		names := formatSelfNamesCompact(req.SelfNames, 4)
+		names := formatSelfNamesCompact(req.SelfNames, maxRenderedSelfAliases)
 		role := "他人"
 		if req.IsSelf {
 			role = "我（本人）"
@@ -251,7 +255,7 @@ func BuildImageUserPrompt(req ImageExtractRequest) string {
 // context, dropping raw wxid identifiers and capping at limit entries.
 func formatSelfNamesCompact(raw []string, limit int) string {
 	if limit <= 0 {
-		limit = 4
+		limit = maxRenderedSelfAliases
 	}
 	cleaned := make([]string, 0, limit)
 	seen := make(map[string]struct{}, len(raw))

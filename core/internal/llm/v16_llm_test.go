@@ -123,3 +123,53 @@ func TestV16ParseEvidenceFieldsAndNormalization(t *testing.T) {
 		t.Fatalf("legacy update = %+v", legacy.Updates)
 	}
 }
+
+// Grok P3: prompts must render up to 8 merged self aliases (matching the
+// merged alias cap), not 4.
+func TestV16PromptRendersEightSelfAliases(t *testing.T) {
+	now := time.Date(2026, 12, 24, 10, 0, 0, 0, time.Local)
+	aliases := []string{
+		"皖桐", "我的备注", "群名片", "配置别名一", "配置别名二",
+		"配置别名三", "配置别名四", "第八个别名", "第九个不应出现", "wxid_raw_hidden",
+	}
+	textPrompt := BuildUserPrompt(ExtractRequest{
+		Digest:    "会话名称：项目群（群聊）\n#1 [对方: 张三]: 请交报告",
+		Now:       now,
+		IsGroup:   true,
+		SelfNames: aliases,
+	})
+	for i := 0; i < 8; i++ {
+		if !strings.Contains(textPrompt, aliases[i]) {
+			t.Errorf("text prompt missing rendered alias[%d] %q:\n%s", i, aliases[i], textPrompt)
+		}
+	}
+	if strings.Contains(textPrompt, "第九个不应出现") || strings.Contains(textPrompt, "wxid_raw_hidden") {
+		t.Fatalf("text prompt exceeded alias cap or leaked raw wxid:\n%s", textPrompt)
+	}
+	imagePrompt := BuildImageUserPrompt(ImageExtractRequest{
+		SessionName: "项目群",
+		SenderName:  "张三",
+		MIMEType:    "image/jpeg",
+		Now:         now,
+		IsGroup:     true,
+		SelfNames:   aliases,
+	})
+	for i := 0; i < 8; i++ {
+		if !strings.Contains(imagePrompt, aliases[i]) {
+			t.Errorf("image prompt missing rendered alias[%d] %q:\n%s", i, aliases[i], imagePrompt)
+		}
+	}
+	if strings.Contains(imagePrompt, "第九个不应出现") || strings.Contains(imagePrompt, "wxid_raw_hidden") {
+		t.Fatalf("image prompt exceeded alias cap or leaked raw wxid:\n%s", imagePrompt)
+	}
+	// Compact helper defaults to the same 8-alias cap.
+	compact := formatSelfNamesCompact(aliases, 0)
+	for i := 0; i < 8; i++ {
+		if !strings.Contains(compact, aliases[i]) {
+			t.Errorf("compact aliases missing alias[%d] %q: %s", i, aliases[i], compact)
+		}
+	}
+	if strings.Contains(compact, "第九个不应出现") {
+		t.Fatalf("compact aliases exceeded 8 cap: %s", compact)
+	}
+}

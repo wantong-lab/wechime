@@ -4,6 +4,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -377,5 +378,148 @@ func TestExtractAttachmentUnsupportedAndSymlink(t *testing.T) {
 	makeDocx(t, emptyDocx, `<w:p></w:p>`)
 	if _, err := ExtractAttachmentText(emptyDocx, 100); !errors.Is(err, ErrAttachmentUnreadable) {
 		t.Fatalf("empty docx err = %v", err)
+	}
+}
+
+func escapePDFLiteral(s string) string {
+	r := strings.NewReplacer(`\\`, `\\\\`, `(`, `\\(`, `)`, `\\)`)
+	return r.Replace(s)
+}
+
+// buildMultiPageTestPDF builds a valid uncompressed PDF with one content
+// stream per page so tests can exercise page-limit and early-stop behavior.
+func buildMultiPageTestPDF(t *testing.T, pageTexts []string) []byte {
+	t.Helper()
+	n := len(pageTexts)
+	if n == 0 {
+		t.Fatal("buildMultiPageTestPDF requires at least one page")
+	}
+	fontObj := 3 + 2*n
+	totalObjs := fontObj // object numbers 1..fontObj
+	offsets := make([]int, totalObjs+1)
+	var out bytes.Buffer
+	out.WriteString("%PDF-1.4\n")
+	writeObj := func(num int, body string, stream []byte) {
+		offsets[num] = out.Len()
+		fmt.Fprintf(&out, "%d 0 obj\n", num)
+		if stream != nil {
+			fmt.Fprintf(&out, "<< /Length %d >>\nstream\n", len(stream))
+			out.Write(stream)
+			out.WriteString("\nendstream\n")
+		} else {
+			out.WriteString(body)
+		}
+		out.WriteString("\nendobj\n")
+	}
+	kids := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		kids = append(kids, fmt.Sprintf("%d 0 R", 3+i))
+	}
+	writeObj(1, "<< /Type /Catalog /Pages 2 0 R >>", nil)
+	writeObj(2, fmt.Sprintf("<< /Type /Pages /Kids [%s] /Count %d >>", strings.Join(kids, " "), n), nil)
+	for i, text := range pageTexts {
+		pageObj := 3 + i
+		contentObj := 3 + n + i
+		writeObj(pageObj, fmt.Sprintf("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents %d 0 R /Resources << /Font << /F1 %d 0 R >> >> >>", contentObj, fontObj), nil)
+		stream := []byte(fmt.Sprintf("BT /F1 12 Tf 72 720 Td (%s) Tj ET", escapePDFLiteral(text)))
+		writeObj(contentObj, "", stream)
+	}
+	writeObj(fontObj, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", nil)
+	xref := out.Len()
+	fmt.Fprintf(&out, "xref\n0 %d\n0000000000 65535 f \n", totalObjs+1)
+	for i := 1; i <= totalObjs; i++ {
+		fmt.Fprintf(&out, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&out, "trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", totalObjs+1, xref)
+	return out.Bytes()
+}
+
+func TestExtractPDFMultiPageEarlyStop(t *testing.T) {
+	dir := t.TempDir()
+	pages := make([]string, 6)
+	for i := range pages {
+		pages[i] = fmt.Sprintf("PAGE%02d ", i+1) + strings.Repeat("A", 2000)
+	}
+	path := filepath.Join(dir, "manual.pdf")
+	writeFile(t, path, buildMultiPageTestPDF(t, pages))
+	// maxRunes=10000 -> targetRunes capped at 8000 (4 pages of ~2007 runes),
+	// so pages 5/6 must never be decoded.
+	got, err := ExtractAttachmentTextContext(context.Background(), path, 10000)
+	if err != nil {
+		t.Fatalf("ExtractAttachmentTextContext: %v", err)
+	}
+	if !strings.Contains(got, "PAGE01") || !strings.Contains(got, "PAGE04") {
+		t.Fatalf("early pages missing: got %d runes", utf8.RuneCountInString(got))
+	}
+	if strings.Contains(got, "PAGE05") || strings.Contains(got, "PAGE06") {
+		t.Fatalf("early stop failed: late pages were decoded (runes=%d)", utf8.RuneCountInString(got))
+	}
+	if runes := utf8.RuneCountInString(got); runes > 8200 {
+		t.Fatalf("extracted runes = %d, want bounded near targetRunes 8000", runes)
+	}
+
+	// Page limit: 12 short pages with a huge target still stop at maxPDFPages=8.
+	shortPages := make([]string, 12)
+	for i := range shortPages {
+		shortPages[i] = fmt.Sprintf("SMALLPAGE%02d", i+1)
+	}
+	capPath := filepath.Join(dir, "cap.pdf")
+	writeFile(t, capPath, buildMultiPageTestPDF(t, shortPages))
+	capped, err := ExtractAttachmentTextContext(context.Background(), capPath, 10000)
+	if err != nil {
+		t.Fatalf("ExtractAttachmentTextContext cap: %v", err)
+	}
+	if !strings.Contains(capped, "SMALLPAGE08") {
+		t.Fatalf("page 8 missing under cap: %q", capped)
+	}
+	if strings.Contains(capped, "SMALLPAGE09") || strings.Contains(capped, "SMALLPAGE12") {
+		t.Fatalf("maxPDFPages cap not enforced: %q", capped)
+	}
+	if maxPDFPages != 8 || maxPDFStreams != 40 {
+		t.Fatalf("PDF limits = pages:%d streams:%d, want 8/40", maxPDFPages, maxPDFStreams)
+	}
+	if attachmentTargetRunes(500) != 1000 || attachmentTargetRunes(1500) != 3000 || attachmentTargetRunes(10000) != 8000 {
+		t.Fatalf("targetRunes mapping wrong: 500=%d 1500=%d 10000=%d",
+			attachmentTargetRunes(500), attachmentTargetRunes(1500), attachmentTargetRunes(10000))
+	}
+}
+
+func TestExtractAttachmentTextContextCanceledReturnsPromptly(t *testing.T) {
+	dir := t.TempDir()
+	pages := make([]string, 8)
+	for i := range pages {
+		pages[i] = fmt.Sprintf("CANCEL%02d ", i+1) + strings.Repeat("B", 1000)
+	}
+	pdfPath := filepath.Join(dir, "cancel.pdf")
+	writeFile(t, pdfPath, buildMultiPageTestPDF(t, pages))
+	docxPath := filepath.Join(dir, "cancel.docx")
+	var bigBody strings.Builder
+	for i := 0; i < 500; i++ {
+		fmt.Fprintf(&bigBody, `<w:p><w:r><w:t>段落%d内容</w:t></w:r></w:p>`, i)
+	}
+	makeDocx(t, docxPath, bigBody.String())
+
+	// Pre-canceled context returns immediately for both PDF and DOCX.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, path := range []string{pdfPath, docxPath} {
+		start := time.Now()
+		got, err := ExtractAttachmentTextContext(ctx, path, 500)
+		elapsed := time.Since(start)
+		if err == nil || got != "" {
+			t.Fatalf("canceled %s: got=%q err=%v, want empty error", filepath.Base(path), got, err)
+		}
+		if !errors.Is(err, context.Canceled) || !errors.Is(err, ErrAttachmentUnreadable) {
+			t.Fatalf("canceled %s err = %v, want context.Canceled + ErrAttachmentUnreadable", filepath.Base(path), err)
+		}
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("canceled %s took %v, want prompt return", filepath.Base(path), elapsed)
+		}
+	}
+	// Already-expired parent deadline is respected the same way.
+	expired, cancelExpired := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer cancelExpired()
+	if _, err := ExtractAttachmentTextContext(expired, pdfPath, 500); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired deadline err = %v, want context.DeadlineExceeded", err)
 	}
 }

@@ -1285,7 +1285,7 @@ func (o *Orchestrator) processSession(
 				o.logger.Debug("attachment locate skipped", "error", sanitizeSyncError(lerr))
 				continue
 			}
-			snippet, eerr := wechat.ExtractAttachmentText(path, attachmentDigestMaxRunes)
+			snippet, eerr := wechat.ExtractAttachmentTextContext(ctx, path, attachmentDigestMaxRunes)
 			if eerr != nil {
 				o.logger.Debug("attachment extract skipped", "error", sanitizeSyncError(eerr))
 				continue

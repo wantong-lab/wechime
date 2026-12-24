@@ -4,8 +4,10 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/xml"
 	"errors"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -31,10 +33,12 @@ const (
 	defaultAttachmentMaxRunes = 1500
 	maxZipEntryBytes          = 4 * 1024 * 1024 // per-entry uncompressed cap (zip-bomb guard)
 	maxPDFTextBytes           = 1024 * 1024
-	maxExtractedRawRunes      = 120000
 	maxAttachmentMonthDirs    = 6
-	maxPDFPages               = 200
-	maxPDFStreams             = 300
+	maxPDFPages               = 8
+	maxPDFStreams             = 40
+	defaultAttachmentTimeout  = 3 * time.Second
+	minAttachmentTargetRunes  = 1000
+	maxAttachmentTargetRunes  = 8000
 )
 
 // Typed attachment extraction errors. They never include filesystem paths or
@@ -163,14 +167,55 @@ func readAttachmentBytes(path string) ([]byte, error) {
 // ExtractAttachmentText extracts plain text from one local .docx, .xlsx or
 // text-based PDF attachment. It is strictly read-only, bounded in memory and
 // recovers from any parser panic. Extracted text is scrubbed via redact.Scrub
-// and truncated to at most maxRunes runes (default 1500).
-func ExtractAttachmentText(path string, maxRunes int) (out string, err error) {
+// and truncated to at most maxRunes runes (default 1500). It is a
+// backward-compatible wrapper enforcing a 3s per-file timeout.
+func ExtractAttachmentText(path string, maxRunes int) (string, error) {
+	return ExtractAttachmentTextContext(context.Background(), path, maxRunes)
+}
+
+// attachmentTargetRunes returns the raw extraction budget for a requested
+// output size: 2x maxRunes, clamped to [1000, 8000] runes.
+func attachmentTargetRunes(maxRunes int) int {
+	if maxRunes <= 0 {
+		maxRunes = defaultAttachmentMaxRunes
+	}
+	if maxRunes > maxAttachmentTargetRunes {
+		maxRunes = maxAttachmentTargetRunes
+	}
+	target := maxRunes * 2
+	if target < minAttachmentTargetRunes {
+		target = minAttachmentTargetRunes
+	}
+	if target > maxAttachmentTargetRunes {
+		target = maxAttachmentTargetRunes
+	}
+	return target
+}
+
+func wrapAttachmentContextError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrAttachmentUnreadable, err)
+}
+
+// ExtractAttachmentTextContext is ExtractAttachmentText with context
+// cancellation and a bounded 3s per-file timeout (capped by the parent ctx).
+// Parsers check the context before each PDF page/stream and periodically in
+// DOCX/XLSX loops, and early-stop once targetRunes are collected.
+func ExtractAttachmentTextContext(ctx context.Context, path string, maxRunes int) (out string, err error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	defer func() {
 		if r := recover(); r != nil {
 			out = ""
 			err = ErrAttachmentUnreadable
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return "", wrapAttachmentContextError(err)
+	}
 	if maxRunes <= 0 {
 		maxRunes = defaultAttachmentMaxRunes
 	}
@@ -184,17 +229,32 @@ func ExtractAttachmentText(path string, maxRunes int) (out string, err error) {
 	if rerr != nil {
 		return "", rerr
 	}
+	if err := ctx.Err(); err != nil {
+		return "", wrapAttachmentContextError(err)
+	}
+	opCtx, cancel := context.WithTimeout(ctx, defaultAttachmentTimeout)
+	defer cancel()
+	targetRunes := attachmentTargetRunes(maxRunes)
 	var raw string
 	switch ext {
 	case ".docx":
-		raw, err = extractDocxText(data)
+		raw, err = extractDocxText(opCtx, data, targetRunes)
 	case ".xlsx":
-		raw, err = extractXLSXText(data)
+		raw, err = extractXLSXText(opCtx, data, targetRunes)
 	case ".pdf":
-		raw, err = extractPDFText(data)
+		raw, err = extractPDFText(opCtx, data, targetRunes)
 	}
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return "", wrapAttachmentContextError(ctxErr)
+		}
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return "", wrapAttachmentContextError(err)
+		}
 		return "", err
+	}
+	if err := opCtx.Err(); err != nil {
+		return "", wrapAttachmentContextError(err)
 	}
 	raw = normalizeExtractedText(raw)
 	raw = redact.Scrub(raw)
@@ -276,7 +336,10 @@ func findZipFile(zr *zip.Reader, name string) *zip.File {
 	return nil
 }
 
-func extractDocxText(data []byte) (string, error) {
+func extractDocxText(ctx context.Context, data []byte, targetRunes int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return "", ErrAttachmentUnreadable
@@ -289,10 +352,21 @@ func extractDocxText(data []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	dec := xml.NewDecoder(bytes.NewReader(xmlData))
 	var b strings.Builder
 	inText := false
+	collected := 0
+	steps := 0
 	for {
+		if steps&0x7F == 0 {
+			if err := ctx.Err(); err != nil {
+				return "", err
+			}
+		}
+		steps++
 		tok, terr := dec.Token()
 		if terr != nil {
 			if errors.Is(terr, io.EOF) {
@@ -314,6 +388,10 @@ func extractDocxText(data []byte) (string, error) {
 		case xml.CharData:
 			if inText {
 				b.Write(t)
+				collected += utf8.RuneCount(t)
+				if targetRunes > 0 && collected >= targetRunes {
+					return b.String(), nil
+				}
 			}
 		case xml.EndElement:
 			switch t.Name.Local {
@@ -331,16 +409,29 @@ func extractDocxText(data []byte) (string, error) {
 			break
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	return b.String(), nil
 }
 
-func parseSharedStrings(xmlData []byte) []string {
+func parseSharedStrings(ctx context.Context, xmlData []byte) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var out []string
 	dec := xml.NewDecoder(bytes.NewReader(xmlData))
 	var current strings.Builder
 	inSI := false
 	inText := false
+	steps := 0
 	for {
+		if steps&0xFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		steps++
 		tok, err := dec.Token()
 		if err != nil {
 			break
@@ -366,15 +457,21 @@ func parseSharedStrings(xmlData []byte) []string {
 				inSI = false
 				out = append(out, current.String())
 				if len(out) >= 200000 {
-					return out
+					return out, nil
 				}
 			}
 		}
 	}
-	return out
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func parseWorksheetRows(xmlData []byte, shared []string) []string {
+func parseWorksheetRows(ctx context.Context, xmlData []byte, shared []string, maxRunes int) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	var rows []string
 	dec := xml.NewDecoder(bytes.NewReader(xmlData))
 	var rowCells []string
@@ -382,7 +479,15 @@ func parseWorksheetRows(xmlData []byte, shared []string) []string {
 	cellType := ""
 	inValue := false
 	inInlineText := false
+	totalRunes := 0
+	steps := 0
 	for {
+		if steps&0xFF == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		steps++
 		tok, err := dec.Token()
 		if err != nil {
 			break
@@ -437,15 +542,25 @@ func parseWorksheetRows(xmlData []byte, shared []string) []string {
 				line := strings.TrimRight(strings.Join(rowCells, "\t"), " \t")
 				if strings.TrimSpace(line) != "" {
 					rows = append(rows, line)
+					totalRunes += utf8.RuneCountInString(line) + 1
+					if maxRunes > 0 && totalRunes >= maxRunes {
+						return rows, nil
+					}
 				}
 				rowCells = rowCells[:0]
 			}
 		}
 	}
-	return rows
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return rows, nil
 }
 
-func extractXLSXText(data []byte) (string, error) {
+func extractXLSXText(ctx context.Context, data []byte, targetRunes int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	zr, err := zip.NewReader(bytes.NewReader(data), int64(len(data)))
 	if err != nil {
 		return "", ErrAttachmentUnreadable
@@ -456,7 +571,10 @@ func extractXLSXText(data []byte) (string, error) {
 		if rerr != nil {
 			return "", rerr
 		}
-		shared = parseSharedStrings(xmlData)
+		shared, err = parseSharedStrings(ctx, xmlData)
+		if err != nil {
+			return "", err
+		}
 	}
 	var lines []string
 	totalRunes := 0
@@ -465,6 +583,12 @@ func extractXLSXText(data []byte) (string, error) {
 		"xl/worksheets/sheet2.xml",
 		"xl/worksheets/sheet3.xml",
 	} {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if targetRunes > 0 && totalRunes >= targetRunes {
+			break
+		}
 		sheet := findZipFile(zr, name)
 		if sheet == nil {
 			continue
@@ -473,16 +597,24 @@ func extractXLSXText(data []byte) (string, error) {
 		if rerr != nil {
 			return "", rerr
 		}
-		for _, row := range parseWorksheetRows(xmlData, shared) {
+		remaining := targetRunes - totalRunes
+		if targetRunes > 0 && remaining <= 0 {
+			break
+		}
+		rows, rerr := parseWorksheetRows(ctx, xmlData, shared, remaining)
+		if rerr != nil {
+			return "", rerr
+		}
+		for _, row := range rows {
 			lines = append(lines, row)
 			totalRunes += utf8.RuneCountInString(row) + 1
-			if totalRunes > maxExtractedRawRunes {
+			if targetRunes > 0 && totalRunes >= targetRunes {
 				break
 			}
 		}
-		if totalRunes > maxExtractedRawRunes {
-			break
-		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	if len(lines) == 0 {
 		return "", ErrAttachmentUnreadable
@@ -492,16 +624,37 @@ func extractXLSXText(data []byte) (string, error) {
 
 // ---- pure-Go PDF text extraction ----
 
-func extractPDFText(data []byte) (string, error) {
+func extractPDFText(ctx context.Context, data []byte, targetRunes int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	if len(data) == 0 {
 		return "", ErrAttachmentUnreadable
 	}
 	if encryptedPDFRe.Match(data) {
 		return "", ErrAttachmentUnreadable
 	}
-	primary, primaryErr := extractPDFWithLib(data)
+	if targetRunes <= 0 {
+		targetRunes = minAttachmentTargetRunes
+	}
+	primary, primaryErr := extractPDFWithLib(ctx, data, targetRunes)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	primary = normalizeExtractedText(primary)
-	fallback, fallbackErr := extractPDFRaw(data)
+	pstats := statsForPDFText(primary)
+	// Skip the expensive raw stream scan when the primary library extractor
+	// already produced clean text.
+	if primaryErr == nil && pstats.replacement == 0 && (pstats.cjk > 0 || pstats.letters >= 20) {
+		if strings.TrimSpace(primary) == "" {
+			return "", ErrAttachmentUnreadable
+		}
+		return primary, nil
+	}
+	fallback, fallbackErr := extractPDFRaw(ctx, data, targetRunes)
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	fallback = normalizeExtractedText(fallback)
 	chosen := choosePDFText(primary, primaryErr, fallback, fallbackErr)
 	if strings.TrimSpace(chosen) == "" {
@@ -510,16 +663,22 @@ func extractPDFText(data []byte) (string, error) {
 	return chosen, nil
 }
 
-func extractPDFWithLib(data []byte) (text string, err error) {
+func extractPDFWithLib(ctx context.Context, data []byte, targetRunes int) (text string, err error) {
 	defer func() {
 		if r := recover(); r != nil {
 			text = ""
 			err = ErrAttachmentUnreadable
 		}
 	}()
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
 	reader, rerr := pdf.NewReader(bytes.NewReader(data), int64(len(data)))
 	if rerr != nil {
 		return "", ErrAttachmentUnreadable
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	pages := reader.NumPage()
 	if pages <= 0 {
@@ -528,9 +687,19 @@ func extractPDFWithLib(data []byte) (text string, err error) {
 	if pages > maxPDFPages {
 		pages = maxPDFPages
 	}
+	if targetRunes <= 0 {
+		targetRunes = minAttachmentTargetRunes
+	}
 	var b strings.Builder
 	fonts := make(map[string]*pdf.Font)
+	collected := 0
 	for i := 1; i <= pages; i++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if collected >= targetRunes {
+			break
+		}
 		page := reader.Page(i)
 		if page.V.IsNull() {
 			continue
@@ -541,15 +710,25 @@ func extractPDFWithLib(data []byte) (text string, err error) {
 				fonts[name] = &f
 			}
 		}
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
 		pageText, perr := page.GetPlainText(fonts)
 		if perr != nil {
 			continue
 		}
 		b.WriteString(pageText)
 		b.WriteByte('\n')
+		collected += utf8.RuneCountInString(pageText) + 1
+		if collected >= targetRunes {
+			break
+		}
 		if b.Len() > maxPDFTextBytes {
 			break
 		}
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	return b.String(), nil
 }
@@ -607,11 +786,24 @@ func choosePDFText(primary string, primaryErr error, fallback string, fallbackEr
 	return ""
 }
 
-func extractPDFRaw(data []byte) (string, error) {
+func extractPDFRaw(ctx context.Context, data []byte, targetRunes int) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	if targetRunes <= 0 {
+		targetRunes = minAttachmentTargetRunes
+	}
 	var out strings.Builder
+	collected := 0
 	streamCount := 0
 	pos := 0
 	for pos < len(data) && streamCount < maxPDFStreams {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if collected >= targetRunes {
+			break
+		}
 		idx := bytes.Index(data[pos:], []byte("stream"))
 		if idx < 0 {
 			break
@@ -650,17 +842,31 @@ func extractPDFRaw(data []byte) (string, error) {
 			pos = payloadStart + endIdx + len("endstream")
 			continue
 		}
-		streamText := extractPDFContentText(maybeInflatePDFStream(payload, dict))
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		decoded := maybeInflatePDFStream(payload, dict)
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		streamText := extractPDFContentText(decoded)
 		if streamText != "" {
 			if out.Len() > 0 {
 				out.WriteByte('\n')
 			}
 			out.WriteString(streamText)
+			collected += utf8.RuneCountInString(streamText) + 1
+			if collected >= targetRunes {
+				break
+			}
 			if out.Len() > maxPDFTextBytes {
 				break
 			}
 		}
 		pos = payloadStart + endIdx + len("endstream")
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	s := strings.TrimSpace(out.String())
 	if s == "" {
