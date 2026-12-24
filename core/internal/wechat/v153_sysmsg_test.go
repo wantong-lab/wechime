@@ -16,10 +16,10 @@ func mapResolver(m map[string]string) func(string) string {
 }
 
 func TestV153FormatSysMsgTemplate(t *testing.T) {
-	xmlPayload := `<?xml version="1.0" encoding="UTF-8"?><sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA["$username$"邀请"$names$"加入了群聊]]></plain><template><![CDATA["$username$"邀请"$names$"加入了群聊]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_inviter]]></username><nickname><![CDATA[牛文奇-青岛港科技公司]]></nickname></member></memberlist></link><link name="names" type="link_profile"><memberlist><member><username><![CDATA[wxid_a]]></username><nickname><![CDATA[张三]]></nickname></member><member><username><![CDATA[wxid_b]]></username></member></memberlist><separator><![CDATA[和]]></separator></link></link_list></content_template></sysmsgtemplate></sysmsg>`
+	xmlPayload := `<?xml version="1.0" encoding="UTF-8"?><sysmsg type="sysmsgtemplate"><sysmsgtemplate><content_template type="tmpl_type_profile"><plain><![CDATA["$username$"邀请"$names$"加入了群聊]]></plain><template><![CDATA["$username$"邀请"$names$"加入了群聊]]></template><link_list><link name="username" type="link_profile"><memberlist><member><username><![CDATA[wxid_inviter]]></username><nickname><![CDATA[赵工-示例科技公司]]></nickname></member></memberlist></link><link name="names" type="link_profile"><memberlist><member><username><![CDATA[wxid_a]]></username><nickname><![CDATA[张三]]></nickname></member><member><username><![CDATA[wxid_b]]></username></member></memberlist><separator><![CDATA[和]]></separator></link></link_list></content_template></sysmsgtemplate></sysmsg>`
 	resolve := mapResolver(map[string]string{"wxid_b": "李四"})
 	got := FormatWeChatMessageContent(10000, xmlPayload, resolve)
-	want := `"牛文奇-青岛港科技公司"邀请"张三和李四"加入了群聊`
+	want := `"赵工-示例科技公司"邀请"张三和李四"加入了群聊`
 	if got != want {
 		t.Fatalf("template render = %q, want %q", got, want)
 	}
@@ -256,8 +256,8 @@ func TestV153FormatSysMsgVariants(t *testing.T) {
 		{
 			name:    "location poiname preferred",
 			msgType: 48,
-			content: `<msg><location poiname="青岛港大厦" label="市北区港华路"/></msg>`,
-			want:    `[位置] 青岛港大厦`,
+			content: `<msg><location poiname="示例大厦" label="市北区港华路"/></msg>`,
+			want:    `[位置] 示例大厦`,
 		},
 		{
 			name:    "location label fallback",
@@ -431,7 +431,7 @@ func TestV153ReaderFormatsSystemAndNonTextMessages(t *testing.T) {
 			{Talker: testGroup, Seq: 3, Time: base + 2, Type: 34, Content: `<msg><voicemsg voicelength="2600"/></msg>`},
 			{Talker: testGroup, Seq: 4, Time: base + 3, Type: 43, Content: `<msg><videomsg playlength="12"/></msg>`},
 			{Talker: testGroup, Seq: 5, Time: base + 4, Type: 47, Content: `<msg><emoji aeskey="aeskeysecret" cdnurl="http://cdn" tpauthkey="tpauthsecret" md5="abc"/></msg>`},
-			{Talker: testGroup, Seq: 6, Time: base + 5, Type: 48, Content: `<msg><location poiname="青岛港大厦" label="地址"/></msg>`},
+			{Talker: testGroup, Seq: 6, Time: base + 5, Type: 48, Content: `<msg><location poiname="示例大厦" label="地址"/></msg>`},
 			{Talker: testGroup, Seq: 7, Time: base + 6, Type: 42, Content: `<?xml version="1.0"?><msg username="wxid_zhang" nickname="王工名片"/>`},
 			{Talker: testGroup, Seq: 8, Time: base + 7, Type: 50, Content: `<msg><voipmsg><VoIPBubbleMsg><msg><![CDATA[通话时长 01:23]]></msg></VoIPBubbleMsg></voipmsg></msg>`},
 			{Talker: testGroup, Seq: 9, Time: base + 8, Type: 10000, Content: "wxid_zhang:\n你撤回了一条消息<a href=\"weixin://dl/revoke\">重新编辑</a>"},
@@ -459,7 +459,7 @@ func TestV153ReaderFormatsSystemAndNonTextMessages(t *testing.T) {
 		`[语音 3秒]`,
 		`[视频 12秒]`,
 		`[动画表情]`,
-		`[位置] 青岛港大厦`,
+		`[位置] 示例大厦`,
 		`[名片] 王工名片`,
 		`[通话] 通话时长 01:23`,
 		`你撤回了一条消息`,

@@ -30,6 +30,9 @@ var (
 	ErrMissingAPIKey = errors.New("llm: API key is not configured")
 	// ErrInvalidResponse indicates the model response could not be parsed.
 	ErrInvalidResponse = errors.New("llm: response did not contain valid task JSON")
+	// ErrMalformedResponse indicates structurally malformed task objects in an
+	// otherwise valid JSON response (retryable; preserves watermark on failure).
+	ErrMalformedResponse = fmt.Errorf("%w: malformed task objects", ErrInvalidResponse)
 )
 
 // HTTPStatusError reports a non-2xx HTTP response without including response
@@ -89,6 +92,9 @@ type ExtractRequest struct {
 	// UpdatesOnly restricts the model to appending updates to the provided
 	// open tasks (used by mention_only_sessions without any self signal).
 	UpdatesOnly bool
+	// SelfRoleProfile is optional non-secret user background rendered only in
+	// the user prompt background-data block (never in ownership rules).
+	SelfRoleProfile string
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision
@@ -396,17 +402,22 @@ func (c *Client) doExtract(ctx context.Context, body any) (ExtractResponse, erro
 			return ExtractResponse{}, err
 		}
 		content, err := c.doChat(ctx, body)
+		retry := false
 		if err == nil {
 			resp, perr := ParseExtractResponse(content)
-			if perr != nil {
-				// A structurally malformed answer is not automatically retried;
-				// defensive repair in ParseExtractResponse handles common LLM drift.
-				return ExtractResponse{}, perr
+			if perr == nil {
+				return resp, nil
 			}
-			return resp, nil
+			lastErr = perr
+			// A structurally malformed answer (e.g. a non-empty tasks array whose
+			// objects lack titles) is retried within the attempt budget; a final
+			// failure is returned so the orchestrator preserves the watermark.
+			retry = errors.Is(perr, ErrMalformedResponse)
+		} else {
+			lastErr = err
+			retry = isRetryable(ctx, err)
 		}
-		lastErr = err
-		if !isRetryable(ctx, err) || attempt == c.maxAttempts {
+		if !retry || attempt == c.maxAttempts {
 			break
 		}
 		delay := time.Duration(150*attempt*attempt) * time.Millisecond
@@ -741,22 +752,30 @@ func ParseExtractResponse(raw string) (ExtractResponse, error) {
 		return ExtractResponse{}, ErrInvalidResponse
 	}
 	text = stripCodeFence(text)
-	if resp, ok := tryParseExtractJSON(text); ok {
+	if resp, err := tryParseExtractJSON(text); err == nil {
 		return resp, nil
+	} else if errors.Is(err, ErrMalformedResponse) {
+		return ExtractResponse{}, err
 	}
 	// Extract the first balanced JSON object/array from surrounding prose.
 	if candidate, ok := extractBalancedJSON(text); ok {
-		if resp, parsed := tryParseExtractJSON(candidate); parsed {
+		if resp, err := tryParseExtractJSON(candidate); err == nil {
 			return resp, nil
+		} else if errors.Is(err, ErrMalformedResponse) {
+			return ExtractResponse{}, err
 		}
 		candidate2 := repairJSON(candidate)
-		if resp, parsed := tryParseExtractJSON(candidate2); parsed {
+		if resp, err := tryParseExtractJSON(candidate2); err == nil {
 			return resp, nil
+		} else if errors.Is(err, ErrMalformedResponse) {
+			return ExtractResponse{}, err
 		}
 	}
 	// Repair the whole text as a last resort.
-	if resp, parsed := tryParseExtractJSON(repairJSON(text)); parsed {
+	if resp, err := tryParseExtractJSON(repairJSON(text)); err == nil {
 		return resp, nil
+	} else if errors.Is(err, ErrMalformedResponse) {
+		return ExtractResponse{}, err
 	}
 	return ExtractResponse{}, ErrInvalidResponse
 }
@@ -799,25 +818,30 @@ func extractFence(s string) (string, bool) {
 	return strings.TrimSpace(s[:end]), true
 }
 
-func tryParseExtractJSON(text string) (ExtractResponse, bool) {
+var errNotTaskJSON = errors.New("llm: not task json")
+
+func tryParseExtractJSON(text string) (ExtractResponse, error) {
 	text = strings.TrimSpace(text)
 	if text == "" {
-		return ExtractResponse{}, false
+		return ExtractResponse{}, errNotTaskJSON
 	}
 	// Bare array of tasks.
 	if strings.HasPrefix(text, "[") {
 		var arr []TaskSuggestion
-		if err := json.Unmarshal([]byte(text), &arr); err == nil {
-			return ExtractResponse{Tasks: normalizeSuggestions(arr), Updates: []TaskUpdate{}}, true
+		if err := json.Unmarshal([]byte(text), &arr); err != nil {
+			return ExtractResponse{}, errNotTaskJSON
 		}
-		return ExtractResponse{}, false
+		if len(arr) > 0 && len(normalizeSuggestions(arr)) == 0 {
+			return ExtractResponse{}, ErrMalformedResponse
+		}
+		return ExtractResponse{Tasks: normalizeSuggestions(arr), Updates: []TaskUpdate{}}, nil
 	}
 	if !strings.HasPrefix(text, "{") {
-		return ExtractResponse{}, false
+		return ExtractResponse{}, errNotTaskJSON
 	}
 	var fields map[string]json.RawMessage
 	if err := json.Unmarshal([]byte(text), &fields); err != nil {
-		return ExtractResponse{}, false
+		return ExtractResponse{}, errNotTaskJSON
 	}
 	rawTasks, hasTasks := fields["tasks"]
 	rawUpdates, hasUpdates := fields["updates"]
@@ -825,9 +849,9 @@ func tryParseExtractJSON(text string) (ExtractResponse, bool) {
 		// Some models emit {"title": ...} directly for a single task.
 		var single TaskSuggestion
 		if err := json.Unmarshal([]byte(text), &single); err == nil && strings.TrimSpace(single.Title) != "" {
-			return ExtractResponse{Tasks: normalizeSuggestions([]TaskSuggestion{single}), Updates: []TaskUpdate{}}, true
+			return ExtractResponse{Tasks: normalizeSuggestions([]TaskSuggestion{single}), Updates: []TaskUpdate{}}, nil
 		}
-		return ExtractResponse{}, false
+		return ExtractResponse{}, errNotTaskJSON
 	}
 	resp := ExtractResponse{Tasks: []TaskSuggestion{}, Updates: []TaskUpdate{}}
 	if hasTasks {
@@ -835,12 +859,20 @@ func tryParseExtractJSON(text string) (ExtractResponse, bool) {
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var arr []TaskSuggestion
 			if err := json.Unmarshal(trimmed, &arr); err == nil {
-				resp.Tasks = normalizeSuggestions(arr)
+				if len(arr) > 0 {
+					normalized := normalizeSuggestions(arr)
+					if len(normalized) == 0 {
+						// A non-empty tasks array whose objects lack a usable title
+						// is a structural failure, distinct from {"tasks":[]}.
+						return ExtractResponse{}, ErrMalformedResponse
+					}
+					resp.Tasks = normalized
+				}
 			} else {
 				// {"tasks": {single object}} tolerance.
 				var single TaskSuggestion
 				if err := json.Unmarshal(trimmed, &single); err != nil || strings.TrimSpace(single.Title) == "" {
-					return ExtractResponse{}, false
+					return ExtractResponse{}, ErrMalformedResponse
 				}
 				resp.Tasks = normalizeSuggestions([]TaskSuggestion{single})
 			}
@@ -851,12 +883,12 @@ func tryParseExtractJSON(text string) (ExtractResponse, bool) {
 		if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
 			var updates []TaskUpdate
 			if err := json.Unmarshal(trimmed, &updates); err != nil {
-				return ExtractResponse{}, false
+				return ExtractResponse{}, ErrMalformedResponse
 			}
 			resp.Updates = normalizeUpdates(updates)
 		}
 	}
-	return resp, true
+	return resp, nil
 }
 
 func normalizeUpdates(in []TaskUpdate) []TaskUpdate {

@@ -3,7 +3,9 @@ package pipeline
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"regexp"
 	"strings"
+	"time"
 	"unicode"
 
 	"wx-todo-studio/core/internal/llm"
@@ -43,7 +45,14 @@ func DedupHash(account, talker, title, deadlineDate string) string {
 type DedupCandidate struct {
 	Title        string
 	DeadlineDate string
+	Status       string
+	CompletedAt  int64
+	UpdatedAt    int64
 }
+
+// completedDedupRetention is how long a completed task can still block a
+// fresh recurring task from being created.
+const completedDedupRetention = 7 * 24 * time.Hour
 
 // SameDeadlineWindow reports whether two deadlines fall in the same window
 // (same deadline day, including both undated).
@@ -144,9 +153,91 @@ func withinFuzzyThreshold(rn, ro []rune) bool {
 	return 1-float64(levenshtein(rn, ro))/float64(maxLen) >= fuzzySimilarityThreshold
 }
 
+var dedupIdentifierRe = regexp.MustCompile(`[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*|[甲乙丙丁戊己庚辛壬癸零〇一二两三四五六七八九十]`)
+
+// identifierTokens extracts alphanumeric identifier/project-tag tokens (and
+// single heavenly-stem CJK tags) that distinguish otherwise similar titles.
+func identifierTokens(title string) map[string]struct{} {
+	matches := dedupIdentifierRe.FindAllString(title, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+	out := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		out[strings.ToLower(m)] = struct{}{}
+	}
+	return out
+}
+
+func isIdentifyingToken(tok string) bool {
+	if tok == "" {
+		return false
+	}
+	if strings.ContainsAny(tok, "-_") || len([]rune(tok)) == 1 {
+		return true
+	}
+	for _, r := range tok {
+		if r >= '0' && r <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+// hasConflictingIdentifiers reports whether two titles carry distinct
+// identifying tokens (A vs B project tags, different numbers, CVE IDs, ports).
+func hasConflictingIdentifiers(a, b string) bool {
+	ta, tb := identifierTokens(a), identifierTokens(b)
+	if len(ta) == 0 || len(tb) == 0 {
+		return false
+	}
+	for tok := range ta {
+		if _, ok := tb[tok]; ok {
+			continue
+		}
+		if isIdentifyingToken(tok) {
+			return true
+		}
+	}
+	for tok := range tb {
+		if _, ok := ta[tok]; ok {
+			continue
+		}
+		if isIdentifyingToken(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func completedCandidateRetired(c DedupCandidate, now time.Time) bool {
+	if !strings.EqualFold(strings.TrimSpace(c.Status), "done") {
+		return false
+	}
+	ref := c.CompletedAt
+	if ref <= 0 {
+		ref = c.UpdatedAt
+	}
+	if ref <= 0 {
+		return false
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	return now.Sub(time.Unix(ref, 0)) > completedDedupRetention
+}
+
 // IsFuzzyDuplicate reports whether title matches any existing candidate within
 // the same deadline window by normalized containment or Levenshtein similarity.
+// It uses the current wall clock for completed-task retention.
 func IsFuzzyDuplicate(title, deadlineDate string, existing []DedupCandidate) bool {
+	return IsFuzzyDuplicateAt(title, deadlineDate, existing, time.Now())
+}
+
+// IsFuzzyDuplicateAt is IsFuzzyDuplicate evaluated at now: completed tasks
+// older than 7 days never block fresh recurring tasks, and distinct
+// alphanumeric identifiers / project tags are never fuzzy-merged.
+func IsFuzzyDuplicateAt(title, deadlineDate string, existing []DedupCandidate, now time.Time) bool {
 	norm := NormalizeTitle(title)
 	if norm == "" {
 		return true
@@ -155,12 +246,18 @@ func IsFuzzyDuplicate(title, deadlineDate string, existing []DedupCandidate) boo
 		if !SameDeadlineWindow(deadlineDate, c.DeadlineDate) {
 			continue
 		}
+		if completedCandidateRetired(c, now) {
+			continue
+		}
 		oldNorm := NormalizeTitle(c.Title)
 		if oldNorm == "" {
 			continue
 		}
 		if norm == oldNorm {
 			return true
+		}
+		if hasConflictingIdentifiers(title, c.Title) {
+			continue
 		}
 		rn, ro := []rune(norm), []rune(oldNorm)
 		if len(rn) >= 4 && len(ro) >= 4 {

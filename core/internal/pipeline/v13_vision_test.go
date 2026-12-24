@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -65,11 +66,13 @@ func (b *visionTestBackend) putErr(id string, err error) {
 }
 
 type visionTestExtractor struct {
-	mu         sync.Mutex
-	textCalls  []llm.ExtractRequest
-	imageCalls []llm.ImageExtractRequest
-	textReply  func(llm.ExtractRequest) ([]llm.TaskSuggestion, error)
-	imageReply func(llm.ImageExtractRequest) ([]llm.TaskSuggestion, error)
+	mu           sync.Mutex
+	textCalls    []llm.ExtractRequest
+	imageCalls   []llm.ImageExtractRequest
+	summaryCalls []llm.ImageSummaryRequest
+	textReply    func(llm.ExtractRequest) ([]llm.TaskSuggestion, error)
+	imageReply   func(llm.ImageExtractRequest) ([]llm.TaskSuggestion, error)
+	summaryReply func(llm.ImageSummaryRequest) (string, error)
 }
 
 func (e *visionTestExtractor) ExtractTasks(ctx context.Context, req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
@@ -100,6 +103,23 @@ func (e *visionTestExtractor) imageRequests() []llm.ImageExtractRequest {
 	return append([]llm.ImageExtractRequest(nil), e.imageCalls...)
 }
 
+func (e *visionTestExtractor) SummarizeImage(ctx context.Context, req llm.ImageSummaryRequest) (string, error) {
+	e.mu.Lock()
+	e.summaryCalls = append(e.summaryCalls, req)
+	reply := e.summaryReply
+	e.mu.Unlock()
+	if reply != nil {
+		return reply(req)
+	}
+	return "", nil
+}
+
+func (e *visionTestExtractor) summaryRequests() []llm.ImageSummaryRequest {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return append([]llm.ImageSummaryRequest(nil), e.summaryCalls...)
+}
+
 func (e *visionTestExtractor) textRequestCount() int {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -119,10 +139,16 @@ func TestVisionDisabledByDefaultSkipsImageWork(t *testing.T) {
 	}
 	backend := newVisionTestBackend(sessions, messages)
 	backend.putImage(imgID, &wechat.DecodedImage{Data: []byte("image-bytes"), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"})
-	ext := &visionTestExtractor{imageReply: func(req llm.ImageExtractRequest) ([]llm.TaskSuggestion, error) {
-		t.Fatal("ExtractFromImage must not be called when vision is disabled")
-		return nil, nil
-	}}
+	ext := &visionTestExtractor{
+		summaryReply: func(req llm.ImageSummaryRequest) (string, error) {
+			t.Fatal("SummarizeImage must not be called when vision is disabled")
+			return "", nil
+		},
+		textReply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
+			t.Fatal("ExtractTasks must not be called for a noise-only image session")
+			return nil, nil
+		},
+	}
 	cfg := config.Default()
 	cfg.LookbackHours = 3
 	if cfg.VisionEnabled {
@@ -135,8 +161,8 @@ func TestVisionDisabledByDefaultSkipsImageWork(t *testing.T) {
 	if len(backend.reads()) != 0 {
 		t.Fatalf("image reads = %v, want none", backend.reads())
 	}
-	if len(ext.imageRequests()) != 0 || ext.textRequestCount() != 0 {
-		t.Fatalf("unexpected LLM calls: image=%d text=%d", len(ext.imageRequests()), ext.textRequestCount())
+	if len(ext.summaryRequests()) != 0 || ext.textRequestCount() != 0 {
+		t.Fatalf("unexpected LLM calls: summary=%d text=%d", len(ext.summaryRequests()), ext.textRequestCount())
 	}
 	tasks, _, err := st.ListTasks(context.Background(), store.TaskFilter{})
 	if err != nil || len(tasks) != 0 {
@@ -188,24 +214,32 @@ func TestVisionEnabledBudgetNoiseDedupAndSourceAnchor(t *testing.T) {
 	backend.putImage(imgC, &wechat.DecodedImage{Data: dataC, Format: "png", MIME: "image/png", Encryption: "v1"})
 	backend.putImage(imgE, &wechat.DecodedImage{Data: []byte("image-E-bytes"), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"})
 
-	ext := &visionTestExtractor{imageReply: func(req llm.ImageExtractRequest) ([]llm.TaskSuggestion, error) {
-		switch req.ImageBase64 {
-		case base64.StdEncoding.EncodeToString(dataA):
-			return []llm.TaskSuggestion{
-				{Title: "提交实验报告", Detail: "周五前", Deadline: "2026-12-25", Priority: "high"},
-				{Title: "拼多多广告", Detail: "", Deadline: "", Priority: "low"},
-				{Title: "提交实验报告", Detail: "重复", Deadline: "2026-12-25", Priority: "normal"},
-				{Title: "无关事项", Detail: "含有广告字样", Deadline: "", Priority: "normal"},
-			}, nil
-		case base64.StdEncoding.EncodeToString(dataC):
-			return []llm.TaskSuggestion{
-				{Title: "准备答辩PPT", Detail: "下周一前", Deadline: "2026-12-28", Priority: "normal"},
-			}, nil
-		default:
-			t.Fatalf("unexpected vision request base64 %q", req.ImageBase64)
-			return nil, nil
-		}
-	}}
+	ext := &visionTestExtractor{
+		summaryReply: func(req llm.ImageSummaryRequest) (string, error) {
+			switch req.ImageBase64 {
+			case base64.StdEncoding.EncodeToString(dataA):
+				return `{"summary":"通知截图：周五前提交实验报告"}`, nil
+			case base64.StdEncoding.EncodeToString(dataC):
+				return `{"summary":"课程任务截图：下周一前准备答辩PPT"}`, nil
+			default:
+				t.Fatalf("unexpected vision request base64 %q", req.ImageBase64)
+				return "", nil
+			}
+		},
+		textReply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
+			switch {
+			case strings.Contains(req.Digest, "提交实验报告"):
+				return []llm.TaskSuggestion{
+					{Title: "提交实验报告", Detail: "周五前", Deadline: "2026-12-25", Priority: "high", Anchor: 1},
+					{Title: "提交实验报告", Detail: "重复", Deadline: "2026-12-25", Priority: "normal", Anchor: 1},
+				}, nil
+			case strings.Contains(req.Digest, "准备答辩PPT"):
+				return []llm.TaskSuggestion{{Title: "准备答辩PPT", Detail: "下周一前", Deadline: "2026-12-28", Priority: "normal", Anchor: 1}}, nil
+			default:
+				return []llm.TaskSuggestion{}, nil
+			}
+		},
+	}
 	cfg := config.Default()
 	cfg.LookbackHours = 3
 	cfg.VisionEnabled = true
@@ -226,9 +260,9 @@ func TestVisionEnabledBudgetNoiseDedupAndSourceAnchor(t *testing.T) {
 	if len(reads) != 4 || reads[0] != imgA || reads[1] != imgB || reads[2] != imgFail || reads[3] != imgC {
 		t.Fatalf("image reads = %v, want [%s %s %s %s]", reads, imgA, imgB, imgFail, imgC)
 	}
-	reqs := ext.imageRequests()
+	reqs := ext.summaryRequests()
 	if len(reqs) != 2 {
-		t.Fatalf("vision LLM calls = %d, want 2", len(reqs))
+		t.Fatalf("vision summary calls = %d, want 2", len(reqs))
 	}
 	if reqs[0].SessionName != "A联系人" || reqs[0].SenderName != "王工" ||
 		reqs[0].MIMEType != "image/jpeg" || reqs[0].Strictness != "balanced" || reqs[0].Now != now {
@@ -241,11 +275,10 @@ func TestVisionEnabledBudgetNoiseDedupAndSourceAnchor(t *testing.T) {
 		reqs[1].MIMEType != "image/png" || reqs[1].ImageBase64 != base64.StdEncoding.EncodeToString(dataC) {
 		t.Fatalf("second vision request = %+v", reqs[1])
 	}
-	if ext.textRequestCount() != 0 {
-		t.Fatalf("text LLM calls = %d, want 0", ext.textRequestCount())
+	if len(ext.imageRequests()) != 0 {
+		t.Fatalf("legacy ExtractFromImage calls = %d, want 0", len(ext.imageRequests()))
 	}
-
-	if res.SessionsFailed != 0 || res.TasksCreated != 2 || res.TasksDeduplicated != 1 {
+	if res.SessionsFailed != 0 || res.TasksCreated != 2 || res.TasksDeduplicated != 1 || res.ImagesSkipped != 1 {
 		t.Fatalf("sync result = %+v", res)
 	}
 	tasks, _, err := st.ListTasks(context.Background(), store.TaskFilter{})
@@ -258,12 +291,6 @@ func TestVisionEnabledBudgetNoiseDedupAndSourceAnchor(t *testing.T) {
 	}
 	if len(tasks) != 2 {
 		t.Fatalf("tasks = %+v", tasks)
-	}
-	if _, ok := byTitle["拼多多广告"]; ok {
-		t.Fatal("noise keyword title was not filtered")
-	}
-	if _, ok := byTitle["无关事项"]; ok {
-		t.Fatal("noise keyword detail was not filtered")
 	}
 	taskA, ok := byTitle["提交实验报告"]
 	if !ok {
@@ -307,8 +334,8 @@ func TestVisionLLMFailurePreservesWatermark(t *testing.T) {
 	}
 	backend := newVisionTestBackend(sessions, messages)
 	backend.putImage(imgID, &wechat.DecodedImage{Data: []byte("image-data"), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"})
-	ext := &visionTestExtractor{imageReply: func(req llm.ImageExtractRequest) ([]llm.TaskSuggestion, error) {
-		return nil, errors.New("vision backend unavailable")
+	ext := &visionTestExtractor{summaryReply: func(req llm.ImageSummaryRequest) (string, error) {
+		return "", errors.New("vision backend unavailable")
 	}}
 	cfg := config.Default()
 	cfg.LookbackHours = 3
@@ -333,8 +360,8 @@ func TestVisionLLMFailurePreservesWatermark(t *testing.T) {
 	if err != nil || len(tasks) != 0 {
 		t.Fatalf("tasks = %v %v", tasks, err)
 	}
-	if len(ext.imageRequests()) != 1 {
-		t.Fatalf("vision calls = %d, want 1", len(ext.imageRequests()))
+	if len(ext.summaryRequests()) != 1 || ext.textRequestCount() != 0 {
+		t.Fatalf("vision calls = %d text calls = %d, want 1/0", len(ext.summaryRequests()), ext.textRequestCount())
 	}
 }
 
@@ -349,7 +376,7 @@ func TestVisionEnabledWithNonVisionExtractorSkips(t *testing.T) {
 	}
 	backend := newVisionTestBackend(sessions, messages)
 	backend.putImage(imgID, &wechat.DecodedImage{Data: []byte("image-data"), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"})
-	// The plain fakeExtractor does not implement ImageExtractor.
+	// The plain fakeExtractor does not implement ImageSummarizer.
 	ext := &fakeExtractor{}
 	cfg := config.Default()
 	cfg.LookbackHours = 3

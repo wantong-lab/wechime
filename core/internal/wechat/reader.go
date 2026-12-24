@@ -1038,7 +1038,7 @@ func (r *Reader) filterMessageDBsByTimeRange(ctx context.Context, dbs []messageD
 		if upper > 0 && mdb.startTime > upper {
 			continue
 		}
-		if lower > 0 && mdb.endTime <= lower {
+		if lower > 0 && mdb.endTime < lower {
 			continue
 		}
 		out = append(out, mdb)

@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"wx-todo-studio/core/internal/redact"
 )
 
 // SystemPrompt instructs the model to extract personal to-dos from one chat
@@ -22,6 +24,13 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 - deadline 必须忠实原文时间（不要编造）；比赛/报名/提交/审核/考试等有明确截止日期时输出标准 YYYY-MM-DD HH:MM 或 YYYY-MM-DD，无时间则留空字符串。
 - priority 只能是 high / normal / low。
 - 只输出 JSON，不要解释、不要 Markdown 代码块、不要生成聊天回复。
+
+主目标与卡点表述规范：
+- title 必须概括最终要达成的业务目标或交付结果（例如「为某客户堡垒机续期维保」），严禁把前置报错、登录失败或准备步骤当作标题（例如「处理账号过期问题」）。若消息/截图中的报错、账号过期、凭证失效等只是完成目标的当前卡点，必须把最终目标写进 title，把当前卡点/进展/下一步写进 detail。
+- detail 简明写清「当前卡点 / 进展 / 下一步」，不要把原始日志、整段数字或敏感凭证抄入。
+- 纯报错弹窗、纯错误提示截图、裸验证码/远程协助码或临时密码，若没有任何可执行的目标、请求或截止时间，严禁生成独立待办。
+- 「稍等」「等一下」表示等待或尚未完成，严禁视为已完成，也不要据此生成完成类更新。
+- 图片行以「[图片摘要: ...]」呈现客观截图描述，不是发件人亲口陈述；不得把图片摘要里的文字当作「我」发言、被 @ 或自我承接的证据，归属判断只依据真实角色标记与真实作者正文。
 
 精准度规则：
 1. 同事件合并：同一会话中围绕同一件事/同一交付物的多个步骤（如“看报告→测绕过→做优化”），合并为 1 条待办，把具体步骤写进 detail，不要拆成多条碎片待办。
@@ -43,7 +52,7 @@ const SystemPrompt = `你是一个精准、克制的中文个人待办提炼助�
 const (
 	strictGuidance = `提炼严格度（strict）：只提炼明确需要「我」采取行动的具体承诺，或带有清晰截止时间的任务；忽略模糊提议、可选活动、他人之间的事务以及尚未确认的安排。`
 
-	relaxedGuidance = `提炼严格度（relaxed）：可适当纳入较温和的后续跟进、试探性提醒、待确认安排，以及明确涉及「我」或团队协作的隐含任务。`
+	relaxedGuidance = `提炼严格度（relaxed）：可适当纳入较温和的后续跟进、试探性提醒与待确认安排，但仍必须基于明确的消息证据，不得臆测未出现的任务或把他人事务归为「我」。`
 )
 
 // NormalizeExtractStrictness canonicalizes a strictness setting; unknown values
@@ -99,10 +108,24 @@ func BuildUserPrompt(req ExtractRequest) string {
 	if req.UpdatesOnly {
 		modeLine = "\n\n仅更新模式：本段未检测到对我的直接点名/指派，严禁新建 tasks（tasks 必须为 []），只允许在 updates 中补充「本会话已有未完成待办」的进展。"
 	}
+	background := fmt.Sprintf("当前时间：%s", now.Format("2006-01-02 15:04"))
+	if profile := formatSelfRoleProfile(req.SelfRoleProfile); profile != "" {
+		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + profile
+	}
 	return fmt.Sprintf(
-		"当前时间：%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
-		now.Format("2006-01-02 15:04"), open, done, sessionOpen, digestBlock, modeLine,
+		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 8 条，勿重复新建）：\n%s\n\n%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]}。",
+		background, open, done, sessionOpen, digestBlock, modeLine,
 	)
+}
+
+// formatSelfRoleProfile scrubs and bounds the optional non-secret role profile
+// rendered only inside the user prompt background-data block.
+func formatSelfRoleProfile(raw string) string {
+	s := redact.Scrub(strings.Join(strings.Fields(strings.TrimSpace(raw)), " "))
+	if r := []rune(s); len(r) > 300 {
+		s = string(r[:300])
+	}
+	return s
 }
 
 // maxRenderedSelfAliases bounds the number of self aliases rendered into
@@ -288,23 +311,38 @@ func formatSelfNamesCompact(raw []string, limit int) string {
 	return strings.Join(cleaned, "、")
 }
 
+const (
+	maxPromptTitleRunes = 60
+	maxTitleBlockRunes  = 900
+)
+
 func formatTitleBlock(titles []string, limit int) string {
-	if len(titles) == 0 {
+	if len(titles) == 0 || limit <= 0 {
 		return "（无）"
 	}
 	seen := make(map[string]struct{}, len(titles))
 	lines := make([]string, 0, limit)
+	budget := maxTitleBlockRunes
 	for _, raw := range titles {
-		t := strings.Join(strings.Fields(raw), " ")
+		t := strings.Join(strings.Fields(redact.Scrub(raw)), " ")
 		if t == "" {
 			continue
+		}
+		if r := []rune(t); len(r) > maxPromptTitleRunes {
+			t = string(r[:maxPromptTitleRunes]) + "…"
 		}
 		if _, dup := seen[t]; dup {
 			continue
 		}
+		line := "- " + t
+		lc := len([]rune(line)) + 1
+		if len(lines) > 0 && lc > budget {
+			break
+		}
 		seen[t] = struct{}{}
-		lines = append(lines, "- "+t)
-		if len(lines) >= limit {
+		lines = append(lines, line)
+		budget -= lc
+		if len(lines) >= limit || budget <= 0 {
 			break
 		}
 	}

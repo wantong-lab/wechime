@@ -23,7 +23,7 @@ func v16Clock() (time.Time, int64) {
 }
 
 func v16GroupSession(lastTS int64) wechat.Session {
-	return wechat.Session{Username: v16GroupTalker, DisplayName: "青岛港项目群", IsGroup: true, LastTimestamp: lastTS}
+	return wechat.Session{Username: v16GroupTalker, DisplayName: "示例项目群", IsGroup: true, LastTimestamp: lastTS}
 }
 
 func v16RunGroup(t *testing.T, msgs []wechat.Message, ext TaskExtractor, cfg config.Config, now time.Time, base int64) (*SyncResult, *store.Store, *fakeExtractor) {
@@ -43,7 +43,7 @@ func v16RunGroup(t *testing.T, msgs []wechat.Message, ext TaskExtractor, cfg con
 func TestV16GroupOwnershipGateQingdaoPort(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{{
-		Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 		Content:         "@启明星辰-田详亮 明天下午三点前提交港口安全报告",
 		AtOthers:        "启明星辰-田详亮",
 		HasOtherMention: true,
@@ -79,7 +79,7 @@ func TestV16GroupOwnershipGateQingdaoPort(t *testing.T) {
 func TestV16GroupOwnershipGateUnresolvedStranger(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{{
-		Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 		Content: "请尽快处理这份材料", HasOtherMention: true,
 	}}
 	ext := &fakeExtractor{reply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
@@ -107,7 +107,7 @@ func TestV16GroupOwnershipGateUnresolvedStranger(t *testing.T) {
 func TestV16GroupOwnershipGateSelfPastDisplayCap(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{{
-		Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 		Content: "请第八位同事确认方案", AtSelf: true, HasOtherMention: true,
 		AtOthers: "甲、乙、丙、丁、戊、己",
 	}}
@@ -138,7 +138,7 @@ func TestV16GroupOwnershipGateSelfPastDisplayCap(t *testing.T) {
 func TestV16GroupOwnershipGateUnrelatedSelfSupport(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{
-		{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 			Content: "@田工 明天前提交出口测试报告", AtOthers: "田工", HasOtherMention: true},
 		{Seq: 2, Time: base + 1, Type: 1, IsSelf: true, Content: "会议室订好了"},
 	}
@@ -163,7 +163,7 @@ func TestV16GroupOwnershipGateUnrelatedSelfSupport(t *testing.T) {
 func TestV16GroupOwnershipGateSelfClaimSupportAnchor(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{
-		{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 			Content: "@田工 明天前提交出口测试报告", AtOthers: "田工", HasOtherMention: true},
 		{Seq: 2, Time: base + 1, Type: 1, IsSelf: true, Content: "出口我来测"},
 	}
@@ -192,7 +192,7 @@ func TestV16GroupOwnershipGateSelfClaimSupportAnchor(t *testing.T) {
 func TestV16QuoteReferAtAllNotAuthored(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{{
-		Seq: 1, Time: base, Type: 49, Sender: "wxid_niu", SenderName: "牛文奇",
+		Seq: 1, Time: base, Type: 49, Sender: "wxid_zhao", SenderName: "赵工",
 		Content: "回复 王工「@所有人 明天下午三点前提交报告」：通知取消",
 		Quote:   &wechat.MessageQuote{ReferSender: "王工", ReferContent: "@所有人 明天下午三点前提交报告"},
 	}}
@@ -301,7 +301,7 @@ func TestV16UpdatesStrictIsolation(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{
 		{Seq: 1, Time: base, Type: 1, IsSelf: true, Content: "我来处理出口测试"},
-		{Seq: 2, Time: base + 1, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		{Seq: 2, Time: base + 1, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 			Content: "@田工 明天提交报告", AtOthers: "田工", HasOtherMention: true},
 	}
 	backend := newFakeBackend([]wechat.Session{v16GroupSession(base + 2)}, map[string][]wechat.Message{v16GroupTalker: msgs})
@@ -316,7 +316,7 @@ func TestV16UpdatesStrictIsolation(t *testing.T) {
 		task, err := st.CreateTask(ctx, store.Task{
 			Title: title, Detail: detail, Status: "todo", Priority: "normal",
 			SourceType: "wechat", SourceAccount: account, SourceTalker: v16GroupTalker,
-			SourceTalkerName: "青岛港项目群",
+			SourceTalkerName: "示例项目群",
 		})
 		if err != nil {
 			t.Fatalf("seed %s: %v", title, err)
@@ -433,8 +433,11 @@ func TestV16GroupVisionRequestContext(t *testing.T) {
 	backend := newVisionTestBackend([]wechat.Session{v16GroupSession(base + 10)}, map[string][]wechat.Message{v16GroupTalker: msgs})
 	backend.putImage(imgID, &wechat.DecodedImage{Data: []byte("relevant-screenshot"), Format: "jpg", MIME: "image/jpeg", Encryption: "plaintext"})
 	ext := &visionTestExtractor{
-		imageReply: func(req llm.ImageExtractRequest) ([]llm.TaskSuggestion, error) {
-			return []llm.TaskSuggestion{{Title: "处理截图事项", Ownership: "self"}}, nil
+		summaryReply: func(req llm.ImageSummaryRequest) (string, error) {
+			return `{"summary":"截图显示项目通知：周五前提交报价单"}`, nil
+		},
+		textReply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
+			return []llm.TaskSuggestion{{Title: "处理截图事项", Ownership: "self", Anchor: 2}}, nil
 		},
 	}
 	cfg := config.Default()
@@ -447,9 +450,12 @@ func TestV16GroupVisionRequestContext(t *testing.T) {
 	if err != nil {
 		t.Fatalf("RunSync: %v", err)
 	}
-	reqs := ext.imageRequests()
+	reqs := ext.summaryRequests()
 	if len(reqs) != 1 {
-		t.Fatalf("vision calls = %d, want 1", len(reqs))
+		t.Fatalf("vision summary calls = %d, want 1", len(reqs))
+	}
+	if len(ext.imageRequests()) != 0 {
+		t.Fatalf("legacy ExtractFromImage calls = %d, want 0", len(ext.imageRequests()))
 	}
 	req := reqs[0]
 	if !req.IsGroup || req.IsSelf || req.AtSelf || req.HasOtherMention {
@@ -462,7 +468,7 @@ func TestV16GroupVisionRequestContext(t *testing.T) {
 		t.Fatalf("TasksCreated = %d, want 1", res.TasksCreated)
 	}
 	tasks, _, _ := st.ListTasks(context.Background(), store.TaskFilter{})
-	if len(tasks) != 1 || tasks[0].SourceSeq != 1 || tasks[0].SourceTime != base {
+	if len(tasks) != 1 || tasks[0].SourceSeq != 2 || tasks[0].SourceTime != base+10 {
 		t.Fatalf("vision task = %+v", tasks)
 	}
 }
@@ -475,11 +481,11 @@ func TestV16BatchOverlapBoundary(t *testing.T) {
 	for i := 1; i <= 23; i++ {
 		msgs = append(msgs, wechat.Message{
 			Seq: int64(i), Time: base + int64(i), Type: 1,
-			Sender: "wxid_niu", SenderName: "牛文奇", Content: fmt.Sprintf("进度同步第%d条", i),
+			Sender: "wxid_zhao", SenderName: "赵工", Content: fmt.Sprintf("进度同步第%d条", i),
 		})
 	}
 	msgs = append(msgs,
-		wechat.Message{Seq: 24, Time: base + 24, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		wechat.Message{Seq: 24, Time: base + 24, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 			Content: "@田工 明天前提交出口测试报告", AtOthers: "田工", HasOtherMention: true},
 		wechat.Message{Seq: 25, Time: base + 25, Type: 1, IsSelf: true, Content: "出口我来测"},
 	)
@@ -527,7 +533,7 @@ func TestV16MentionOnlySessions(t *testing.T) {
 	cfg.MentionOnlySessions = []string{v16GroupTalker}
 
 	// (a) no self signal, no open tasks -> 0 LLM calls, watermark advances.
-	msgs := []wechat.Message{{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "明天下午三点前提交报价单"}}
+	msgs := []wechat.Message{{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "明天下午三点前提交报价单"}}
 	ext := &fakeExtractor{reply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
 		return []llm.TaskSuggestion{{Title: "提交报价单", Ownership: "self", Anchor: 1}}, nil
 	}}
@@ -554,14 +560,14 @@ func TestV16MentionOnlySessions(t *testing.T) {
 
 	// (b) open personal task exists -> updates-only LLM call, tasks rejected.
 	backend := newFakeBackend([]wechat.Session{v16GroupSession(base + 1)}, map[string][]wechat.Message{
-		v16GroupTalker: {{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "出口测试改到周五下午三点"}},
+		v16GroupTalker: {{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "出口测试改到周五下午三点"}},
 	})
 	updExt := &updateExtractor{}
 	orch, st2 := newTestOrchestrator(t, backend, updExt, cfg, now, nil)
 	ctx := context.Background()
 	openTask, err := st2.CreateTask(ctx, store.Task{
 		Title: "已有出口测试", Detail: "旧", Status: "todo", Priority: "normal",
-		SourceType: "wechat", SourceAccount: "acct1", SourceTalker: v16GroupTalker, SourceTalkerName: "青岛港项目群",
+		SourceType: "wechat", SourceAccount: "acct1", SourceTalker: v16GroupTalker, SourceTalkerName: "示例项目群",
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -595,7 +601,7 @@ func TestV16MentionOnlySessions(t *testing.T) {
 	cfgSelf := config.Default()
 	cfgSelf.LookbackHours = 3
 	cfgSelf.MentionOnlySessions = []string{v16GroupTalker}
-	msgsSelf := []wechat.Message{{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "请你明天提交报告", AtSelf: true}}
+	msgsSelf := []wechat.Message{{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "请你明天提交报告", AtSelf: true}}
 	extSelf := &fakeExtractor{reply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
 		return []llm.TaskSuggestion{{Title: "提交报告", Ownership: "self", Anchor: 1}}, nil
 	}}
@@ -646,7 +652,7 @@ func TestV16WatermarkLexicographicOrchestrator(t *testing.T) {
 func TestV16WeakAtAllTextDoesNotOverrideOthersMention(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{{
-		Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇",
+		Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工",
 		Content: "@所有人 @田工 明天前提交报告", HasOtherMention: true, AtOthers: "田工",
 		AtAll: true, AtAllText: true,
 	}}
@@ -675,10 +681,10 @@ func TestV16WeakAtAllTextDoesNotOverrideOthersMention(t *testing.T) {
 func TestV16ContextOnlyRetentionAndZeroActionableDrop(t *testing.T) {
 	now, base := v16Clock()
 	msgs := []wechat.Message{
-		{Seq: 1, Time: base, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "明天下午三点前提交报告"},
+		{Seq: 1, Time: base, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "明天下午三点前提交报告"},
 		{Seq: 2, Time: base + 1, Type: 1, IsSelf: true, Content: "收到"},
 		{Seq: 3, Time: base + 2, Type: 1, Sender: "wxid_tian", SenderName: "田工", Content: "好的"},
-		{Seq: 4, Time: base + 3, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "谢谢"},
+		{Seq: 4, Time: base + 3, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "谢谢"},
 	}
 	cfg := config.Default()
 	cfg.LookbackHours = 3
@@ -708,7 +714,7 @@ func TestV16ContextOnlyRetentionAndZeroActionableDrop(t *testing.T) {
 	noiseOnly := []wechat.Message{
 		{Seq: 1, Time: base, Type: 1, IsSelf: true, Content: "收到"},
 		{Seq: 2, Time: base + 1, Type: 1, Sender: "wxid_tian", SenderName: "田工", Content: "好的"},
-		{Seq: 3, Time: base + 2, Type: 1, Sender: "wxid_niu", SenderName: "牛文奇", Content: "谢谢"},
+		{Seq: 3, Time: base + 2, Type: 1, Sender: "wxid_zhao", SenderName: "赵工", Content: "谢谢"},
 	}
 	ext2 := &fakeExtractor{reply: func(req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
 		t.Fatal("LLM must not be called for context_only-only session")

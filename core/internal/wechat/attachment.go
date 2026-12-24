@@ -75,6 +75,14 @@ func validateAttachmentFileName(fileName string) error {
 // (O(1)); when ts <= 0 it scans at most the 6 newest YYYY-MM directories.
 // Targets must be non-symlink regular files with 0 < size <= 8 MiB.
 func LocateAttachmentFile(accountDir, fileName string, ts int64) (string, error) {
+	return LocateAttachmentFileWithSize(accountDir, fileName, ts, 0)
+}
+
+// LocateAttachmentFileWithSize behaves like LocateAttachmentFile and, when
+// expectedSize > 0, rejects candidates whose on-disk size does not match the
+// message's recorded FileSize so same-filename files from other groups/months
+// are never mixed up.
+func LocateAttachmentFileWithSize(accountDir, fileName string, ts int64, expectedSize int64) (string, error) {
 	if strings.TrimSpace(accountDir) == "" {
 		return "", ErrAttachmentNotFound
 	}
@@ -125,6 +133,9 @@ func LocateAttachmentFile(accountDir, fileName string, ts int64) (string, error)
 		}
 		if fi.Size() > MaxAttachmentBytes {
 			sawTooLarge = true
+			continue
+		}
+		if expectedSize > 0 && fi.Size() != expectedSize {
 			continue
 		}
 		return candidate, nil

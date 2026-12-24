@@ -43,6 +43,8 @@ const (
 	MaxSelfAliasRunes = 32
 	// MaxMentionOnlySessions bounds exact talker IDs that require a self signal.
 	MaxMentionOnlySessions = 200
+	// MaxSelfRoleProfileRunes bounds the free-form user role/background profile.
+	MaxSelfRoleProfileRunes = 300
 )
 
 // Config is the non-secret persisted settings document.
@@ -66,6 +68,7 @@ type Config struct {
 	WatchSessions            []string `json:"watch_sessions"`
 	IgnoreSessions           []string `json:"ignore_sessions"`
 	SelfAliases              []string `json:"self_aliases"`
+	SelfRoleProfile          string   `json:"self_role_profile"`
 	MentionOnlySessions      []string `json:"mention_only_sessions"`
 	ExtractStrictness        string   `json:"extract_strictness"`
 	NoiseKeywords            []string `json:"noise_keywords"`
@@ -129,6 +132,18 @@ func NormalizeReminderListName(raw string) string {
 	return cleaned
 }
 
+// NormalizeSelfRoleProfile collapses control characters/whitespace to single
+// spaces and trims the free-form role profile.
+func NormalizeSelfRoleProfile(raw string) string {
+	cleaned := strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, raw)
+	return strings.Join(strings.Fields(cleaned), " ")
+}
+
 // Normalize canonicalizes field values and aliases.
 func (c *Config) Normalize() {
 	c.LLMBackend = strings.ToLower(strings.TrimSpace(c.LLMBackend))
@@ -148,6 +163,7 @@ func (c *Config) Normalize() {
 	c.RemindersListName = NormalizeReminderListName(c.RemindersListName)
 	c.WeChatAccount = strings.TrimSpace(c.WeChatAccount)
 	c.WeChatRoot = strings.TrimSpace(c.WeChatRoot)
+	c.SelfRoleProfile = NormalizeSelfRoleProfile(c.SelfRoleProfile)
 
 	seen := make(map[string]struct{}, len(c.WatchSessions))
 	cleaned := make([]string, 0, len(c.WatchSessions))
@@ -322,6 +338,9 @@ func (c Config) Validate() error {
 	}
 	if len(c.MentionOnlySessions) > MaxMentionOnlySessions {
 		return fmt.Errorf("%w: mention_only_sessions must contain at most %d entries", ErrInvalidConfig, MaxMentionOnlySessions)
+	}
+	if utf8.RuneCountInString(c.SelfRoleProfile) > MaxSelfRoleProfileRunes {
+		return fmt.Errorf("%w: self_role_profile must be at most %d characters", ErrInvalidConfig, MaxSelfRoleProfileRunes)
 	}
 	return nil
 }

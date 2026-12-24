@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/ulid"
 )
 
@@ -69,14 +70,15 @@ type TaskPatch struct {
 
 // TaskFilter controls ListTasks filtering, sorting and pagination.
 type TaskFilter struct {
-	Status   string
-	Priority string
-	Platform string
-	Search   string
-	Sort     string
-	Limit    int
-	Offset   int
-	Now      time.Time
+	Status     string
+	Priority   string
+	Platform   string
+	SourceType string
+	Search     string
+	Sort       string
+	Limit      int
+	Offset     int
+	Now        time.Time
 }
 
 const taskColumns = `id, title, detail, status, priority, platform, source_type,
@@ -127,8 +129,10 @@ func normalizePriority(s string) (string, error) {
 
 func (s *Store) normalizeTask(t *Task, now time.Time) error {
 	t.ID = strings.TrimSpace(t.ID)
-	t.Title = strings.TrimSpace(t.Title)
-	t.Detail = strings.TrimSpace(t.Detail)
+	// Scrub secret-looking tokens BEFORE length validation/storage so tasks
+	// never persist raw credentials from any write path (Create/Update/API).
+	t.Title = strings.TrimSpace(redact.Scrub(strings.TrimSpace(t.Title)))
+	t.Detail = strings.TrimSpace(redact.Scrub(strings.TrimSpace(t.Detail)))
 	if t.Title == "" {
 		return fmt.Errorf("%w: title must not be empty", ErrInvalidInput)
 	}
@@ -159,7 +163,7 @@ func (s *Store) normalizeTask(t *Task, now time.Time) error {
 	t.SourceAccount = strings.TrimSpace(t.SourceAccount)
 	t.SourceTalker = strings.TrimSpace(t.SourceTalker)
 	t.SourceTalkerName = strings.TrimSpace(t.SourceTalkerName)
-	t.Deadline = strings.TrimSpace(t.Deadline)
+	t.Deadline = strings.TrimSpace(redact.Scrub(strings.TrimSpace(t.Deadline)))
 	t.DeadlineDate = strings.TrimSpace(t.DeadlineDate)
 	t.DeadlineTime = strings.TrimSpace(t.DeadlineTime)
 	t.EarlyStartDate = strings.TrimSpace(t.EarlyStartDate)
@@ -473,21 +477,28 @@ func (s *Store) ClearDone(ctx context.Context) (int64, error) {
 // deduplicated; missing IDs are ignored. It returns the number of matched rows
 // affected.
 func (s *Store) BulkUpdateTasks(ctx context.Context, ids []string, action string) (int64, error) {
+	affected, _, err := s.BulkUpdateTasksDetailed(ctx, ids, action)
+	return affected, err
+}
+
+// BulkUpdateTasksDetailed is BulkUpdateTasks returning both the exact count
+// and the IDs of rows actually modified/deleted in statement order.
+func (s *Store) BulkUpdateTasksDetailed(ctx context.Context, ids []string, action string) (int64, []string, error) {
 	if err := s.ensureOpen(); err != nil {
-		return 0, err
+		return 0, nil, err
 	}
 	action = strings.ToLower(strings.TrimSpace(action))
 	switch action {
 	case "done", "todo", "delete":
 	default:
-		return 0, fmt.Errorf("%w: action must be done, todo or delete", ErrInvalidInput)
+		return 0, nil, fmt.Errorf("%w: action must be done, todo or delete", ErrInvalidInput)
 	}
 	cleaned := make([]string, 0, len(ids))
 	seen := make(map[string]struct{}, len(ids))
 	for _, raw := range ids {
 		id := strings.TrimSpace(raw)
 		if id == "" {
-			return 0, fmt.Errorf("%w: task id must not be empty", ErrInvalidInput)
+			return 0, nil, fmt.Errorf("%w: task id must not be empty", ErrInvalidInput)
 		}
 		if _, dup := seen[id]; dup {
 			continue
@@ -496,10 +507,11 @@ func (s *Store) BulkUpdateTasks(ctx context.Context, ids []string, action string
 		cleaned = append(cleaned, id)
 	}
 	if len(cleaned) == 0 {
-		return 0, fmt.Errorf("%w: ids must not be empty", ErrInvalidInput)
+		return 0, nil, fmt.Errorf("%w: ids must not be empty", ErrInvalidInput)
 	}
 	now := s.now().Unix()
 	var affected int64
+	affectedIDs := make([]string, 0, len(cleaned))
 	err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
 		var stmt *sql.Stmt
 		var err error
@@ -542,14 +554,17 @@ func (s *Store) BulkUpdateTasks(ctx context.Context, ids []string, action string
 			if rowsErr != nil {
 				return fmt.Errorf("store: bulk rows affected: %w", rowsErr)
 			}
-			affected += n
+			if n > 0 {
+				affected += n
+				affectedIDs = append(affectedIDs, id)
+			}
 		}
 		return nil
 	})
 	if err != nil {
-		return 0, err
+		return 0, nil, err
 	}
-	return affected, nil
+	return affected, affectedIDs, nil
 }
 
 // ListTasks returns filtered/sorted/paginated tasks and the pre-pagination count.
@@ -587,6 +602,15 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]Task, int, error
 	if plat := strings.ToLower(strings.TrimSpace(f.Platform)); plat != "" {
 		where = append(where, "platform = ?")
 		args = append(args, plat)
+	}
+	if src := strings.ToLower(strings.TrimSpace(f.SourceType)); src != "" {
+		switch src {
+		case "wechat", "manual":
+			where = append(where, "source_type = ?")
+			args = append(args, src)
+		default:
+			return nil, 0, fmt.Errorf("%w: source_type must be wechat or manual", ErrInvalidInput)
+		}
 	}
 	if search := strings.TrimSpace(f.Search); search != "" {
 		pat := "%" + escapeLike(strings.ToLower(search)) + "%"
@@ -628,6 +652,19 @@ func (s *Store) ListTasks(ctx context.Context, f TaskFilter) ([]Task, int, error
 		tasks = tasks[:f.Limit]
 	}
 	return tasks, total, nil
+}
+
+// CountDoneTasks returns the total number of status='done' tasks across the
+// entire database, independent of pagination or list filters.
+func (s *Store) CountDoneTasks(ctx context.Context) (int, error) {
+	if err := s.ensureOpen(); err != nil {
+		return 0, err
+	}
+	var n int
+	if err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM tasks WHERE status = 'done'").Scan(&n); err != nil {
+		return 0, fmt.Errorf("store: count done tasks: %w", err)
+	}
+	return n, nil
 }
 
 func escapeLike(s string) string {

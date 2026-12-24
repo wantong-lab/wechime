@@ -25,7 +25,7 @@ import (
 	"wx-todo-studio/core/internal/wechat"
 )
 
-const version = "0.1.0"
+const version = "1.7.0"
 
 type managerConfigProvider struct {
 	m *config.Manager
@@ -82,9 +82,6 @@ func run() int {
 	if err != nil {
 		logger.Error("open app store failed", "error", err.Error())
 		return 1
-	}
-	if n, err := st.FailInterruptedSyncRuns(sigCtx); err == nil && n > 0 {
-		logger.Warn("marked interrupted sync runs as failed", "count", n)
 	}
 	cfgMgr, err := config.NewManager(home.ConfigPath)
 	if err != nil {
@@ -143,14 +140,23 @@ func run() int {
 		_ = st.Close()
 		return 1
 	}
+	// Acquire the exclusive socket lock BEFORE touching interrupted sync runs so
+	// a second instance can never rewrite a live daemon's running run rows.
 	if err := srv.Listen(); err != nil {
 		if errors.Is(err, api.ErrAlreadyRunning) {
 			logger.Error("core-daemon already running; refusing to start a second instance")
 		} else {
 			logger.Error("bind unix socket failed", "error", err.Error())
 		}
+		_ = orch.Close()
+		_ = wechatSvc.Close()
 		_ = st.Close()
 		return 1
+	}
+	if n, err := st.FailInterruptedSyncRuns(sigCtx); err != nil {
+		logger.Warn("mark interrupted sync runs failed", "error", err.Error())
+	} else if n > 0 {
+		logger.Warn("marked interrupted sync runs as failed", "count", n)
 	}
 	logger.Info("core-daemon started", "socket", home.SocketPath, "version", version)
 
@@ -189,20 +195,21 @@ func run() int {
 		logger.Warn("scheduler shutdown incomplete")
 	}
 	schedTimer.Stop()
-	// Shut down the API first: it cancels active request contexts so long
-	// handlers (decrypt/LLM test/import) return and release their resources.
-	srvCtx, cancelSrv := context.WithTimeout(context.Background(), 10*time.Second)
-	if err := srv.Shutdown(srvCtx); err != nil {
-		logger.Warn("server shutdown incomplete", "error", err.Error())
-	}
-	cancelSrv()
-	// Wait for any background sync (and its in-flight LLM/decrypt work) before
-	// closing the application store.
+	// Finish the orchestrator BEFORE the API server releases the exclusive
+	// socket lock: no background sync/LLM/decrypt work may survive past the
+	// point another instance can bind the socket.
 	orchCtx, cancelOrch := context.WithTimeout(context.Background(), 15*time.Second)
 	if err := orch.Shutdown(orchCtx); err != nil {
 		logger.Warn("orchestrator shutdown incomplete", "error", err.Error())
 	}
 	cancelOrch()
+	// Then gracefully stop the API (canceling active request contexts) and
+	// release the socket lock.
+	srvCtx, cancelSrv := context.WithTimeout(context.Background(), 10*time.Second)
+	if err := srv.Shutdown(srvCtx); err != nil {
+		logger.Warn("server shutdown incomplete", "error", err.Error())
+	}
+	cancelSrv()
 	if err := wechatSvc.Close(); err != nil {
 		logger.Warn("wechat service close failed", "error", err.Error())
 	}

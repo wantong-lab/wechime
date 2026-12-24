@@ -400,27 +400,36 @@ const (
 
 // DigestEntry is one message admitted to a digest batch. Overlap marks a
 // read-only copy of a trailing line from the previous batch ([前文]).
+// ImageSummary carries an objective image caption in a side channel; it is
+// NEVER written back into Msg.Content.
 type DigestEntry struct {
-	Msg     wechat.Message
-	Overlap bool
+	Msg           wechat.Message
+	Overlap       bool
+	ImageSummary  string
+	OriginalIndex int
 }
 
 // DigestLineMeta is the structured batch index entry for one emitted digest
-// line (1-based lineNum -> message, overlap flag, kind).
+// line (1-based lineNum -> message, overlap flag, kind, side image summary).
 type DigestLineMeta struct {
-	LineNum     int
-	Msg         wechat.Message
-	IsOverlap   bool
-	ContextOnly bool
-	Kind        MessageClass
+	LineNum       int
+	Msg           wechat.Message
+	IsOverlap     bool
+	ContextOnly   bool
+	Kind          MessageClass
+	ImageSummary  string
+	OriginalIndex int
 }
 
 // DigestBatch is one bounded digest batch with its overlap prefix and native
-// owned messages.
+// owned messages. OwnEntries/OverlapEntries retain per-entry side metadata and
+// original indices; Own/Overlap keep the legacy message-only view.
 type DigestBatch struct {
-	Entries []DigestEntry
-	Own     []wechat.Message
-	Overlap []wechat.Message
+	Entries        []DigestEntry
+	Own            []wechat.Message
+	Overlap        []wechat.Message
+	OwnEntries     []DigestEntry
+	OverlapEntries []DigestEntry
 }
 
 func collapseDigestText(s string) string {
@@ -484,6 +493,58 @@ func formatDigestMessageText(m wechat.Message, maxLineRunes int) (string, bool) 
 	return text, true
 }
 
+// digestImageSummaryLineLimit matches the attachment digest line allowance so
+// an image caption (<= 500 runes) plus its "[图片摘要: ...]" wrapper is never
+// clipped away while the line itself stays bounded.
+const digestImageSummaryLineLimit = 800
+
+// classifyDigestEntry classifies one digest entry. A type=3 image carrying a
+// non-empty side-table caption is actionable even when Msg.Content is the
+// "[图片]" placeholder, so pure-image 1-on-1 notifications are never dropped.
+func classifyDigestEntry(ent DigestEntry) MessageClass {
+	if ent.Msg.Type == 3 && strings.TrimSpace(ent.ImageSummary) != "" {
+		return ClassActionable
+	}
+	return ClassifyMessage(ent.Msg)
+}
+
+// formatDigestEntryText renders the body text for one digest entry using the
+// side-table ImageSummary when present (never mutating Msg.Content).
+func formatDigestEntryText(ent DigestEntry, maxLineRunes int) (string, bool) {
+	if ent.Msg.Type == 3 && strings.TrimSpace(ent.ImageSummary) != "" {
+		summary := collapseDigestText(ent.ImageSummary)
+		if summary != "" {
+			text := "[图片摘要: " + summary + "]"
+			if base := collapseDigestText(ent.Msg.Content); base != "" &&
+				!placeholderOnlyRe.MatchString(base) && !strings.EqualFold(base, "[图片]") {
+				text = base + " " + text
+			}
+			limit := maxLineRunes
+			if limit > 0 && limit < digestImageSummaryLineLimit {
+				limit = digestImageSummaryLineLimit
+			}
+			if limit > 0 {
+				if r := []rune(text); len(r) > limit {
+					text = string(r[:limit]) + "…"
+				}
+			}
+			return text, true
+		}
+	}
+	return formatDigestMessageText(ent.Msg, maxLineRunes)
+}
+
+// renderDigestEntry formats one digest entry with the shared renderer used by
+// both batching and final digest construction.
+func renderDigestEntry(lineNum int, ent DigestEntry, name string, isGroup bool, loc *time.Location, maxLineRunes int) (string, MessageClass, bool) {
+	text, ok := formatDigestEntryText(ent, maxLineRunes)
+	if !ok {
+		return "", ClassNoise, false
+	}
+	cls := classifyDigestEntry(ent)
+	return renderDigestLine(lineNum, ent.Msg, name, isGroup, loc, text, cls, ent.Overlap), cls, true
+}
+
 // renderDigestRole renders role, mention tags and optional context_only marker.
 func renderDigestLine(lineNum int, m wechat.Message, name string, isGroup bool, loc *time.Location, text string, cls MessageClass, overlap bool) string {
 	var b strings.Builder
@@ -545,20 +606,18 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 	}
 	name := digestSessionName(sessionName)
 	type candidate struct {
-		msg     wechat.Message
-		text    string
+		ent     DigestEntry
 		cls     MessageClass
 		overlap bool
 	}
 	cands := make([]candidate, 0, len(entries))
 	nonOverlapIdx := make([]int, 0, len(entries))
 	for _, ent := range entries {
-		text, ok := formatDigestMessageText(ent.Msg, o.MaxLineRunes)
-		if !ok {
+		if _, ok := formatDigestEntryText(ent, o.MaxLineRunes); !ok {
 			continue
 		}
 		idx := len(cands)
-		cands = append(cands, candidate{msg: ent.Msg, text: text, cls: ClassifyMessage(ent.Msg), overlap: ent.Overlap})
+		cands = append(cands, candidate{ent: ent, cls: classifyDigestEntry(ent), overlap: ent.Overlap})
 		if !ent.Overlap {
 			nonOverlapIdx = append(nonOverlapIdx, idx)
 		}
@@ -586,17 +645,22 @@ func BuildDigestEntries(sessionName string, isGroup bool, entries []DigestEntry,
 	overlapRunes := 0
 	for i, c := range cands {
 		lineNum := i + 1
-		line := renderDigestLine(lineNum, c.msg, name, isGroup, o.Location, c.text, c.cls, c.overlap)
+		line, cls, ok := renderDigestEntry(lineNum, c.ent, name, isGroup, o.Location, o.MaxLineRunes)
+		if !ok {
+			continue
+		}
 		lines = append(lines, line)
 		if c.overlap {
 			overlapRunes += utf8.RuneCountInString(line) + 1
 		}
 		metas = append(metas, DigestLineMeta{
-			LineNum:     lineNum,
-			Msg:         c.msg,
-			IsOverlap:   c.overlap,
-			ContextOnly: c.cls == ClassContextOnly,
-			Kind:        c.cls,
+			LineNum:       lineNum,
+			Msg:           c.ent.Msg,
+			IsOverlap:     c.overlap,
+			ContextOnly:   cls == ClassContextOnly,
+			Kind:          cls,
+			ImageSummary:  c.ent.ImageSummary,
+			OriginalIndex: c.ent.OriginalIndex,
 		})
 	}
 	body := strings.Join(lines, "\n")
@@ -625,59 +689,77 @@ func digestSessionName(sessionName string) string {
 	return name
 }
 
-// chunkDigestBatches partitions messages into chronological batches that each
-// fit inside the digest line/rune bounds without dropping any whole message.
-// Batches after the first are prefixed with up to 2 read-only [前文] trailing
-// lines from the previous batch so cross-boundary request/reply pairs stay
-// connected without advancing watermarks or allowing tasks on overlap lines.
+// chunkDigestBatches partitions messages into chronological digest batches.
+// It is a compatibility wrapper around chunkDigestEntryBatches.
 func chunkDigestBatches(sessionName string, isGroup bool, msgs []wechat.Message) []DigestBatch {
-	if len(msgs) == 0 {
+	entries := make([]DigestEntry, len(msgs))
+	for i, m := range msgs {
+		entries[i] = DigestEntry{Msg: m, OriginalIndex: i}
+	}
+	return chunkDigestEntryBatches(sessionName, isGroup, entries)
+}
+
+// chunkDigestEntryBatches partitions entries into chronological batches that
+// each fit inside the digest line/rune bounds without dropping any whole
+// message. Batches after the first are prefixed with up to 2 read-only [前文]
+// trailing entries from the previous batch so cross-boundary request/reply
+// pairs stay connected without advancing watermarks or allowing tasks on
+// overlap lines. Both batching and final construction render through the same
+// renderDigestEntry helper.
+func chunkDigestEntryBatches(sessionName string, isGroup bool, entries []DigestEntry) []DigestBatch {
+	if len(entries) == 0 {
 		return nil
 	}
 	name := digestSessionName(sessionName)
-	batches := make([]DigestBatch, 0, (len(msgs)+digestDefaultMaxLines-1)/digestDefaultMaxLines)
-	var cur []wechat.Message
+	batches := make([]DigestBatch, 0, (len(entries)+digestDefaultMaxLines-1)/digestDefaultMaxLines)
+	var cur []DigestEntry
 	cost := 0
 	flush := func() {
 		if len(cur) == 0 {
 			return
 		}
-		b := DigestBatch{Own: cur}
+		b := DigestBatch{OwnEntries: cur}
+		b.Own = make([]wechat.Message, len(cur))
+		for i, e := range cur {
+			b.Own[i] = e.Msg
+		}
 		batches = append(batches, b)
 		cur = nil
 		cost = 0
 	}
-	for _, m := range msgs {
-		text, ok := formatDigestMessageText(m, digestDefaultMaxLineRunes)
+	for _, ent := range entries {
+		text, ok := formatDigestEntryText(ent, digestDefaultMaxLineRunes)
 		lc := 0
 		if ok {
-			rendered := renderDigestLine(0, m, name, isGroup, time.Local, text, ClassifyMessage(m), false)
+			cls := classifyDigestEntry(ent)
+			rendered := renderDigestLine(0, ent.Msg, name, isGroup, time.Local, text, cls, false)
 			lc = utf8.RuneCountInString(rendered) + digestLinePrefixBudget
 		}
 		if len(cur) > 0 && (len(cur) >= digestDefaultMaxLines || (lc > 0 && cost+lc > digestDefaultMaxRunes)) {
 			flush()
 		}
-		cur = append(cur, m)
+		cur = append(cur, ent)
 		cost += lc
 	}
 	flush()
 	for i := range batches {
 		b := &batches[i]
-		b.Entries = make([]DigestEntry, 0, len(b.Own)+2)
+		b.Entries = make([]DigestEntry, 0, len(b.OwnEntries)+2)
 		if i > 0 {
-			prevOwn := batches[i-1].Own
+			prevOwn := batches[i-1].OwnEntries
 			start := len(prevOwn) - 2
 			if start < 0 {
 				start = 0
 			}
 			for _, pm := range prevOwn[start:] {
-				b.Entries = append(b.Entries, DigestEntry{Msg: pm, Overlap: true})
-				b.Overlap = append(b.Overlap, pm)
+				oe := pm
+				oe.Overlap = true
+				b.Entries = append(b.Entries, oe)
+				b.OverlapEntries = append(b.OverlapEntries, oe)
+				b.Overlap = append(b.Overlap, oe.Msg)
 			}
 		}
-		for _, m := range b.Own {
-			b.Entries = append(b.Entries, DigestEntry{Msg: m})
-		}
+		b.Entries = append(b.Entries, b.OwnEntries...)
 	}
 	return batches
 }

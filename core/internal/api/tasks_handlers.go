@@ -29,14 +29,15 @@ func mapTaskError(w http.ResponseWriter, err error) {
 func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	filter := store.TaskFilter{
-		Status:   q.Get("status"),
-		Priority: q.Get("priority"),
-		Platform: q.Get("platform"),
-		Search:   q.Get("q"),
-		Sort:     q.Get("sort"),
-		Limit:    200,
-		Offset:   0,
-		Now:      s.opts.Now(),
+		Status:     q.Get("status"),
+		Priority:   q.Get("priority"),
+		Platform:   q.Get("platform"),
+		SourceType: q.Get("source_type"),
+		Search:     q.Get("q"),
+		Sort:       q.Get("sort"),
+		Limit:      200,
+		Offset:     0,
+		Now:        s.opts.Now(),
 	}
 	if filter.Search == "" {
 		filter.Search = q.Get("search")
@@ -70,15 +71,21 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		mapTaskError(w, err)
 		return
 	}
+	doneTotal, err := s.opts.Store.CountDoneTasks(r.Context())
+	if err != nil {
+		mapTaskError(w, err)
+		return
+	}
 	now := filter.Now
 	for i := range tasks {
 		pipeline.EnrichTask(&tasks[i], now)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":    true,
-		"tasks": tasks,
-		"total": total,
-		"count": len(tasks),
+		"ok":         true,
+		"tasks":      tasks,
+		"total":      total,
+		"done_total": doneTotal,
+		"count":      len(tasks),
 	})
 }
 
@@ -178,7 +185,8 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	} else if req.DueText != nil {
 		newDeadline = req.DueText
 	}
-	needLead := req.Title != nil || req.Detail != nil || newDeadline != nil
+	explicitClearDeadline := newDeadline != nil && strings.TrimSpace(*newDeadline) == ""
+	needLead := req.Title != nil || req.Detail != nil || (newDeadline != nil && !explicitClearDeadline)
 	// Recompute derived fields inside the serialized store transaction so
 	// concurrent PATCH requests cannot overwrite them from stale reads.
 	updated, err := s.opts.Store.UpdateTaskWith(r.Context(), id, func(task *store.Task) error {
@@ -200,15 +208,22 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		if newDeadline != nil {
 			task.Deadline = *newDeadline
 		}
-		if needLead {
-			created := time.Time{}
-			if task.CreatedAt > 0 {
-				created = time.Unix(task.CreatedAt, 0).In(now.Location())
-			}
+		if explicitClearDeadline {
+			// Explicit deadline: "" clears all derived deadline metadata and
+			// must NOT be re-inferred from title/detail.
+			task.Deadline = ""
+			task.DeadlineAt = 0
+			task.DeadlineDate = ""
+			task.DeadlineTime = ""
+			task.LeadDays = 0
+			task.LeadCategory = "none"
+			task.EarlyStartDate = ""
+		} else if needLead {
 			title := strings.TrimSpace(task.Title)
 			detail := strings.TrimSpace(task.Detail)
 			deadline := strings.TrimSpace(task.Deadline)
-			lt := pipeline.ParseLeadTime(deadline, title, detail, created, now)
+			// Relative deadlines (明天/本周五) are evaluated against edit time.
+			lt := pipeline.ParseLeadTime(deadline, title, detail, time.Time{}, now)
 			task.DeadlineAt = lt.DeadlineAt
 			task.DeadlineDate = lt.DeadlineDate
 			task.DeadlineTime = lt.DeadlineTime
@@ -298,20 +313,22 @@ func (s *Server) handleBulkTasks(w http.ResponseWriter, r *http.Request) {
 		seen[id] = struct{}{}
 		ids = append(ids, id)
 	}
-	affected, err := s.opts.Store.BulkUpdateTasks(r.Context(), ids, action)
+	affected, affectedIDs, err := s.opts.Store.BulkUpdateTasksDetailed(r.Context(), ids, action)
 	if err != nil {
 		mapTaskError(w, err)
 		return
 	}
 	s.hub.Publish("task.changed", map[string]any{
-		"action":   "bulk",
-		"op":       action,
-		"affected": affected,
+		"action":       "bulk",
+		"op":           action,
+		"affected":     affected,
+		"affected_ids": affectedIDs,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok":       true,
-		"affected": affected,
-		"action":   action,
+		"ok":           true,
+		"affected":     affected,
+		"affected_ids": affectedIDs,
+		"action":       action,
 	})
 }
 
@@ -450,6 +467,9 @@ type restoreTaskRequest struct {
 	SourceMsgSeq     int64  `json:"source_msg_seq"`
 	SourceSeq        int64  `json:"source_seq"`
 	SourceTime       int64  `json:"source_time"`
+	CreatedAt        int64  `json:"created_at"`
+	CompletedAt      int64  `json:"completed_at"`
+	DeadlineDate     string `json:"deadline_date"`
 }
 
 func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +499,14 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		seq = req.SourceSeq
 	}
 	now := s.opts.Now()
+	if req.CreatedAt < 0 || req.CompletedAt < 0 {
+		writeError(w, http.StatusBadRequest, "created_at/completed_at must not be negative")
+		return
+	}
+	createdAt := now.Unix()
+	if req.CreatedAt > 0 {
+		createdAt = req.CreatedAt
+	}
 	task := store.Task{
 		Title:            title,
 		Detail:           strings.TrimSpace(req.Detail),
@@ -492,11 +520,17 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		SourceSeq:        seq,
 		SourceTime:       req.SourceTime,
 		Deadline:         deadline,
-		CreatedAt:        now.Unix(),
+		CreatedAt:        createdAt,
 		UpdatedAt:        now.Unix(),
+		CompletedAt:      req.CompletedAt,
 	}
 	if task.Priority == "" {
 		task.Priority = "normal"
+	}
+	if task.Status == "" && req.CompletedAt > 0 {
+		// Preserve completed_at when a caller restores a completed task
+		// snapshot without explicitly repeating status=done.
+		task.Status = "done"
 	}
 	if task.Status == "" {
 		task.Status = "todo"
@@ -507,7 +541,12 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 	if task.SourceType == "" {
 		task.SourceType = "manual"
 	}
+	// Preserve the original created_at so relative deadlines ("明天") resolve
+	// against the original creation time instead of shifting to today.
 	pipeline.ApplyLeadTime(&task, now)
+	if explicitDate := strings.TrimSpace(req.DeadlineDate); explicitDate != "" {
+		task.DeadlineDate = explicitDate
+	}
 	if task.SourceTalker != "" {
 		task.DedupHash = pipeline.DedupHash(task.SourceAccount, task.SourceTalker, task.Title, task.DeadlineDate)
 	}
