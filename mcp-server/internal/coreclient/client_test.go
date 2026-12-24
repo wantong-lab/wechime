@@ -125,7 +125,7 @@ func TestDoJSONSuccessAndRequestShape(t *testing.T) {
 
 	client := New(sock)
 	defer client.CloseIdleConnections()
-	query := url.Values{"q": {"hello world"}, "status": {"pending"}}
+	query := url.Values{"q": {"hello world"}, "status": {"todo"}}
 	raw, err := client.DoJSON(context.Background(), http.MethodPost, "/v1/tasks", query, map[string]any{"title": "写周报"}, 0)
 	if err != nil {
 		t.Fatalf("DoJSON: %v", err)
@@ -140,7 +140,7 @@ func TestDoJSONSuccessAndRequestShape(t *testing.T) {
 	if seen.method != http.MethodPost || seen.path != "/v1/tasks" {
 		t.Fatalf("seen method/path = %s %s", seen.method, seen.path)
 	}
-	if seen.query.Get("q") != "hello world" || seen.query.Get("status") != "pending" {
+	if seen.query.Get("q") != "hello world" || seen.query.Get("status") != "todo" {
 		t.Fatalf("query not propagated: %v", seen.query)
 	}
 	if seen.body["title"] != "写周报" {

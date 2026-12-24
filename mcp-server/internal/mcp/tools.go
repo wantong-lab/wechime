@@ -16,15 +16,26 @@ import (
 	"wx-todo-studio/mcp-server/internal/redact"
 )
 
+const (
+	todoTitleMaxRunes = 120
+	todoTitleMaxBytes = 500
+	todoListLimitMax  = 1000
+	maxListOffset     = int64(9007199254740991)
+)
+
 var (
-	taskIDPattern    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
-	taskStatusRegexp = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9_-]{0,31}$`)
+	taskIDPattern = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`)
 
 	syncModeIncremental = "incremental"
 	syncModeRescan      = "rescan"
 
-	minLookbackHours int64 = 1
-	maxLookbackHours int64 = 8760
+	minLookbackHours int64 = 0
+	maxLookbackHours int64 = 720
+
+	todoListStatuses  = []string{"all", "todo", "done"}
+	todoDoneStatuses  = []string{"todo", "done"}
+	todoListSources   = []string{"wechat", "manual"}
+	todoListSortModes = []string{"smart", "lead_time", "deadline", "priority", "created", "updated", "title"}
 )
 
 // contentBlock is an MCP text content block.
@@ -44,25 +55,50 @@ func toolDefinitions() []map[string]any {
 	return []map[string]any{
 		{
 			"name":        "todo_list",
-			"description": "List local todo tasks with optional filters. Read-only: does not modify WeChat or task data.",
+			"description": "List local todo tasks with optional filters, sorting and pagination. Read-only: does not modify WeChat or task data.",
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"status": map[string]any{
 						"type":        "string",
-						"description": "Filter by task status (for example pending or done).",
+						"enum":        todoListStatuses,
+						"default":     "all",
+						"description": "Filter by task status: todo, done, or all (default).",
 					},
 					"priority": map[string]any{
 						"type":        "string",
-						"description": "Filter by task priority (for example low, medium, high, urgent).",
+						"description": "Filter by task priority (normal, high, or low).",
 					},
 					"platform": map[string]any{
 						"type":        "string",
-						"description": "Filter by task platform/source (for example wechat or manual).",
+						"description": "Filter by task platform (Core stores WeChat-extracted tasks with platform macos).",
+					},
+					"source_type": map[string]any{
+						"type":        "string",
+						"enum":        todoListSources,
+						"description": "Filter by task source type: wechat or manual.",
 					},
 					"q": map[string]any{
 						"type":        "string",
 						"description": "Case-insensitive keyword search over task title and detail.",
+					},
+					"limit": map[string]any{
+						"type":        "integer",
+						"minimum":     1,
+						"maximum":     todoListLimitMax,
+						"default":     200,
+						"description": "Maximum number of tasks to return (1..1000, default 200).",
+					},
+					"offset": map[string]any{
+						"type":        "integer",
+						"minimum":     0,
+						"description": "Number of tasks to skip for pagination (default 0).",
+					},
+					"sort": map[string]any{
+						"type":        "string",
+						"enum":        todoListSortModes,
+						"default":     "smart",
+						"description": "Sort order: smart (default, lead-time urgency), lead_time, deadline, priority, created, updated, or title.",
 					},
 				},
 				"additionalProperties": false,
@@ -83,9 +119,9 @@ func toolDefinitions() []map[string]any {
 				"properties": map[string]any{
 					"title": map[string]any{
 						"type":        "string",
-						"description": "Short task title (required, non-empty).",
+						"description": "Short task title (required, non-empty; at most 120 characters and 500 UTF-8 bytes).",
 						"minLength":   1,
-						"maxLength":   1000,
+						"maxLength":   todoTitleMaxRunes,
 					},
 					"detail": map[string]any{
 						"type":        "string",
@@ -128,7 +164,8 @@ func toolDefinitions() []map[string]any {
 					},
 					"status": map[string]any{
 						"type":        "string",
-						"description": "Target status, for example done (complete) or pending (reopen). Defaults to done.",
+						"enum":        todoDoneStatuses,
+						"description": "Target status: done (complete) or todo (reopen). Defaults to done.",
 						"default":     "done",
 						"maxLength":   32,
 					},
@@ -160,7 +197,7 @@ func toolDefinitions() []map[string]any {
 						"type":        "integer",
 						"minimum":     minLookbackHours,
 						"maximum":     maxLookbackHours,
-						"description": "Optional lookback window in hours (mostly used with rescan mode).",
+						"description": "Optional lookback window in hours (0..720; mostly used with rescan mode).",
 					},
 				},
 				"additionalProperties": false,
@@ -467,16 +504,46 @@ func (s *Server) callTool(ctx context.Context, name string, rawArgs json.RawMess
 }
 
 func (s *Server) toolTodoList(ctx context.Context, rawArgs json.RawMessage) (any, *RPCError) {
-	args, rpcErr := decodeArgs(rawArgs, "status", "priority", "platform", "q")
+	args, rpcErr := decodeArgs(rawArgs, "status", "priority", "platform", "source_type", "q", "limit", "offset", "sort")
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
 	query := url.Values{}
+
+	status, present, rpcErr := argString(args, "status", false, 32)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if present {
+		status = strings.ToLower(strings.TrimSpace(status))
+		if status != "" {
+			if !containsString(todoListStatuses, status) {
+				return nil, invalidParams(`argument "status" must be "all", "todo" or "done"`)
+			}
+			if status != "all" {
+				query.Set("status", status)
+			}
+		}
+	}
+
+	sourceType, present, rpcErr := argString(args, "source_type", false, 32)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if present {
+		sourceType = strings.ToLower(strings.TrimSpace(sourceType))
+		if sourceType != "" {
+			if !containsString(todoListSources, sourceType) {
+				return nil, invalidParams(`argument "source_type" must be "wechat" or "manual"`)
+			}
+			query.Set("source_type", sourceType)
+		}
+	}
+
 	filters := []struct {
 		name     string
 		maxRunes int
 	}{
-		{"status", 128},
 		{"priority", 128},
 		{"platform", 128},
 		{"q", 2000},
@@ -490,6 +557,37 @@ func (s *Server) toolTodoList(ctx context.Context, rawArgs json.RawMessage) (any
 			query.Set(filter.name, value)
 		}
 	}
+
+	limit, rpcErr := argInt(args, "limit", false, 1, todoListLimitMax)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if limit != nil {
+		query.Set("limit", strconv.FormatInt(*limit, 10))
+	}
+
+	offset, rpcErr := argInt(args, "offset", false, 0, maxListOffset)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if offset != nil {
+		query.Set("offset", strconv.FormatInt(*offset, 10))
+	}
+
+	sortMode, present, rpcErr := argString(args, "sort", false, 32)
+	if rpcErr != nil {
+		return nil, rpcErr
+	}
+	if present {
+		sortMode = strings.ToLower(strings.TrimSpace(sortMode))
+		if sortMode != "" {
+			if !containsString(todoListSortModes, sortMode) {
+				return nil, invalidParams(`argument "sort" must be one of "smart", "lead_time", "deadline", "priority", "created", "updated" or "title"`)
+			}
+			query.Set("sort", sortMode)
+		}
+	}
+
 	raw, err := s.core.DoJSON(ctx, http.MethodGet, "/v1/tasks", query, nil, 0)
 	if err != nil {
 		return s.toolError(err), nil
@@ -502,12 +600,19 @@ func (s *Server) toolTodoAdd(ctx context.Context, rawArgs json.RawMessage) (any,
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	title, _, rpcErr := argString(args, "title", true, 1000)
+	title, _, rpcErr := argString(args, "title", true, 0)
 	if rpcErr != nil {
 		return nil, rpcErr
 	}
-	if strings.TrimSpace(title) == "" {
+	title = strings.TrimSpace(title)
+	if title == "" {
 		return nil, invalidParams(`argument "title" must not be empty`)
+	}
+	if utf8.RuneCountInString(title) > todoTitleMaxRunes {
+		return nil, invalidParams(fmt.Sprintf(`argument "title" exceeds maximum length of %d characters`, todoTitleMaxRunes))
+	}
+	if len(title) > todoTitleMaxBytes {
+		return nil, invalidParams(fmt.Sprintf(`argument "title" exceeds maximum length of %d bytes`, todoTitleMaxBytes))
 	}
 
 	body := map[string]any{"title": title}
@@ -560,10 +665,10 @@ func (s *Server) toolTodoComplete(ctx context.Context, rawArgs json.RawMessage) 
 	if !present {
 		status = "done"
 	} else {
-		status = strings.TrimSpace(status)
-	}
-	if !taskStatusRegexp.MatchString(status) {
-		return nil, invalidParams(`argument "status" must match [A-Za-z][A-Za-z0-9_-]{0,31}`)
+		status = strings.ToLower(strings.TrimSpace(status))
+		if !containsString(todoDoneStatuses, status) {
+			return nil, invalidParams(`argument "status" must be "todo" or "done"`)
+		}
 	}
 
 	path := "/v1/tasks/" + url.PathEscape(id)
@@ -836,6 +941,15 @@ func (s *Server) toolContactQuery(ctx context.Context, rawArgs json.RawMessage) 
 		return s.toolError(err), nil
 	}
 	return toolSuccessJSON(raw), nil
+}
+
+func containsString(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
 }
 
 // ---- argument parsing helpers ----

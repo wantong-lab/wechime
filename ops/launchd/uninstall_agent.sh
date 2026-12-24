@@ -82,7 +82,28 @@ if [ "$USER_UID" = "0" ]; then
 	exit 1
 fi
 
-if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+LOADED=0
+print_out=""
+if print_out="$(launchctl print "$DOMAIN/$LABEL" 2>&1)"; then
+	LOADED=1
+else
+	print_rc=$?
+	case "$print_out" in
+		*"Could not find service"*|*"No such process"*|*"service not found"*|*"not loaded"*)
+			LOADED=0
+			;;
+		*)
+			if [ "$print_rc" -eq 113 ] || [ "$print_rc" -eq 112 ]; then
+				LOADED=0
+			else
+				echo "error: failed to query LaunchAgent $DOMAIN/$LABEL (launchctl exit $print_rc): $print_out" >&2
+				exit 1
+			fi
+			;;
+	esac
+fi
+
+if [ "$LOADED" -eq 1 ]; then
 	if ! launchctl bootout "$DOMAIN/$LABEL"; then
 		echo "error: failed to boot out $DOMAIN/$LABEL" >&2
 		exit 1

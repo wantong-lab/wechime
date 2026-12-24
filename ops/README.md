@@ -37,9 +37,14 @@ Details:
   `{{HOME}}`, `{{WX_TODO_HOME}}`, `{{LOG_DIR}}` placeholders.
 - Paths are XML-escaped (`&`, `<`, `>`, `"`, `'`) and substituted literally,
   so spaces and shell metacharacters in paths are safe.
-- Real install renders to a temp file, validates with `plutil -lint`, writes
-  atomically (`0644`), then runs `launchctl bootout` (if loaded) /
-  `launchctl bootstrap gui/$(id -u)` / `launchctl enable`.
+- Real install renders to a temp file, validates with `plutil -lint`, backs
+  up any existing plist to a temporary file, writes atomically (`0644`), then
+  runs `launchctl bootout` (if loaded), polls briefly (up to ~3s) for the old
+  job to unload, and runs `launchctl bootstrap gui/$(id -u)` /
+  `launchctl enable`. If `bootstrap` fails during an upgrade, the previous
+  plist is restored and re-bootstrapped so the service is never left broken.
+- Uninstall distinguishes "not loaded" (`Could not find service` / exit 112/113)
+  from unexpected `launchctl print` failures instead of swallowing every error.
 - Scripts are POSIX `sh` (also valid in bash/zsh), refuse to run the real
   install/uninstall as root, and never touch live `launchctl` under
   `--dry-run`.
@@ -56,7 +61,7 @@ Safely and idempotently registers `wx-todo-studio` with:
 
 ```sh
 make build-mcp
-python3 ops/mcp/setup_mcp_clients.py --dry-run   # preview diffs, no writes
+python3 ops/mcp/setup_mcp_clients.py --dry-run   # safe summary preview, no writes
 python3 ops/mcp/setup_mcp_clients.py             # register all three
 python3 ops/mcp/setup_mcp_clients.py --clients claude,codex
 python3 ops/mcp/setup_mcp_clients.py --remove    # remove only our entries
@@ -71,10 +76,17 @@ Safety properties:
 - Backs up any existing config to `<file>.bak-<UTC timestamp>` (preserving
   permissions) before writing; writes atomically (`0600` for new files).
 - Preserves unrelated keys, TOML sections, and comments.
+- Updates an existing `wx-todo-studio` entry by merging managed fields only
+  (`command`, provided `--env` keys, missing `args` default); user
+  customizations such as `enabled = false`, custom args/flags, custom
+  sub-tables, and extra `env` keys are preserved.
 - No-op when already up to date (no rewrite, no extra backup).
 - Malformed JSON/TOML or conflicting inline/dotted `mcp_servers` definitions
   are reported as errors for that client without clobbering the file.
-- `--dry-run` never creates directories, backups, or files.
+- `--dry-run` never creates directories, backups, or files, and only prints a
+  structured summary (target path, action, and the managed
+  `wx-todo-studio` entry with secret-looking values redacted) — never raw
+  config lines or diffs that could expose other servers' credentials.
 
 ## 3. Build, Test & E2E Scripts
 

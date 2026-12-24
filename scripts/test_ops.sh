@@ -122,6 +122,10 @@ printf '%s\n' "$*" >> "$FAKE_LAUNCHCTL_LOG"
 cmd=${1:-}
 case "$cmd" in
 	print)
+		if [ -n "${FAKE_LAUNCHCTL_PRINT_ERROR:-}" ]; then
+			printf '%s\n' "$FAKE_LAUNCHCTL_PRINT_ERROR" >&2
+			exit "${FAKE_LAUNCHCTL_PRINT_ERROR_RC:-1}"
+		fi
 		if [ -f "$FAKE_LAUNCHCTL_STATE" ]; then
 			cat <<'STATUS_EOF'
 gui/501/com.wxtodostudio.core = {
@@ -133,14 +137,34 @@ gui/501/com.wxtodostudio.core = {
 STATUS_EOF
 			exit 0
 		fi
+		if [ -n "${FAKE_LAUNCHCTL_LINGER_FILE:-}" ] && [ -f "$FAKE_LAUNCHCTL_LINGER_FILE" ]; then
+			remaining=$(cat "$FAKE_LAUNCHCTL_LINGER_FILE" 2>/dev/null || echo 0)
+			if [ "${remaining:-0}" -gt 0 ] 2>/dev/null; then
+				printf '%s\n' "$((remaining - 1))" > "$FAKE_LAUNCHCTL_LINGER_FILE"
+				cat <<'STATUS_EOF'
+gui/501/com.wxtodostudio.core = {
+	state = exiting
+}
+STATUS_EOF
+				exit 0
+			fi
+		fi
 		echo "Could not find service" >&2
 		exit 113
 		;;
 	bootout)
 		rm -f "$FAKE_LAUNCHCTL_STATE"
+		if [ -n "${FAKE_LAUNCHCTL_LINGER_FILE:-}" ] && [ -n "${FAKE_LAUNCHCTL_LINGER_COUNT:-}" ]; then
+			printf '%s\n' "$FAKE_LAUNCHCTL_LINGER_COUNT" > "$FAKE_LAUNCHCTL_LINGER_FILE"
+		fi
 		exit 0
 		;;
 	bootstrap)
+		if [ -n "${FAKE_LAUNCHCTL_FAIL_BOOTSTRAP_ONCE:-}" ] && [ -f "$FAKE_LAUNCHCTL_FAIL_BOOTSTRAP_ONCE" ]; then
+			rm -f "$FAKE_LAUNCHCTL_FAIL_BOOTSTRAP_ONCE"
+			echo "Bootstrap failed: 5: Input/output error" >&2
+			exit 5
+		fi
 		: > "$FAKE_LAUNCHCTL_STATE"
 		exit 0
 		;;
@@ -493,9 +517,9 @@ pass "setup_mcp_clients.py --remove deletes only our entries and is idempotent"
 FRESH_HOME="$TMP_ROOT/fresh home"
 FRESH_DRY="$(python3 "$SETUP" --user-home "$FRESH_HOME" --dry-run 2>&1)" \
 	|| fail "fresh dry-run failed: $FRESH_DRY"
-assert_contains "$FRESH_DRY" "[dry-run] [claude] $FRESH_HOME/.claude.json: would_create" "fresh dry-run claude"
-assert_contains "$FRESH_DRY" "[dry-run] [codex] $FRESH_HOME/.codex/config.toml: would_create" "fresh dry-run codex"
-assert_contains "$FRESH_DRY" "[dry-run] [antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: would_create" "fresh dry-run antigravity"
+assert_contains "$FRESH_DRY" "[dry-run] [claude] $FRESH_HOME/.claude.json: would_add" "fresh dry-run claude"
+assert_contains "$FRESH_DRY" "[dry-run] [codex] $FRESH_HOME/.codex/config.toml: would_add" "fresh dry-run codex"
+assert_contains "$FRESH_DRY" "[dry-run] [antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: would_add" "fresh dry-run antigravity"
 assert_contains "$FRESH_DRY" "$REPO_ROOT/mcp-server/bin/wx-todo-mcp" "default command path"
 assert_not_contains "$FRESH_DRY" '"env"' "fresh dry-run env absent"
 [ ! -e "$FRESH_HOME/.claude.json" ] || fail "fresh dry-run created claude config"
@@ -503,9 +527,9 @@ assert_not_contains "$FRESH_DRY" '"env"' "fresh dry-run env absent"
 [ ! -e "$FRESH_HOME/.gemini" ] || fail "fresh dry-run created .gemini dir"
 
 FRESH_OUT="$(python3 "$SETUP" --user-home "$FRESH_HOME" 2>&1)" || fail "fresh setup failed: $FRESH_OUT"
-assert_contains "$FRESH_OUT" "[claude] $FRESH_HOME/.claude.json: created" "fresh create claude"
-assert_contains "$FRESH_OUT" "[codex] $FRESH_HOME/.codex/config.toml: created" "fresh create codex"
-assert_contains "$FRESH_OUT" "[antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: created" "fresh create antigravity"
+assert_contains "$FRESH_OUT" "[claude] $FRESH_HOME/.claude.json: added" "fresh create claude"
+assert_contains "$FRESH_OUT" "[codex] $FRESH_HOME/.codex/config.toml: added" "fresh create codex"
+assert_contains "$FRESH_OUT" "[antigravity] $FRESH_HOME/.gemini/config/mcp_config.json: added" "fresh create antigravity"
 python3 - "$FRESH_HOME" "$REPO_ROOT/mcp-server/bin/wx-todo-mcp" <<'PY'
 import json, os, sys
 try:
@@ -613,5 +637,254 @@ for empty_flag in "--user-home=" "--command="; do
 	[ "$EMPTY_FLAG_RC" -eq 2 ] || fail "expected exit 2 for [$empty_flag], got $EMPTY_FLAG_RC: $EMPTY_FLAG_OUT"
 done
 pass "setup_mcp_clients.py rejects malformed/conflicting configs and bad arguments safely"
+
+# ---------------------------------------------------------------------------
+# 9. setup_mcp_clients.py --dry-run secret hygiene
+# ---------------------------------------------------------------------------
+SECRET_HOME="$TMP_ROOT/secret home"
+mkdir -p "$SECRET_HOME/.codex"
+SECRET_TOKEN="sk-secret-token-other-server-123456"
+cat > "$SECRET_HOME/.claude.json" <<JSON_EOF
+{"mcpServers":{"other-server":{"command":"/bin/echo","args":["hi"],"env":{"API_TOKEN":"$SECRET_TOKEN"}},"wx-todo-studio":{"type":"stdio","command":"/old/wx-todo-mcp","args":[]}},"theme":"dark"}
+JSON_EOF
+SECRET_DRY="$(python3 "$SETUP" --user-home "$SECRET_HOME" --clients claude --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --dry-run 2>&1)" \
+	|| fail "secret dry-run failed: $SECRET_DRY"
+assert_not_contains "$SECRET_DRY" "$SECRET_TOKEN" "dry-run JSON secret leak"
+assert_not_contains "$SECRET_DRY" "other-server" "dry-run JSON non-managed entry leak"
+assert_contains "$SECRET_DRY" "[dry-run] [claude] $SECRET_HOME/.claude.json: would_update" "secret dry-run summary header"
+assert_contains "$SECRET_DRY" "managed entry: mcpServers.wx-todo-studio" "secret dry-run managed entry"
+assert_contains "$SECRET_DRY" "$TMP_ROOT/New Tools/wx-todo-mcp" "secret dry-run managed command"
+assert_contains "$(cat "$SECRET_HOME/.claude.json")" "$SECRET_TOKEN" "secret dry-run mutated config"
+
+# A secret passed via --env must also be redacted in the managed-entry summary.
+SECRET_ENV_DRY="$(python3 "$SETUP" --user-home "$SECRET_HOME" --clients claude --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "API_TOKEN=sk-managed-secret-999999" --dry-run 2>&1)" \
+	|| fail "secret env dry-run failed: $SECRET_ENV_DRY"
+assert_not_contains "$SECRET_ENV_DRY" "sk-managed-secret-999999" "dry-run managed env secret leak"
+assert_contains "$SECRET_ENV_DRY" '"API_TOKEN": "[REDACTED]"' "dry-run managed env redaction marker"
+assert_not_contains "$SECRET_ENV_DRY" "$SECRET_TOKEN" "dry-run env JSON secret leak"
+
+# TOML dry-run must never dump unrelated server lines or tokens either.
+TOML_SECRET_HOME="$TMP_ROOT/toml secret home"
+mkdir -p "$TOML_SECRET_HOME/.codex"
+TOML_SECRET="sk-secret-token-toml-other-987654"
+cat > "$TOML_SECRET_HOME/.codex/config.toml" <<TOML_EOF
+[mcp_servers.other]
+command = "/bin/echo"
+env = { API_TOKEN = "$TOML_SECRET" }
+
+[mcp_servers.wx-todo-studio]
+command = "/old/wx-todo-mcp"
+args = []
+TOML_EOF
+TOML_SECRET_DRY="$(python3 "$SETUP" --user-home "$TOML_SECRET_HOME" --clients codex --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --dry-run 2>&1)" \
+	|| fail "toml secret dry-run failed: $TOML_SECRET_DRY"
+assert_not_contains "$TOML_SECRET_DRY" "$TOML_SECRET" "dry-run TOML secret leak"
+assert_not_contains "$TOML_SECRET_DRY" "mcp_servers.other" "dry-run TOML non-managed entry leak"
+assert_contains "$TOML_SECRET_DRY" "[dry-run] [codex] $TOML_SECRET_HOME/.codex/config.toml: would_update" "toml secret dry-run header"
+assert_contains "$TOML_SECRET_DRY" "managed entry: mcp_servers.wx-todo-studio" "toml secret dry-run managed entry"
+assert_not_contains "$(cat "$TOML_SECRET_HOME/.codex/config.toml")" "New Tools" "toml dry-run mutated config"
+pass "setup_mcp_clients.py --dry-run never leaks non-managed config lines or secret-looking values"
+
+# ---------------------------------------------------------------------------
+# 10. setup_mcp_clients.py preserves user customizations on reinstall
+# ---------------------------------------------------------------------------
+MERGE_HOME="$TMP_ROOT/merge home"
+mkdir -p "$MERGE_HOME/.codex"
+cat > "$MERGE_HOME/.claude.json" <<'JSON_EOF'
+{
+  "mcpServers": {
+    "wx-todo-studio": {
+      "type": "stdio",
+      "command": "/old/wx-todo-mcp",
+      "args": ["--custom-flag"],
+      "env": {
+        "WX_TODO_HOME": "/old/home",
+        "USER_EXTRA": "keep-me"
+      },
+      "enabled": false,
+      "startup_timeout_sec": 12
+    }
+  }
+}
+JSON_EOF
+MERGE_JSON_OUT="$(python3 "$SETUP" --user-home "$MERGE_HOME" --clients claude --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --env "EXTRA_FLAG=added" 2>&1)" \
+	|| fail "json merge reinstall failed: $MERGE_JSON_OUT"
+assert_contains "$MERGE_JSON_OUT" "updated (backup:" "json merge updated"
+python3 - "$MERGE_HOME/.claude.json" "$TMP_ROOT/New Tools/wx-todo-mcp" "$TMP_ROOT/new home" <<'PY'
+import json, sys
+path, cmd, home = sys.argv[1:]
+entry = json.load(open(path, encoding="utf-8"))["mcpServers"]["wx-todo-studio"]
+assert entry["type"] == "stdio"
+assert entry["command"] == cmd
+assert entry["args"] == ["--custom-flag"], entry
+assert entry["enabled"] is False, entry
+assert entry["startup_timeout_sec"] == 12, entry
+assert entry["env"] == {
+    "WX_TODO_HOME": home,
+    "USER_EXTRA": "keep-me",
+    "EXTRA_FLAG": "added",
+}, entry
+PY
+MERGE_JSON_SHA="$(sha256_file "$MERGE_HOME/.claude.json")"
+MERGE_JSON_OUT2="$(python3 "$SETUP" --user-home "$MERGE_HOME" --clients claude --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --env "EXTRA_FLAG=added" 2>&1)" \
+	|| fail "json merge second run failed: $MERGE_JSON_OUT2"
+assert_contains "$MERGE_JSON_OUT2" "[claude] $MERGE_HOME/.claude.json: unchanged" "json merge idempotent"
+assert_eq "$(sha256_file "$MERGE_HOME/.claude.json")" "$MERGE_JSON_SHA" "json merge unchanged bytes"
+
+cat > "$MERGE_HOME/.codex/config.toml" <<'TOML_EOF'
+# user comment must survive
+[mcp_servers.wx-todo-studio]
+command = "/old/wx-todo-mcp"
+args = ["--custom-flag"]
+enabled = false
+
+[mcp_servers.wx-todo-studio.env]
+WX_TODO_HOME = "/old/home"
+USER_EXTRA = "keep-me"
+
+[mcp_servers.wx-todo-studio.custom]
+flag = true
+TOML_EOF
+MERGE_TOML_OUT="$(python3 "$SETUP" --user-home "$MERGE_HOME" --clients codex --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --env "EXTRA_FLAG=added" 2>&1)" \
+	|| fail "toml merge reinstall failed: $MERGE_TOML_OUT"
+assert_contains "$MERGE_TOML_OUT" "updated (backup:" "toml merge updated"
+python3 - "$MERGE_HOME/.codex/config.toml" "$TMP_ROOT/New Tools/wx-todo-mcp" "$TMP_ROOT/new home" <<'PY'
+import json, sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+path, cmd, home = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+assert "# user comment must survive" in text
+if tomllib:
+    data = tomllib.loads(text)
+    entry = data["mcp_servers"]["wx-todo-studio"]
+    assert entry["command"] == cmd, entry
+    assert entry["args"] == ["--custom-flag"], entry
+    assert entry["enabled"] is False, entry
+    assert entry["env"] == {
+        "WX_TODO_HOME": home,
+        "USER_EXTRA": "keep-me",
+        "EXTRA_FLAG": "added",
+    }, entry
+    assert entry["custom"] == {"flag": True}, entry
+else:
+    assert "command = " + json.dumps(cmd) in text
+    assert "enabled = false" in text
+    assert 'USER_EXTRA = "keep-me"' in text
+    assert 'EXTRA_FLAG = "added"' in text
+PY
+MERGE_TOML_SHA="$(sha256_file "$MERGE_HOME/.codex/config.toml")"
+MERGE_TOML_OUT2="$(python3 "$SETUP" --user-home "$MERGE_HOME" --clients codex --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --env "EXTRA_FLAG=added" 2>&1)" \
+	|| fail "toml merge second run failed: $MERGE_TOML_OUT2"
+assert_contains "$MERGE_TOML_OUT2" "[codex] $MERGE_HOME/.codex/config.toml: unchanged" "toml merge idempotent"
+assert_eq "$(sha256_file "$MERGE_HOME/.codex/config.toml")" "$MERGE_TOML_SHA" "toml merge unchanged bytes"
+
+# Inline TOML env tables are also merged without losing custom keys.
+INLINE_HOME="$TMP_ROOT/inline toml home"
+mkdir -p "$INLINE_HOME/.codex"
+cat > "$INLINE_HOME/.codex/config.toml" <<'TOML_EOF'
+[mcp_servers.wx-todo-studio]
+command = "/old/wx-todo-mcp"
+args = []
+enabled = false
+env = { WX_TODO_HOME = "/old/home", USER_EXTRA = "keep-me" }
+TOML_EOF
+INLINE_OUT="$(python3 "$SETUP" --user-home "$INLINE_HOME" --clients codex --command "$TMP_ROOT/New Tools/wx-todo-mcp" --env "WX_TODO_HOME=$TMP_ROOT/new home" --env "EXTRA_FLAG=added" 2>&1)" \
+	|| fail "inline env merge failed: $INLINE_OUT"
+assert_contains "$INLINE_OUT" "updated (backup:" "inline env merge updated"
+python3 - "$INLINE_HOME/.codex/config.toml" "$TMP_ROOT/New Tools/wx-todo-mcp" "$TMP_ROOT/new home" <<'PY'
+import sys
+try:
+    import tomllib
+except ImportError:
+    tomllib = None
+path, cmd, home = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+if tomllib:
+    entry = tomllib.loads(text)["mcp_servers"]["wx-todo-studio"]
+    assert entry["command"] == cmd, entry
+    assert entry["args"] == [], entry
+    assert entry["enabled"] is False, entry
+    assert entry["env"] == {
+        "WX_TODO_HOME": home,
+        "USER_EXTRA": "keep-me",
+        "EXTRA_FLAG": "added",
+    }, entry
+else:
+    assert 'USER_EXTRA = "keep-me"' in text
+    assert 'EXTRA_FLAG = "added"' in text
+PY
+pass "setup_mcp_clients.py preserves user-enabled flags, custom args/env and custom tables on reinstall"
+
+# ---------------------------------------------------------------------------
+# 11. install_agent.sh rollback/wait hardening & uninstall_agent.sh error handling
+# ---------------------------------------------------------------------------
+ROLL_HOME="$TMP_ROOT/rollback home"
+ROLL_PLIST_DIR="$TMP_ROOT/rollback agents"
+ROLL_BIN_A="$TMP_ROOT/rollback-bin-a/core-daemon"
+ROLL_BIN_B="$TMP_ROOT/rollback-bin-b/core-daemon"
+mkdir -p "$(dirname "$ROLL_BIN_A")" "$(dirname "$ROLL_BIN_B")"
+printf '#!/bin/sh\nexit 0\n' > "$ROLL_BIN_A"
+printf '#!/bin/sh\nexit 0\n' > "$ROLL_BIN_B"
+chmod +x "$ROLL_BIN_A" "$ROLL_BIN_B"
+ROLL_PLIST_PATH="$ROLL_PLIST_DIR/com.wxtodostudio.core.plist"
+rm -f "$FAKE_LAUNCHCTL_STATE"
+
+ROLL_INSTALL_A="$(PATH="$FAKEBIN:$PATH" "$INSTALL" --binary "$ROLL_BIN_A" --home "$ROLL_HOME" --plist-dir "$ROLL_PLIST_DIR" 2>&1)" \
+	|| fail "rollback setup install failed: $ROLL_INSTALL_A"
+assert_contains "$ROLL_INSTALL_A" "Installed LaunchAgent" "rollback setup install"
+assert_eq "$(plutil -extract ProgramArguments.0 raw -o - "$ROLL_PLIST_PATH")" "$ROLL_BIN_A" "rollback setup binary"
+cp "$ROLL_PLIST_PATH" "$TMP_ROOT/rollback.expected-plist"
+
+# Inject a one-shot bootstrap failure: the script must restore the old plist
+# and re-bootstrap it instead of leaving the service broken.
+FAIL_MARKER="$TMP_ROOT/fail-bootstrap-once"
+: > "$FAIL_MARKER"
+set +e
+ROLL_FAIL_OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LAUNCHCTL_FAIL_BOOTSTRAP_ONCE="$FAIL_MARKER" \
+	"$INSTALL" --binary "$ROLL_BIN_B" --home "$ROLL_HOME" --plist-dir "$ROLL_PLIST_DIR" 2>&1)"
+ROLL_FAIL_RC=$?
+set -e
+[ "$ROLL_FAIL_RC" -ne 0 ] || fail "install should exit non-zero when bootstrap fails ($ROLL_FAIL_OUT)"
+assert_contains "$ROLL_FAIL_OUT" "Bootstrap failed: 5: Input/output error" "rollback surfaced bootstrap error"
+assert_contains "$ROLL_FAIL_OUT" "restored previous plist" "rollback restored message"
+assert_contains "$ROLL_FAIL_OUT" "re-bootstrapped previous LaunchAgent" "rollback re-bootstrap message"
+cmp -s "$ROLL_PLIST_PATH" "$TMP_ROOT/rollback.expected-plist" || fail "rollback did not restore previous plist content"
+[ -f "$FAKE_LAUNCHCTL_STATE" ] || fail "rollback did not re-bootstrap previous agent"
+[ ! -e "$FAIL_MARKER" ] || fail "rollback failure marker was not consumed"
+assert_eq "$(plutil -extract ProgramArguments.0 raw -o - "$ROLL_PLIST_PATH")" "$ROLL_BIN_A" "rollback plist binary"
+if find "$ROLL_PLIST_DIR" -name '.com.wxtodostudio.core.*' | grep -q .; then
+	fail "rollback left temporary plist/backup files behind"
+fi
+
+# When launchctl keeps reporting the old job loaded for a moment after bootout,
+# install waits/polls before bootstrap instead of hitting a transient EIO.
+LINGER_FILE="$TMP_ROOT/linger-count"
+rm -f "$LINGER_FILE"
+ROLL_LINGER_OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LAUNCHCTL_LINGER_COUNT=2 FAKE_LAUNCHCTL_LINGER_FILE="$LINGER_FILE" \
+	"$INSTALL" --binary "$ROLL_BIN_A" --home "$ROLL_HOME" --plist-dir "$ROLL_PLIST_DIR" 2>&1)" \
+	|| fail "install with delayed unload failed: $ROLL_LINGER_OUT"
+assert_contains "$ROLL_LINGER_OUT" "Installed LaunchAgent" "linger install installed"
+assert_eq "$(cat "$LINGER_FILE")" "0" "linger poll waited for unload"
+assert_eq "$(plutil -extract ProgramArguments.0 raw -o - "$ROLL_PLIST_PATH")" "$ROLL_BIN_A" "linger install binary"
+rm -f "$LINGER_FILE"
+
+# uninstall must distinguish "not loaded" from unexpected launchctl errors.
+: > "$FAKE_LAUNCHCTL_STATE"
+set +e
+UNINSTALL_ERR_OUT="$(PATH="$FAKEBIN:$PATH" FAKE_LAUNCHCTL_PRINT_ERROR="Permission denied talking to launchd" \
+	FAKE_LAUNCHCTL_PRINT_ERROR_RC=1 "$UNINSTALL" --plist-dir "$ROLL_PLIST_DIR" 2>&1)"
+UNINSTALL_ERR_RC=$?
+set -e
+[ "$UNINSTALL_ERR_RC" -ne 0 ] || fail "uninstall should fail on unexpected launchctl print error: $UNINSTALL_ERR_OUT"
+assert_contains "$UNINSTALL_ERR_OUT" "failed to query LaunchAgent" "uninstall unexpected error message"
+assert_contains "$UNINSTALL_ERR_OUT" "Permission denied talking to launchd" "uninstall unexpected error detail"
+assert_not_contains "$UNINSTALL_ERR_OUT" "is not loaded" "uninstall must not misreport unexpected error as not loaded"
+[ -f "$ROLL_PLIST_PATH" ] || fail "uninstall removed plist after unexpected launchctl print error"
+[ -f "$FAKE_LAUNCHCTL_STATE" ] || fail "uninstall unloaded agent after unexpected launchctl print error"
+rm -f "$ROLL_PLIST_PATH" "$FAKE_LAUNCHCTL_STATE"
+pass "install_agent.sh rolls back failed bootstrap and polls unload; uninstall_agent.sh distinguishes launchctl errors"
 
 printf '\nAll ops tests passed (%d checks).\n' "$PASS"

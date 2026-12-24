@@ -256,7 +256,7 @@ func TestToolsListSchemas(t *testing.T) {
 
 			switch wantName {
 			case "todo_list":
-				for _, field := range []string{"status", "priority", "platform", "q"} {
+				for _, field := range []string{"status", "priority", "platform", "source_type", "q", "limit", "offset", "sort"} {
 					if _, ok := props[field]; !ok {
 						t.Fatalf("todo_list missing property %s", field)
 					}
@@ -406,13 +406,13 @@ func TestAllToolsAgainstMockCore(t *testing.T) {
 	t.Run("todo_list_filters", func(t *testing.T) {
 		mock := startMockCore(t, allToolsHandler)
 		view := expectSingleToolCall(t, mock, "todo_list", map[string]any{
-			"status":   "pending",
+			"status":   "todo",
 			"priority": "high",
-			"platform": "wechat",
+			"platform": "macos",
 			"q":        "报告 deadline & more",
 		})
 		seen := view.Structured["seen"].(map[string]any)
-		if seen["status"] != "pending" || seen["priority"] != "high" || seen["platform"] != "wechat" || seen["q"] != "报告 deadline & more" {
+		if seen["status"] != "todo" || seen["priority"] != "high" || seen["platform"] != "macos" || seen["q"] != "报告 deadline & more" {
 			t.Fatalf("filters not propagated: %v", seen)
 		}
 		reqs := mock.Requests()
@@ -533,7 +533,7 @@ func TestAllToolsAgainstMockCore(t *testing.T) {
 		mock := startMockCore(t, allToolsHandler)
 		view := expectSingleToolCall(t, mock, "todo_complete", map[string]any{
 			"id":     "01J9Z6Y8V3QK4M5N6P7R8S9T0V",
-			"status": "  pending  ",
+			"status": "  todo  ",
 		})
 		if view.IsError {
 			t.Fatalf("unexpected error: %s", view.Text)
@@ -544,8 +544,8 @@ func TestAllToolsAgainstMockCore(t *testing.T) {
 		}
 		var body map[string]any
 		_ = json.Unmarshal(reqs[0].Body, &body)
-		if body["status"] != "pending" {
-			t.Fatalf("status = %v, want pending", body["status"])
+		if body["status"] != "todo" {
+			t.Fatalf("status = %v, want todo", body["status"])
 		}
 	})
 
@@ -1127,9 +1127,8 @@ func TestArgumentValidationErrors(t *testing.T) {
 		{"todo_sync invalid mode", "todo_sync_now", map[string]any{"mode": "full"}, "incremental"},
 		{"todo_sync empty mode", "todo_sync_now", map[string]any{"mode": ""}, "incremental"},
 		{"todo_sync mode wrong type", "todo_sync_now", map[string]any{"mode": 1}, "must be a string"},
-		{"todo_sync lookback zero", "todo_sync_now", map[string]any{"lookback_hours": 0}, "between"},
 		{"todo_sync lookback negative", "todo_sync_now", map[string]any{"lookback_hours": -1}, "between"},
-		{"todo_sync lookback too big", "todo_sync_now", map[string]any{"lookback_hours": 8761}, "between"},
+		{"todo_sync lookback too big", "todo_sync_now", map[string]any{"lookback_hours": 721}, "between"},
 		{"todo_sync lookback float", "todo_sync_now", map[string]any{"lookback_hours": 1.5}, "must be an integer"},
 		{"todo_sync lookback string", "todo_sync_now", map[string]any{"lookback_hours": "3"}, "must be an integer"},
 		{"todo_sync lookback bool", "todo_sync_now", map[string]any{"lookback_hours": true}, "must be an integer"},
@@ -1317,7 +1316,7 @@ func TestTodoListResponseSanitization(t *testing.T) {
 				"id":       ulid,
 				"title":    "给客户写中文周报",
 				"detail":   "leaked sk-live-secret1234567890 key " + secretHex + " key96 " + secretHex96 + " Authorization: Bearer " + bearerToken,
-				"status":   "pending",
+				"status":   "todo",
 				"priority": "high",
 				"note":     "normal prose 保留 /tmp/some path " + normalHex40,
 				"api_key":  "sk-live-nestedkey9999",
@@ -1370,7 +1369,7 @@ func TestTodoListResponseSanitization(t *testing.T) {
 		t.Fatalf("structured tasks malformed: %v", view.Structured)
 	}
 	task := tasks[0].(map[string]any)
-	if task["id"] != ulid || task["title"] != "给客户写中文周报" || task["status"] != "pending" || task["priority"] != "high" {
+	if task["id"] != ulid || task["title"] != "给客户写中文周报" || task["status"] != "todo" || task["priority"] != "high" {
 		t.Fatalf("non-secret task fields altered: %v", task)
 	}
 	if task["api_key"] != "[REDACTED]" {

@@ -225,9 +225,14 @@ fi
 mkdir -p "$PLIST_DIR" "$WX_HOME" "$LOG_DIR"
 
 TMP_PLIST=""
+BACKUP_PLIST=""
+HAD_PREVIOUS_PLIST=0
 cleanup() {
 	if [ -n "$TMP_PLIST" ] && [ -e "$TMP_PLIST" ]; then
 		rm -f "$TMP_PLIST"
+	fi
+	if [ -n "$BACKUP_PLIST" ] && [ -e "$BACKUP_PLIST" ]; then
+		rm -f "$BACKUP_PLIST"
 	fi
 }
 trap cleanup EXIT
@@ -243,16 +248,71 @@ if command -v plutil >/dev/null 2>&1; then
 	fi
 fi
 
+if [ -f "$PLIST_PATH" ]; then
+	BACKUP_PLIST=$(mktemp "$PLIST_DIR/.$LABEL.backup.XXXXXX")
+	if ! cp "$PLIST_PATH" "$BACKUP_PLIST"; then
+		echo "error: failed to back up existing plist: $PLIST_PATH" >&2
+		exit 1
+	fi
+	HAD_PREVIOUS_PLIST=1
+fi
+
 mv -f "$TMP_PLIST" "$PLIST_PATH"
 TMP_PLIST=""
 chmod 0644 "$PLIST_PATH"
 
 if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
 	echo "LaunchAgent $LABEL already loaded; booting out before reinstall"
-	launchctl bootout "$DOMAIN/$LABEL"
+	if ! launchctl bootout "$DOMAIN/$LABEL"; then
+		if launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; then
+			echo "error: failed to boot out existing LaunchAgent $DOMAIN/$LABEL" >&2
+			if [ "$HAD_PREVIOUS_PLIST" -eq 1 ]; then
+				if cp "$BACKUP_PLIST" "$PLIST_PATH"; then
+					chmod 0644 "$PLIST_PATH"
+					echo "restored previous plist: $PLIST_PATH" >&2
+				fi
+			else
+				rm -f "$PLIST_PATH"
+			fi
+			exit 1
+		fi
+	fi
+
+	# launchd can report the job as gone slightly before it accepts a new
+	# bootstrap; poll briefly (up to ~3s) to avoid transient EIO/exit 5.
+	wait_i=0
+	while launchctl print "$DOMAIN/$LABEL" >/dev/null 2>&1; do
+		if [ "$wait_i" -ge 30 ]; then
+			echo "warning: $DOMAIN/$LABEL still reported loaded after wait; attempting bootstrap" >&2
+			break
+		fi
+		sleep 0.1
+		wait_i=$((wait_i + 1))
+	done
 fi
 
-launchctl bootstrap "$DOMAIN" "$PLIST_PATH"
+if ! launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
+	echo "error: failed to bootstrap $DOMAIN with $PLIST_PATH" >&2
+	if [ "$HAD_PREVIOUS_PLIST" -eq 1 ]; then
+		if ! cp "$BACKUP_PLIST" "$PLIST_PATH"; then
+			echo "error: failed to restore previous plist: $PLIST_PATH" >&2
+			exit 1
+		fi
+		chmod 0644 "$PLIST_PATH"
+		echo "restored previous plist: $PLIST_PATH" >&2
+		if launchctl bootstrap "$DOMAIN" "$PLIST_PATH"; then
+			launchctl enable "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
+			echo "re-bootstrapped previous LaunchAgent $LABEL" >&2
+		else
+			echo "error: failed to re-bootstrap previous LaunchAgent $LABEL" >&2
+		fi
+	else
+		rm -f "$PLIST_PATH"
+		echo "removed failed plist: $PLIST_PATH" >&2
+	fi
+	exit 1
+fi
+
 launchctl enable "$DOMAIN/$LABEL" >/dev/null 2>&1 || true
 
 echo "Installed LaunchAgent $LABEL"
