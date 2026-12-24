@@ -9,10 +9,15 @@
 - **Ops (`ops/`)**: macOS `launchd` LaunchAgent and MCP client setup scripts.
 
 Mandatory development workflow & role boundaries:
-1. **Architect**: Owns problem troubleshooting & root-cause diagnosis, architecture/phase specs & interface contract freezing, orchestration dispatch, final real-machine verification, and merge/release decisions. **Architect does NOT directly edit implementation code.**
-2. **Claude Code** (single worker or multi-worker Swarm): Owns **all** code implementation, unit/integration tests, self-review, and fixing findings from Grok review.
-3. **Grok** (read-only independent reviewer): Independently audits every feature branch commit against the security invariants and `docs/FEATURE_MAP.md`, runs verification suites read-only, and reports P0/P1/P2/P3 findings.
-4. **Fix & Final Sign-off Loop**: Confirmed findings are dispatched back to Claude Code to fix with regression tests; Architect runs final verification before merging to `main` and deploying.
+1. **Architect (Diagnosis, Drafting & Final Sign-off)**: Owns problem troubleshooting & root-cause diagnosis, drafting technical proposals & interface contracts, reconciling second-model review feedback into the frozen spec, orchestration dispatch, final real-machine verification, and merge/release decisions. **Architect does NOT directly edit implementation code.**
+2. **Second-Model Plan Review (Mandatory Gate — Default: Codex)**:
+   - After a technical proposal/plan is drafted and **before** handing off to Claude Code for implementation, it **MUST** be independently reviewed read-only by a second model (**default: Codex**, e.g. `auto/gpt-6.3-astra`; if Codex is unavailable or blocked by provider policy, fall back to another distinct high-reasoning model and note the reason).
+   - The second model audits business logic, edge cases, state/data consistency, security invariants, and potential better approaches.
+   - **Architect MUST read and evaluate the second model's review report**, absorb valid findings or resolve disagreements into the frozen spec, and only dispatch implementation to Claude Code after confirming the revised plan has no unresolved blockers.
+   - *(Only trivial 1–2 line typo/copy fixes with zero behavioral change may skip this gate.)*
+3. **Claude Code** (single worker or multi-worker Swarm): Owns **all** code implementation, unit/integration tests, self-review, and fixing findings from independent code review, strictly following the post-review frozen spec.
+4. **Independent Code Reviewer (Default: Grok; Fallback: Gemini Helium High)**: Independently audits every feature branch commit read-only against the frozen spec, security invariants, `docs/FEATURE_MAP.md`, and Section 4 frontend rules, runs verification suites read-only, and reports P0/P1/P2/P3 findings. When Grok quota approaches its limit or is unavailable, automatically fall back to **Gemini Helium (High)** read-only review.
+5. **Fix & Final Sign-off Loop**: Confirmed findings are dispatched back to Claude Code to fix with regression tests; Architect runs final verification before merging to `main` and deploying.
 
 ## 2. Hard Security & Compliance Rules (MUST FOLLOW)
 
@@ -36,7 +41,7 @@ Mandatory development workflow & role boundaries:
    - Consult `docs/FEATURE_MAP.md` and run all regression gates covering existing features (`make verify-e2e && make test-all`, plus `make test-ui-visual` whenever `app/` is touched).
    - Add automated tests for every new feature/bug fix AND update `docs/FEATURE_MAP.md` with its Feature ID, code anchors, invariants, and test command.
    - Zero leftover temporary snapshots, sockets, or processes after tests.
-2. **During independent review (Grok)**:
+2. **During independent code review (Grok, or Gemini Helium High fallback)**:
    - Audit both the new diff AND verify against `docs/FEATURE_MAP.md` that no existing feature invariant (read-only WeChat boundary, 0600 UDS, Keychain stdin, watermark safety, IME guard, secret redaction, UI overflow/clipping) was regressed.
 3. **Final sign-off (Architect)**:
    - Re-verify confirmed findings, run cross-module contract checks, and confirm all `FEATURE_MAP.md` master gates pass before merging to `main`.
@@ -47,4 +52,4 @@ Mandatory development workflow & role boundaries:
 - 不要在页面上写业务规则约束，不要写对于用户体验而言没有用的废话文案。
 - 页面只呈现能帮助用户完成当前任务、理解当前数据或决定下一步操作的信息；业务规则应通过控件限制（如 `maxLength`、禁用态、互斥切换）、字段级校验、提交前确认和失败反馈体现，不得以常驻说明文字堆在页面、面板、表单或弹窗中。
 - 重复标题、重复按钮含义、实现细节、接口约束和对当前操作没有帮助的解释一律删除。
-- Claude Code 开发前端页面/表单/弹窗与 Grok 审查前端改动时，必须将本节作为必检项执行。
+- Claude Code 开发前端页面/表单/弹窗与独立代码复核（Grok 或 Gemini Helium High）审查前端改动时，必须将本节作为必检项执行。
