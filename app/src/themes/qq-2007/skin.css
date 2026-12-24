@@ -7633,3 +7633,68 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
   color: #1c7a42;
   overflow-wrap: anywhere;
 }
+
+/* ==========================================================================
+   v1.6 — Self aliases & per-group mention-only ownership
+   ========================================================================== */
+.qq-self-alias-box {
+  background: #f7fbff;
+}
+
+.qq-self-alias-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #164478;
+}
+
+.qq-self-alias-input {
+  min-height: 42px;
+  max-height: 124px;
+  font-size: 11px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.qq-chip-row--mention {
+  min-width: 0;
+  padding: 6px 8px;
+  border-radius: 5px;
+  border: 1px dashed #c4dcf4;
+  background: #f4f9ff;
+}
+
+.qq-chip-row--mention .qq-form-hint {
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.qq-chip-row--mention .qq-chips {
+  min-height: 20px;
+  align-items: center;
+}
+
+.qq-chip--mention {
+  border-color: #b8b6ec;
+  background: linear-gradient(180deg, #ffffff, #efeeff);
+  color: #3d3a8c;
+}
+
+.qq-session-row.is-mention-only {
+  border-color: #b8b6ec;
+  background: #f7f6ff;
+}
+
+.qq-session-row.is-mention-only .qq-session-row__avatar {
+  border-color: #b8b6ec;
+  background: linear-gradient(180deg, #f1f0ff, #dedbff);
+  color: #3d3a8c;
+}
+
+.qq-session-btn--mention.is-active {
+  background: linear-gradient(180deg, #e4e2ff 0%, #c9c5f5 100%);
+  border-color: #8f89d6;
+  color: #34307a;
+}

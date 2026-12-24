@@ -1,5 +1,12 @@
 import { CoreApiError, type CoreClient } from './client';
-import { DEFAULT_REMINDERS_LIST_NAME, buildImageDataUrl, normalizeConfig, normalizeTask } from './normalize';
+import {
+  DEFAULT_REMINDERS_LIST_NAME,
+  buildImageDataUrl,
+  normalizeConfig,
+  normalizeMentionOnlySessions,
+  normalizeSelfAliases,
+  normalizeTask,
+} from './normalize';
 import type {
   AddKeyResult,
   BulkTaskAction,
@@ -245,6 +252,8 @@ function defaultConfig(): CoreConfig {
     maxSessions: 30,
     watchSessions: ['研究生通知群', '项目交付群', '实验室周会群'],
     ignoreSessions: [],
+    selfAliases: [],
+    mentionOnlySessions: [],
     notificationsEnabled: true,
     extractStrictness: 'balanced',
     noiseKeywords: [],
@@ -1827,6 +1836,10 @@ export class MockCoreClient implements CoreClient {
     if (update.max_sessions !== undefined) next.maxSessions = Math.max(1, Math.round(update.max_sessions));
     if (update.watch_sessions !== undefined) next.watchSessions = cleanSessionList(update.watch_sessions);
     if (update.ignore_sessions !== undefined) next.ignoreSessions = cleanSessionList(update.ignore_sessions);
+    if (update.selfAliases !== undefined) next.selfAliases = normalizeSelfAliases(update.selfAliases);
+    if (update.mentionOnlySessions !== undefined) {
+      next.mentionOnlySessions = normalizeMentionOnlySessions(update.mentionOnlySessions);
+    }
     if (update.notifications_enabled !== undefined) next.notificationsEnabled = update.notifications_enabled;
     if (update.extract_strictness !== undefined) {
       next.extractStrictness = normalizeConfig({ extract_strictness: update.extract_strictness }).extractStrictness;

@@ -166,6 +166,10 @@ export interface CoreConfig {
   maxSessions: number;
   watchSessions: string[];
   ignoreSessions: string[];
+  /** Local self-aliases used to recognise un-@ group mentions (max 16, each <= 32 runes). */
+  selfAliases: string[];
+  /** Exact `talker` IDs of group chats limited to @me / self / alias mentions (max 200). */
+  mentionOnlySessions: string[];
   notificationsEnabled: boolean;
   extractStrictness: ExtractStrictness;
   noiseKeywords: string[];
@@ -205,6 +209,10 @@ export interface ConfigUpdate {
   attachment_extract_enabled?: boolean;
   /** Write-only secret; never echoed back by GET /v1/config. */
   api_key?: string;
+  /** Serialized as `self_aliases` on the `PUT /v1/config` wire contract. */
+  selfAliases?: string[];
+  /** Serialized as `mention_only_sessions` on the `PUT /v1/config` wire contract. */
+  mentionOnlySessions?: string[];
 }
 
 export interface ContextQuote {

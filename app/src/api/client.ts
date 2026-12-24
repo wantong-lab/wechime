@@ -298,7 +298,16 @@ export class TauriCoreClient implements CoreClient {
   }
 
   async updateConfig(update: ConfigUpdate): Promise<CoreConfig> {
-    return normalizeConfig(await this.request('PUT', '/v1/config', update));
+    const body: Record<string, unknown> = { ...update };
+    if (update.selfAliases !== undefined) {
+      body.self_aliases = update.selfAliases;
+      delete body.selfAliases;
+    }
+    if (update.mentionOnlySessions !== undefined) {
+      body.mention_only_sessions = update.mentionOnlySessions;
+      delete body.mentionOnlySessions;
+    }
+    return normalizeConfig(await this.request('PUT', '/v1/config', body));
   }
 
   async syncReminders(options: RemindersSyncOptions = {}): Promise<RemindersSyncResult> {

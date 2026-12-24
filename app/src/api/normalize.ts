@@ -346,6 +346,48 @@ function cleanStringList(value: unknown): string[] {
   return [];
 }
 
+const SELF_ALIASES_MAX = 16;
+const SELF_ALIAS_MAX_RUNES = 32;
+const MENTION_ONLY_SESSIONS_MAX = 200;
+
+function splitStringList(value: unknown): string[] {
+  if (Array.isArray(value)) return value.map((item) => str(item, '').trim());
+  if (typeof value === 'string') {
+    return value
+      .split(/[\n,，]/)
+      .map((item) => item.trim());
+  }
+  return [];
+}
+
+/** Trim, clamp each entry to 32 runes, dedupe and cap at 16 local self-aliases. */
+export function normalizeSelfAliases(value: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of splitStringList(value)) {
+    if (!raw) continue;
+    const alias = Array.from(raw).slice(0, SELF_ALIAS_MAX_RUNES).join('').trim();
+    if (!alias || seen.has(alias)) continue;
+    seen.add(alias);
+    out.push(alias);
+    if (out.length >= SELF_ALIASES_MAX) break;
+  }
+  return out;
+}
+
+/** Trim, dedupe and cap at 200 exact group `talker` IDs for @me-only extraction. */
+export function normalizeMentionOnlySessions(value: unknown): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of splitStringList(value)) {
+    if (!raw || seen.has(raw)) continue;
+    seen.add(raw);
+    out.push(raw);
+    if (out.length >= MENTION_ONLY_SESSIONS_MAX) break;
+  }
+  return out;
+}
+
 export function normalizeConfig(rawInput: unknown): CoreConfig {
   const raw = asRecord(rawInput);
   return {
@@ -359,6 +401,8 @@ export function normalizeConfig(rawInput: unknown): CoreConfig {
     maxSessions: Math.max(1, num(pick(raw, 'max_sessions', 'maxSessions'), 30)),
     watchSessions: normalizeWatchSessions(pick(raw, 'watch_sessions', 'watchSessions')),
     ignoreSessions: normalizeWatchSessions(pick(raw, 'ignore_sessions', 'ignoreSessions')),
+    selfAliases: normalizeSelfAliases(pick(raw, 'self_aliases', 'selfAliases')),
+    mentionOnlySessions: normalizeMentionOnlySessions(pick(raw, 'mention_only_sessions', 'mentionOnlySessions')),
     notificationsEnabled: bool(pick(raw, 'notifications_enabled', 'notificationsEnabled'), true),
     extractStrictness: normalizeExtractStrictness(pick(raw, 'extract_strictness', 'extractStrictness')),
     noiseKeywords: cleanStringList(pick(raw, 'noise_keywords', 'noiseKeywords')),
