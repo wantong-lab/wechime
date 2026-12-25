@@ -684,15 +684,17 @@ describe('v1.2 Daily digest copy', () => {
         later: expect.any(Number),
         doneToday: expect.any(Number),
       });
-      expect(digest.markdown).toContain('# 今日待办简报');
+      expect(digest.markdown).toContain('# 待办摘要（');
       expect(digest.markdown).toContain('整理 12 月报销发票并提交财务');
+      expect(digest.markdown).toMatch(/^> 待办 \d+（[^）]+） · 今日完成 \d+$/m);
+      expect(digest.markdown).not.toMatch(/^## .+（0）$/m);
 
       const digestButton = screen.getByRole('button', { name: '简报' });
       expect(digestButton.getAttribute('title')).toBe('复制全部待办简报');
       fireEvent.click(digestButton);
       await waitFor(() => expect(writes).toHaveLength(1));
-      expect(writes[0]).toContain('# 今日待办简报');
-      expect(writes[0]).toContain('已过期');
+      expect(writes[0]).toContain('# 待办摘要（');
+      expect(writes[0]).toContain('## 已逾期');
       await waitFor(() =>
         expect(
           useAppStore
@@ -708,7 +710,7 @@ describe('v1.2 Daily digest copy', () => {
       const option = within(palette).getByRole('option', { name: /复制全部待办简报/ });
       fireEvent.click(option);
       await waitFor(() => expect(writes).toHaveLength(2));
-      expect(writes[1]).toContain('# 今日待办简报');
+      expect(writes[1]).toContain('# 待办摘要（');
       await waitFor(() => expect(document.querySelector('#RetroCommandPalette')).toBeNull());
     } finally {
       if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard);
@@ -724,7 +726,7 @@ describe('v1.2 Daily digest copy', () => {
     const digest = await client.getDailyDigest();
     expect(digest.counts.overdue).toBeGreaterThanOrEqual(1);
     expect(digest.counts.later).toBeGreaterThanOrEqual(1);
-    expect(digest.markdown).toContain('## 已过期');
+    expect(digest.markdown).toContain('## 已逾期');
 
     const bulkDone = await client.bulkTasks(['tsk_mock_001', 'tsk_mock_002'], 'done');
     expect(bulkDone).toEqual({ ok: true, affected: 2, action: 'done', affectedIds: ['tsk_mock_001', 'tsk_mock_002'] });
@@ -783,5 +785,54 @@ describe('v1.2 Daily digest copy', () => {
     expect(bulkDeleted).toEqual({ ok: true, affected: 2, action: 'delete', affectedIds: ['tsk_mock_004', 'tsk_mock_005'] });
     // 10 seeded - 1 dismissed + 1 restored - 2 bulk-deleted = 8.
     expect((await client.listTasks()).tasks).toHaveLength(8);
+  });
+
+  it('renders compact non-empty digest sections and an explicit empty state', async () => {
+    const client = installFastMock();
+    const before = await client.listTasks();
+    const digest = await client.getDailyDigest();
+    expect(digest.markdown).toMatch(/^# 待办摘要（\d{4}-\d{2}-\d{2}）$/m);
+    expect(digest.markdown).toMatch(/^> 待办 \d+（[^）]+） · 今日完成 \d+$/m);
+    expect(digest.markdown).not.toMatch(/^## .+（0）$/m);
+    expect(digest.markdown).toContain('## 已逾期（');
+    expect(digest.markdown).toContain(' — ');
+    expect(digest.markdown).toContain('截止：');
+    expect(digest.markdown).toContain(
+      '- [高] 【教务通知】12 月 26 日前提交开题报告终稿 — 研究生通知群 · 截止：明天 18:00',
+    );
+
+    const secretTask = await client.createTask({ title: '跟进 sk-live-secret123456 事项' });
+    const withSecret = await client.getDailyDigest();
+    expect(withSecret.markdown).toContain('sk-[REDACTED]');
+    expect(withSecret.markdown).not.toContain('sk-live-secret123456');
+    await client.deleteTask(secretTask.id);
+
+    await client.bulkTasks(
+      before.tasks.map((task) => task.id),
+      'delete',
+    );
+    const empty = await client.getDailyDigest();
+    expect(empty.counts).toEqual({ overdue: 0, today: 0, upcoming: 0, later: 0, doneToday: 0 });
+    expect(empty.markdown).toContain('# 待办摘要（');
+    expect(empty.markdown).toContain('> 待办 0 · 今日完成 0');
+    expect(empty.markdown).toContain('暂无待办事项');
+    expect(empty.markdown).not.toContain('## ');
+  });
+
+  it('keeps done-only digests compact with 今日完成 outside the active total', async () => {
+    const client = installFastMock();
+    const before = await client.listTasks();
+    await client.bulkTasks(
+      before.tasks.map((task) => task.id),
+      'delete',
+    );
+    const created = await client.createTask({ title: '今天完成的唯一待办' });
+    await client.updateTask(created.id, { status: 'done' });
+    const digest = await client.getDailyDigest();
+    expect(digest.counts).toEqual({ overdue: 0, today: 0, upcoming: 0, later: 0, doneToday: 1 });
+    expect(digest.markdown).toContain('> 待办 0 · 今日完成 1');
+    expect(digest.markdown).toContain('## 今日完成（1）');
+    expect(digest.markdown).not.toContain('## 已逾期');
+    expect(digest.markdown).not.toContain('暂无待办事项');
   });
 });

@@ -67,6 +67,8 @@ export interface PlatformItem {
 }
 
 export interface ChatGroupItem {
+  /** Stable filter key (`id:<account>:<chatId>` or `name:<chatName>`); falls back to `name`. */
+  key?: string;
   name: string;
   count: number;
   total: number;

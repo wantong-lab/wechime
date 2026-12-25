@@ -187,8 +187,104 @@ describe('stats & aggregates', () => {
       makeTask({ id: 'e', platform: 'manual' }),
     ]);
     expect(groups).toEqual([
-      { name: '项目交付群', count: 2, total: 3 },
-      { name: '行政通知群', count: 1, total: 1 },
+      { key: 'name:项目交付群', name: '项目交付群', count: 2, total: 3 },
+      { key: 'name:行政通知群', name: '行政通知群', count: 1, total: 1 },
+    ]);
+  });
+
+  it('merges old and new tasks under one stable id key and prefers a readable chat name', () => {
+    const groups = collectChatGroups([
+      makeTask({
+        id: 'old',
+        platform: 'wechat',
+        sourceAccount: 'acct_1',
+        chatId: '123@chatroom',
+        chatName: '123@chatroom',
+      }),
+      makeTask({
+        id: 'new',
+        platform: 'wechat',
+        sourceAccount: 'acct_1',
+        chatId: '123@chatroom',
+        chatName: '项目交付群',
+      }),
+      makeTask({
+        id: 'done',
+        platform: 'wechat',
+        sourceAccount: 'acct_1',
+        chatId: '123@chatroom',
+        chatName: '项目交付群',
+        status: 'done',
+      }),
+      makeTask({
+        id: 'other-account',
+        platform: 'wechat',
+        sourceAccount: 'acct_2',
+        chatId: '123@chatroom',
+        chatName: '项目交付群',
+      }),
+      makeTask({ id: 'id-only', platform: 'wechat', chatId: '456@chatroom' }),
+    ]);
+    const expectedKey = `id:${encodeURIComponent('acct_1')}:${encodeURIComponent('123@chatroom')}`;
+    expect(groups).toEqual([
+      { key: expectedKey, name: '项目交付群', count: 2, total: 3 },
+      {
+        key: `id::${encodeURIComponent('456@chatroom')}`,
+        name: '456@chatroom',
+        count: 1,
+        total: 1,
+      },
+      {
+        key: `id:${encodeURIComponent('acct_2')}:${encodeURIComponent('123@chatroom')}`,
+        name: '项目交付群',
+        count: 1,
+        total: 1,
+      },
+    ]);
+
+    // When no readable chatName exists, fall back to any chatName before chatId.
+    const fallback = collectChatGroups([
+      makeTask({ id: 'id-only', platform: 'wechat', chatId: '789@chatroom' }),
+      makeTask({ id: 'raw-chat', platform: 'wechat', chatId: '789@chatroom', chatName: '群聊@chatroom' }),
+    ]);
+    expect(fallback).toEqual([
+      {
+        key: `id::${encodeURIComponent('789@chatroom')}`,
+        name: '群聊@chatroom',
+        count: 2,
+        total: 2,
+      },
+    ]);
+  });
+
+  it('filters by stable id/name keys while keeping legacy plain-name matching', () => {
+    const keyed = [
+      makeTask({
+        id: 'id-task',
+        platform: 'wechat',
+        sourceAccount: 'acct_1',
+        chatId: '123@chatroom',
+        chatName: '项目交付群',
+      }),
+      makeTask({ id: 'name-task', platform: 'wechat', chatName: '行政通知群' }),
+      makeTask({ id: 'manual-task', platform: 'manual', chatName: '项目交付群' }),
+    ];
+    const idKey = `id:${encodeURIComponent('acct_1')}:${encodeURIComponent('123@chatroom')}`;
+    expect(filterTasks(keyed, { ...DEFAULT_TASK_FILTER, chat: idKey }, NOW).map((t) => t.id)).toEqual(['id-task']);
+    expect(filterTasks(keyed, { ...DEFAULT_TASK_FILTER, chat: 'name:行政通知群' }, NOW).map((t) => t.id)).toEqual([
+      'name-task',
+    ]);
+    // Legacy plain-name filters still match chatName (and chatId) directly.
+    expect(filterTasks(keyed, { ...DEFAULT_TASK_FILTER, chat: '项目交付群' }, NOW).map((t) => t.id)).toEqual([
+      'id-task',
+      'manual-task',
+    ]);
+    expect(filterTasks(keyed, { ...DEFAULT_TASK_FILTER, chat: '123@chatroom' }, NOW).map((t) => t.id)).toEqual([
+      'id-task',
+    ]);
+    // Text search also matches chatId.
+    expect(filterTasks(keyed, { ...DEFAULT_TASK_FILTER, q: '123@chatroom' }, NOW).map((t) => t.id)).toEqual([
+      'id-task',
     ]);
   });
 
@@ -239,6 +335,30 @@ describe('stats & aggregates', () => {
     expect(fallback.completed_at).toBe(1797822000);
     expect(fallback.source_account).toBe('wxid_me');
     expect(fallback.deadline_date).toBe('2026-12-25');
+  });
+
+  it('restores the persisted raw chat name instead of a synthesized display name', () => {
+    const synthesized = makeTask({
+      id: 'synth',
+      platform: 'wechat',
+      chatId: '123@chatroom',
+      chatName: '项目交付群（自动）',
+      rawChatName: '123@chatroom',
+    });
+    expect(taskToRestoreInput(synthesized).source_chat_name).toBe('123@chatroom');
+
+    const rawNull = makeTask({
+      id: 'raw-null',
+      platform: 'wechat',
+      chatId: '123@chatroom',
+      chatName: '项目交付群（自动）',
+      rawChatName: null,
+    });
+    expect(taskToRestoreInput(rawNull).source_chat_name).toBeUndefined();
+
+    // Legacy tasks without rawChatName keep the existing chatName fallback.
+    const legacy = makeTask({ id: 'legacy', platform: 'wechat', chatName: '实验室周会群' });
+    expect(taskToRestoreInput(legacy).source_chat_name).toBe('实验室周会群');
   });
 });
 

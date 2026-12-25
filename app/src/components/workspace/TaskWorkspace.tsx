@@ -5,6 +5,7 @@ import { useThemeSlots } from '../../themes/ThemeContext';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { formatPercent } from '../../utils/format';
 import {
+  collectChatGroups,
   completionPercent,
   computeSnoozeDeadline,
   computeStats,
@@ -42,8 +43,17 @@ function FlipTaskList({ signature, children }: { signature: string; children: Re
   );
 }
 
-export function describeFilter(filter: TaskFilter): string {
-  if (filter.chat) return filter.chat;
+export function describeFilter(
+  filter: TaskFilter,
+  chatGroups?: readonly { key?: string; name: string }[],
+): string {
+  if (filter.chat) {
+    const match = chatGroups?.find((group) => (group.key ?? group.name) === filter.chat || group.name === filter.chat);
+    if (match?.name) return match.name;
+    if (filter.chat.startsWith('name:')) return filter.chat.slice('name:'.length) || '微信群聊';
+    if (filter.chat.startsWith('id:')) return '微信群聊';
+    return filter.chat;
+  }
   switch (filter.quickView) {
     case 'todo':
       return '待办中';
@@ -152,9 +162,10 @@ export function TaskWorkspace({ viewDirection = 'forward' }: TaskWorkspaceProps 
   );
   const stats = useMemo(() => computeStats(tasks), [tasks]);
   const urgent = useMemo(() => countUrgent(tasks, now), [tasks, now]);
+  const chatGroups = useMemo(() => collectChatGroups(tasks), [tasks]);
   const completion = completionPercent(stats);
   const filtered = isFilterActive(filter);
-  const title = describeFilter(filter);
+  const title = describeFilter(filter, chatGroups);
   const doneCount = doneTotal ?? stats.done;
 
   const confirmCountRef = useRef(doneCount);

@@ -854,8 +854,12 @@ describe('motion stylesheet contracts', () => {
     expect(motionCssRaw).toMatch(/@media \(max-width: 720px\)/);
   });
 
-  it('scopes dark-mode rules under both prefers-color-scheme and data-color-scheme', () => {
-    expect(motionCssRaw).toMatch(/@media \(prefers-color-scheme: dark\)\s*\{[\s\S]{0,4000}:root\[data-theme='qq-2007'\]:not\(\[data-color-scheme='light'\]\) \.qq-app[, ]/);
-    expect(motionCssRaw).toMatch(/:root\[data-theme='qq-2007'\]\[data-color-scheme='dark'\] \.qq-app[, ]/);
+  it('scopes dark-mode rules under a single data-effective-scheme block', () => {
+    expect(motionCssRaw).toMatch(/:root\[data-theme='qq-2007'\]\[data-effective-scheme='dark'\] \.qq-app[, ]/);
+    expect(motionCssRaw).toMatch(
+      /:root\[data-theme='qq-2007'\]\[data-effective-scheme='dark'\] \.qq-app \*,\n:root\[data-theme='qq-2007'\]\[data-effective-scheme='dark'\] \.qq-float-window \*,\n:root\[data-theme='qq-2007'\]\[data-effective-scheme='dark'\] \.qq-pill-page \* \{\n  color: inherit !important;\n\}/,
+    );
+    expect(motionCssRaw).not.toMatch(/@media \(prefers-color-scheme: (?:dark|light)\)/);
+    expect(motionCssRaw).not.toMatch(/data-color-scheme='dark'\]/);
   });
 });

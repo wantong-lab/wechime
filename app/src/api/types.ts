@@ -23,6 +23,8 @@ export interface Task {
   platform: TaskPlatform;
   chatId: string | null;
   chatName: string | null;
+  /** Untouched persisted source chat/talker name from the wire (never synthesized). */
+  rawChatName?: string | null;
   senderName: string | null;
   /** ISO-8601 deadline, if a deadline could be parsed. */
   deadline: string | null;
@@ -392,6 +394,8 @@ export interface ChatHistoryResponse {
 export interface WechatSession {
   talker: string;
   name: string;
+  /** True when `name` was synthesized by Core rather than read from WeChat. */
+  nameSynthesized?: boolean;
   isGroup: boolean;
   unread: number;
   lastTime: number | null;

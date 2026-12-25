@@ -174,6 +174,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   const roleComposingRef = useRef(false);
   const [mentionOnlySessions, setMentionOnlySessions] = useState<string[]>([]);
   const [apiKeyInput, setApiKeyInput] = useState('');
+  const [submittingConfig, setSubmittingConfig] = useState(false);
   const [visionEnabled, setVisionEnabled] = useState(false);
   const [visionModel, setVisionModel] = useState('');
   const [visionMaxImagesPerSync, setVisionMaxImagesPerSync] = useState(6);
@@ -308,13 +309,13 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   ]);
   dirtyRef.current = dirty;
 
-  const handleToggleWatchSession = (name: string, talker?: string): void => {
+  const handleToggleWatchSession = (name: string | undefined, talker?: string): void => {
     const next = toggleWatchSessionEntry(watchSessions, ignoreSessions, talker, name);
     setWatchSessions(next.watch);
     setIgnoreSessions(next.ignore);
   };
 
-  const handleToggleIgnoreSession = (name: string, talker?: string): void => {
+  const handleToggleIgnoreSession = (name: string | undefined, talker?: string): void => {
     const next = toggleIgnoreSessionEntry(watchSessions, ignoreSessions, talker, name);
     setWatchSessions(next.watch);
     setIgnoreSessions(next.ignore);
@@ -325,7 +326,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
     }
   };
 
-  const handleToggleMentionOnlySession = (talker: string, name: string): void => {
+  const handleToggleMentionOnlySession = (talker: string, name: string | undefined): void => {
     const target = talker.trim();
     if (!target) return;
     if (mentionOnlyList.includes(target)) {
@@ -335,7 +336,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
     setMentionOnlySessions(normalizeMentionOnlySessions([...mentionOnlyList, target]));
     // Mutual exclusion with ignoreSessions: enabling 仅 @我 clears the session
     // from the ignore list by both its exact talker and display name.
-    const displayName = name.trim();
+    const displayName = name?.trim() ?? '';
     const nextIgnore = ignoreSessions.filter((item) => item !== target && item !== displayName);
     if (nextIgnore.length !== ignoreSessions.length) setIgnoreSessions(nextIgnore);
   };
@@ -430,11 +431,16 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
     };
     const key = apiKeyInput.trim();
     if (key) update.api_key = key;
-    const saved = await saveConfig(update);
-    if (saved) {
-      applyConfigToForm(saved);
-      setApiKeyInput('');
-      setFormError(null);
+    setSubmittingConfig(true);
+    try {
+      const saved = await saveConfig(update);
+      if (saved) {
+        applyConfigToForm(saved);
+        setApiKeyInput('');
+        setFormError(null);
+      }
+    } finally {
+      setSubmittingConfig(false);
     }
   };
 
@@ -519,13 +525,19 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
       ? 'Ollama 可留空'
       : 'sk-…';
 
-  const showFooter = dirty || Boolean(formError) || savingConfig;
+  const effectiveSaving = savingConfig || submittingConfig;
+  const showFooter = dirty || Boolean(formError) || effectiveSaving;
   const footerPresence = usePresence(showFooter, {
     exitMs: 180,
-    value: { formError, dirty, hasConfig: Boolean(config) },
+    value: { formError, dirty, hasConfig: Boolean(config), savingConfig: effectiveSaving },
   });
   const footerExiting = footerPresence.phase === 'exiting';
-  const footerView = footerPresence.presentValue ?? { formError, dirty, hasConfig: Boolean(config) };
+  const footerView = footerPresence.presentValue ?? {
+    formError,
+    dirty,
+    hasConfig: Boolean(config),
+    savingConfig: effectiveSaving,
+  };
 
   return (
     <section
@@ -1309,8 +1321,9 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
                 <div className="qq-session-list" role="list" aria-label="微信会话列表">
                   {visibleSessions.map((session) => {
                     const name = session.name || session.talker;
-                    const watching = sessionListHas(watchSessions, session.talker, name);
-                    const ignoring = sessionListHas(ignoreSessions, session.talker, name);
+                    const aliasName = session.nameSynthesized ? undefined : name;
+                    const watching = sessionListHas(watchSessions, session.talker, aliasName);
+                    const ignoring = sessionListHas(ignoreSessions, session.talker, aliasName);
                     const mentionOnly = session.isGroup && session.talker !== '' && mentionOnlyList.includes(session.talker);
                     return (
                       <div
@@ -1347,7 +1360,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
                             className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--watch${watching ? ' is-active' : ''}`}
                             aria-pressed={watching}
                             title={watching ? `取消关注：${name}` : `关注会话：${name}`}
-                            onClick={() => handleToggleWatchSession(name, session.talker)}
+                            onClick={() => handleToggleWatchSession(aliasName, session.talker)}
                           >
                             {watching ? '已关注' : '+ 关注'}
                           </button>
@@ -1356,7 +1369,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
                             className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--ignore${ignoring ? ' is-active' : ''}`}
                             aria-pressed={ignoring}
                             title={ignoring ? `取消屏蔽：${name}` : `屏蔽会话：${name}`}
-                            onClick={() => handleToggleIgnoreSession(name, session.talker)}
+                            onClick={() => handleToggleIgnoreSession(aliasName, session.talker)}
                           >
                             屏蔽
                           </button>
@@ -1366,7 +1379,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
                               className={`qq-btn qq-btn--sm qq-session-btn qq-session-btn--mention${mentionOnly ? ' is-active' : ''}`}
                               aria-pressed={mentionOnly}
                               title={mentionOnly ? `关闭仅 @我：${name}` : `仅 @我：${name}`}
-                              onClick={() => handleToggleMentionOnlySession(session.talker, name)}
+                              onClick={() => handleToggleMentionOnlySession(session.talker, aliasName)}
                             >
                               仅 @我
                             </button>
@@ -1550,7 +1563,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
               <div>
                 <dt>版本</dt>
                 <dd>
-                  App v{hostStatus?.appVersion ?? '1.8.1'}
+                  App v{hostStatus?.appVersion ?? '1.9.0'}
                   {hostStatus?.coreVersion ? ` · Core v${hostStatus.coreVersion}` : ''}
                 </dd>
               </div>
@@ -1610,11 +1623,11 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
           <button
             type="button"
             className="qq-btn qq-btn--primary"
-            disabled={savingConfig || !footerView.dirty || footerExiting}
+            disabled={footerView.savingConfig || !footerView.dirty || footerExiting}
             onClick={() => void handleSaveConfig()}
           >
             <Glyph name="check" size={13} />
-            <span>{savingConfig ? '保存中…' : '保存配置'}</span>
+            <span>{footerView.savingConfig ? '保存中…' : '保存配置'}</span>
           </button>
         </div>
       </footer>
