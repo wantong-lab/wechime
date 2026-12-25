@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 'react';
 import type { TaskPriority } from '../../api/types';
+import { Collapsible } from '../../motion';
 import { Glyph } from '../../themes/qq-2007/icons';
 
 export interface QuickAddInput {
@@ -123,17 +124,18 @@ export function QuickAddComposer({ creating, focusSignal, onCreate }: QuickAddCo
           maxLength={200}
           aria-label="待办内容"
         />
-        {showDetail ? (
+        <Collapsible open={showDetail}>
           <input
             type="text"
             className="qq-composer__detail"
+            style={{ width: '100%' }}
             value={detail}
             onChange={(event) => setDetail(event.target.value)}
             placeholder="补充备注（可选）"
             aria-label="补充备注"
             maxLength={300}
           />
-        ) : null}
+        </Collapsible>
       </div>
 
       <div className="qq-composer__footer">

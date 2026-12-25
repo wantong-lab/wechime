@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { usePresence } from '../motion';
 import { useAppStore } from '../stores/appStore';
 import { useTheme } from '../themes/ThemeContext';
 import type { BuddyMood, BuddyQuickAction, ToolbarAction, ToolbarActionId } from '../themes/types';
@@ -26,6 +27,8 @@ export function MainWindow() {
   const slots = theme.slots;
   const now = useClock(15_000);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [viewDirection, setViewDirection] = useState<'forward' | 'back'>('forward');
+  const previousViewRef = useRef<'tasks' | 'settings'>('tasks');
 
   useEffect(() => {
     const onGlobalKey = (event: KeyboardEvent): void => {
@@ -66,6 +69,15 @@ export function MainWindow() {
   const floatVisible = useAppStore((state) => state.floatVisible);
   const pillVisible = useAppStore((state) => state.pillVisible);
   const chatSearchOpen = useAppStore((state) => state.chatSearchOpen);
+
+  const palettePresence = usePresence(paletteOpen, { exitMs: 180 });
+  const chatSearchPresence = usePresence(chatSearchOpen, { exitMs: 180 });
+
+  useEffect(() => {
+    if (previousViewRef.current === activeView) return;
+    setViewDirection(previousViewRef.current === 'settings' && activeView === 'tasks' ? 'back' : 'forward');
+    previousViewRef.current = activeView;
+  }, [activeView]);
 
   const setActiveView = useAppStore((state) => state.setActiveView);
   const openSettings = useAppStore((state) => state.openSettings);
@@ -260,8 +272,17 @@ export function MainWindow() {
           onSearch={setSearchQuery}
         />
 
-        <main className="qq-workspace" aria-label="待办工作区">
-          {activeView === 'settings' ? <SettingsTab /> : <TaskWorkspace />}
+        <main
+          className="qq-workspace"
+          aria-label="待办工作区"
+          data-view-active={activeView}
+          data-view-direction={viewDirection}
+        >
+          {activeView === 'settings' ? (
+            <SettingsTab viewDirection={viewDirection} />
+          ) : (
+            <TaskWorkspace viewDirection={viewDirection} />
+          )}
         </main>
 
         <slots.BuddyPanel
@@ -296,8 +317,21 @@ export function MainWindow() {
 
       <ToastStack />
       <TaskContextModal />
-      {chatSearchOpen ? <ChatSearchModal /> : null}
-      {paletteOpen ? <CommandPalette onClose={() => setPaletteOpen(false)} /> : null}
+      {chatSearchPresence.mounted ? (
+        <ChatSearchModal
+          phase={chatSearchPresence.phase}
+          exiting={chatSearchPresence.phase === 'exiting'}
+          onTransitionEnd={chatSearchPresence.onTransitionEnd}
+        />
+      ) : null}
+      {palettePresence.mounted ? (
+        <CommandPalette
+          onClose={() => setPaletteOpen(false)}
+          phase={palettePresence.phase}
+          exiting={palettePresence.phase === 'exiting'}
+          onTransitionEnd={palettePresence.onTransitionEnd}
+        />
+      ) : null}
     </div>
   );
 }

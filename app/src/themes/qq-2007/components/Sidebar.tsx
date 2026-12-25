@@ -1,6 +1,7 @@
 import { useState, type ReactNode } from 'react';
 import type { TaskPlatform } from '../../../api/types';
-import type { SidebarProps } from '../../types';
+import { Collapsible } from '../../../motion';
+import type { ChatGroupItem, SidebarProps } from '../../types';
 import { EmblemIcon, Glyph, type GlyphName } from '../icons';
 
 interface GroupProps {
@@ -24,9 +25,11 @@ function CollapsibleGroup({ title, icon, badge, defaultOpen = true, children }: 
         <Glyph name={icon} size={13} className="qq-group__icon" />
         <span className="qq-group__title">{title}</span>
         {badge ? <span className="qq-group__badge">{badge}</span> : null}
-        <Glyph name={open ? 'chevron-down' : 'chevron-right'} size={11} className="qq-group__caret" />
+        <Glyph name="chevron-down" size={11} className={`qq-group__caret qq-chevron${open ? ' is-open' : ''}`} />
       </button>
-      {open ? <div className="qq-group__body">{children}</div> : null}
+      <Collapsible open={open} exitMs={180}>
+        <div className="qq-group__body">{children}</div>
+      </Collapsible>
     </section>
   );
 }
@@ -53,7 +56,26 @@ export function QQ2007Sidebar({
 }: SidebarProps) {
   const [open, setOpen] = useState(true);
   const [showAllChats, setShowAllChats] = useState(false);
-  const visibleChats = showAllChats ? chatGroups : chatGroups.slice(0, 4);
+  const primaryChats = chatGroups.slice(0, 4);
+  const extraChats = chatGroups.slice(4);
+
+  const renderChat = (chat: ChatGroupItem) => {
+    const active = filter.chat === chat.name && filter.platform === 'wechat';
+    return (
+      <button
+        key={chat.name}
+        type="button"
+        className={`qq-group__row qq-group__row--chat${active ? ' is-active' : ''}`}
+        onClick={() => onChat(active ? null : chat.name)}
+        title={`${chat.name} · 待办 ${chat.count} / 共 ${chat.total}`}
+        data-chat={chat.name}
+      >
+        <span className="qq-chat-dot" aria-hidden="true" />
+        <span className="qq-group__label qq-group__label--truncate">{chat.name}</span>
+        <span className="qq-group__count">{chat.count}</span>
+      </button>
+    );
+  };
 
   const presenceLabel = mode === 'mock' ? '预览' : connected ? '在线' : '离线';
   const presenceText =
@@ -141,23 +163,12 @@ export function QQ2007Sidebar({
               <span className="qq-group__subhead-line" />
             </div>
           ) : null}
-          {visibleChats.map((chat) => {
-            const active = filter.chat === chat.name && filter.platform === 'wechat';
-            return (
-              <button
-                key={chat.name}
-                type="button"
-                className={`qq-group__row qq-group__row--chat${active ? ' is-active' : ''}`}
-                onClick={() => onChat(active ? null : chat.name)}
-                title={`${chat.name} · 待办 ${chat.count} / 共 ${chat.total}`}
-                data-chat={chat.name}
-              >
-                <span className="qq-chat-dot" aria-hidden="true" />
-                <span className="qq-group__label qq-group__label--truncate">{chat.name}</span>
-                <span className="qq-group__count">{chat.count}</span>
-              </button>
-            );
-          })}
+          {primaryChats.map(renderChat)}
+          {extraChats.length > 0 ? (
+            <Collapsible open={showAllChats} exitMs={180}>
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 1 }}>{extraChats.map(renderChat)}</div>
+            </Collapsible>
+          ) : null}
           {chatGroups.length > 4 ? (
             <button
               type="button"

@@ -268,7 +268,16 @@ export function Glyph({ name, size = 18, className }: GlyphProps) {
     case 'check':
       return (
         <svg {...common}>
-          <path d="M4.5 12.6l4.7 4.8L19.6 6.8" fill="none" stroke="currentColor" strokeWidth="2.6" strokeLinecap="round" strokeLinejoin="round" />
+          <path
+            className="qq-check-path"
+            pathLength={1}
+            d="M4.5 12.6l4.7 4.8L19.6 6.8"
+            fill="none"
+            stroke="currentColor"
+            strokeWidth="2.6"
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
         </svg>
       );
     case 'trash':

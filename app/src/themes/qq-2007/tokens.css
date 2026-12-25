@@ -4,7 +4,7 @@
    ========================================================================== */
 
 :root[data-theme='qq-2007'] {
-  color-scheme: light;
+  color-scheme: light dark;
 
   /* ---- Typography ------------------------------------------------------ */
   --qq-font-ui: 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', 'Helvetica Neue', Arial, sans-serif;
@@ -182,7 +182,293 @@
   --qq-subhead-h: 34px;
 
   /* ---- Motion ---------------------------------------------------------- */
-  --qq-ease: cubic-bezier(0.25, 0.6, 0.35, 1);
-  --qq-t-fast: 110ms;
-  --qq-t-base: 160ms;
+  --qq-ease-spring: cubic-bezier(0.22, 1, 0.36, 1);
+  --qq-ease-spring-snappy: cubic-bezier(0.2, 0.9, 0.3, 1.04);
+  --qq-ease-spring-pop: cubic-bezier(0.34, 1.45, 0.64, 1);
+  --qq-ease-exit: cubic-bezier(0.4, 0, 1, 1);
+  --qq-dur-press: 80ms;
+  --qq-dur-micro: 130ms;
+  --qq-dur-fast: 170ms;
+  --qq-dur-base: 220ms;
+  --qq-dur-smooth: 320ms;
+
+  /* Legacy aliases kept for existing skin rules */
+  --qq-ease: var(--qq-ease-spring);
+  --qq-t-fast: var(--qq-dur-micro);
+  --qq-t-base: var(--qq-dur-base);
+}
+
+/* ==========================================================================
+   Dark theme tokens — applied when the OS prefers dark (unless forced light)
+   or when `data-color-scheme="dark"` is explicitly set on the root.
+   Light-mode QQ 2007 visuals are untouched.
+   ========================================================================== */
+
+@media (prefers-color-scheme: dark) {
+  :root[data-theme='qq-2007']:not([data-color-scheme='light']) {
+    color-scheme: dark;
+
+    /* ---- Ink -------------------------------------------------------- */
+    --qq-text-strong: #f2f7ff;
+    --qq-text: #dce7f5;
+    --qq-text-soft: #b6c7dc;
+    --qq-text-muted: #91a5c0;
+    --qq-text-faint: #7287a2;
+    --qq-text-invert: #ffffff;
+
+    /* ---- Blue ramp (dark-tinted) ------------------------------------ */
+    --qq-blue-900: #0c1c33;
+    --qq-blue-800: #112a4a;
+    --qq-blue-700: #1e4a80;
+    --qq-blue-600: #2a61a8;
+    --qq-blue-500: #3c7ecc;
+    --qq-blue-400: #4e94e0;
+    --qq-blue-300: #2b4767;
+    --qq-blue-200: #213a57;
+    --qq-blue-100: #1a2c43;
+    --qq-blue-50: #162334;
+    --qq-ice: #101a28;
+
+    /* ---- Accents ---------------------------------------------------- */
+    --qq-accent: #6fb2ff;
+    --qq-accent-strong: #8ac2ff;
+    --qq-accent-deep: #a6d2ff;
+    --qq-accent-soft: #1b2f4a;
+    --qq-accent-tint: #162539;
+    --qq-gold: #f0c25c;
+    --qq-gold-deep: #ffd88a;
+    --qq-gold-soft: #33290f;
+    --qq-green: #58cf80;
+    --qq-green-deep: #7fe3a2;
+    --qq-green-soft: #122d1e;
+    --qq-danger: #ff7f90;
+    --qq-danger-deep: #ff9eab;
+    --qq-danger-soft: #37171f;
+    --qq-warn: #e8bb62;
+    --qq-warn-deep: #ffd68a;
+    --qq-warn-soft: #33280f;
+
+    /* ---- Borders & frames ------------------------------------------- */
+    --qq-frame: #22344c;
+    --qq-frame-soft: #2a3f5b;
+    --qq-frame-deep: #1a293d;
+    --qq-border: #2a3f5b;
+    --qq-border-strong: #3b587c;
+    --qq-border-input: #35506f;
+    --qq-border-title: #0e2139;
+
+    /* ---- Surfaces --------------------------------------------------- */
+    --qq-paper: #111823;
+    --qq-paper-tint: #141d2a;
+    --qq-filter-bg: #121b27;
+    --qq-sidebar-bg: #0e1520;
+    --qq-buddy-bg: #0e1520;
+
+    /* ---- Glossy gradients ------------------------------------------- */
+    --qq-grad-titlebar: linear-gradient(
+      180deg,
+      #2f66ad 0%,
+      #285c9f 13%,
+      #1f4c86 45%,
+      #194275 76%,
+      #224f88 90%,
+      #2d61a4 100%
+    );
+    --qq-grad-titlebar-float: linear-gradient(180deg, #3067ae 0%, #295da0 18%, #1e4a82 52%, #173f70 82%, #2b5ea3 100%);
+    --qq-grad-toolbar: linear-gradient(180deg, #1c2a3d 0%, #182536 26%, #141f2e 60%, #121c29 88%, #101925 100%);
+    --qq-grad-toolbar-hover: linear-gradient(180deg, #273b55 0%, #1f3147 42%, #1a2b40 72%, #223650 100%);
+    --qq-grad-toolbar-active: linear-gradient(180deg, #1c3554 0%, #234a76 45%, #1d3e63 80%, #1a3350 100%);
+    --qq-grad-subhead: linear-gradient(180deg, #1b2739 0%, #182331 46%, #141d2a 100%);
+    --qq-grad-sidebar: linear-gradient(180deg, #111a26 0%, #0f1723 42%, #0d141e 100%);
+    --qq-grad-group-head: linear-gradient(180deg, #1c2a3c 0%, #172331 46%, #131c28 100%);
+    --qq-grad-group-head-hover: linear-gradient(180deg, #22334a 0%, #1b2a3d 50%, #162332 100%);
+    --qq-grad-row-active: linear-gradient(180deg, #21406a 0%, #1c375b 45%, #18304f 100%);
+    --qq-grad-row-hover: linear-gradient(180deg, #1c2e45 0%, #18273a 100%);
+    --qq-grad-statusbar: linear-gradient(180deg, #182535 0%, #131e2c 34%, #101926 74%, #0e1622 100%);
+    --qq-grad-primary-btn: linear-gradient(180deg, #2f74cc 0%, #2869bd 18%, #2060b2 52%, #1a519c 82%, #276bc6 100%);
+    --qq-grad-primary-btn-hover: linear-gradient(180deg, #2c70c8 0%, #2a6cc2 20%, #2364b7 54%, #1d58a2 84%, #2e76d0 100%);
+    --qq-grad-primary-btn-active: linear-gradient(180deg, #1c569e 0%, #2463b3 45%, #357bce 100%);
+    --qq-grad-btn: linear-gradient(180deg, #26394f 0%, #1e2e42 40%, #182536 80%, #162131 100%);
+    --qq-grad-btn-hover: linear-gradient(180deg, #2e4867 0%, #243b57 35%, #1f344d 78%, #1b2d43 100%);
+    --qq-grad-task-card: linear-gradient(180deg, #182331 0%, #16202c 60%, #141c27 100%);
+    --qq-grad-task-hover: linear-gradient(180deg, #1d2c40 0%, #192639 100%);
+    --qq-grad-advance: linear-gradient(180deg, #2b2415 0%, #292113 58%, #241c0f 100%);
+    --qq-grad-expired: linear-gradient(180deg, #2e1a20 0%, #2a161c 58%, #241318 100%);
+    --qq-grad-done: linear-gradient(180deg, #171f2a 0%, #141b24 100%);
+    --qq-grad-bubble: linear-gradient(180deg, #1a2637 0%, #152130 100%);
+    --qq-grad-card-head: linear-gradient(180deg, #1b2839 0%, #172231 100%);
+    --qq-grad-card: linear-gradient(180deg, #182331 0%, #141c27 100%);
+    --qq-grad-composer: linear-gradient(180deg, #172331 0%, #131d29 55%, #101822 100%);
+    --qq-grad-btn-soft: linear-gradient(180deg, #1d2c3e 0%, #172331 100%);
+    --qq-grad-switch-on: linear-gradient(180deg, #4f9df0 0%, #2769bf 100%);
+    --qq-grad-mascot-stage: radial-gradient(circle at 50% 34%, #22384f 0%, #1a2d43 34%, #152437 65%, #111d2c 100%);
+
+    /* ---- Urgency / status accents ----------------------------------- */
+    --qq-stripe-normal: #4f8ad4;
+    --qq-stripe-high: #f07a87;
+    --qq-stripe-low: #7c8fa8;
+    --qq-stripe-advance: #e0aa45;
+    --qq-stripe-expired: #e86d80;
+    --qq-border-advance: #6b5426;
+    --qq-border-expired: #6a3440;
+    --qq-border-done: #273a50;
+
+    /* ---- Shadows ---------------------------------------------------- */
+    --qq-shadow-card: 0 1px 1px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+    --qq-shadow-card-hover: 0 2px 8px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --qq-shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+    --qq-shadow-btn: 0 1px 1px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+    --qq-shadow-popover: 0 8px 22px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+    --qq-shadow-toast: 0 4px 12px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+    --qq-shadow-window: 0 18px 48px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(0, 0, 0, 0.6);
+    --qq-focus-ring: 0 0 0 2px rgba(18, 28, 42, 0.9), 0 0 0 4px rgba(96, 164, 255, 0.85);
+
+    /* ---- Dark-mode helper palette (used by motion.css overrides) ---- */
+    --qq-dark-bg: #0d131c;
+    --qq-dark-surface: #111823;
+    --qq-dark-surface-2: #16202e;
+    --qq-dark-surface-3: #1b2839;
+    --qq-dark-surface-4: #22344c;
+    --qq-dark-input: #0f1620;
+    --qq-dark-border: #2a3f5b;
+    --qq-dark-border-soft: #223247;
+    --qq-dark-ink: #dce7f5;
+    --qq-dark-ink-strong: #f3f8ff;
+    --qq-dark-ink-soft: #b6c7dc;
+    --qq-dark-ink-muted: #8fa3bd;
+    --qq-dark-ink-faint: #798da7;
+    --qq-dark-hover: #1c2d43;
+    --qq-dark-danger: #ff8e9c;
+    --qq-dark-warn: #f0c46a;
+    --qq-dark-success: #6ee096;
+  }
+}
+
+:root[data-theme='qq-2007'][data-color-scheme='dark'] {
+  color-scheme: dark;
+
+  --qq-text-strong: #f2f7ff;
+  --qq-text: #dce7f5;
+  --qq-text-soft: #b6c7dc;
+  --qq-text-muted: #91a5c0;
+  --qq-text-faint: #7287a2;
+  --qq-text-invert: #ffffff;
+
+  --qq-blue-900: #0c1c33;
+  --qq-blue-800: #112a4a;
+  --qq-blue-700: #1e4a80;
+  --qq-blue-600: #2a61a8;
+  --qq-blue-500: #3c7ecc;
+  --qq-blue-400: #4e94e0;
+  --qq-blue-300: #2b4767;
+  --qq-blue-200: #213a57;
+  --qq-blue-100: #1a2c43;
+  --qq-blue-50: #162334;
+  --qq-ice: #101a28;
+
+  --qq-accent: #6fb2ff;
+  --qq-accent-strong: #8ac2ff;
+  --qq-accent-deep: #a6d2ff;
+  --qq-accent-soft: #1b2f4a;
+  --qq-accent-tint: #162539;
+  --qq-gold: #f0c25c;
+  --qq-gold-deep: #ffd88a;
+  --qq-gold-soft: #33290f;
+  --qq-green: #58cf80;
+  --qq-green-deep: #7fe3a2;
+  --qq-green-soft: #122d1e;
+  --qq-danger: #ff7f90;
+  --qq-danger-deep: #ff9eab;
+  --qq-danger-soft: #37171f;
+  --qq-warn: #e8bb62;
+  --qq-warn-deep: #ffd68a;
+  --qq-warn-soft: #33280f;
+
+  --qq-frame: #22344c;
+  --qq-frame-soft: #2a3f5b;
+  --qq-frame-deep: #1a293d;
+  --qq-border: #2a3f5b;
+  --qq-border-strong: #3b587c;
+  --qq-border-input: #35506f;
+  --qq-border-title: #0e2139;
+
+  --qq-paper: #111823;
+  --qq-paper-tint: #141d2a;
+  --qq-filter-bg: #121b27;
+  --qq-sidebar-bg: #0e1520;
+  --qq-buddy-bg: #0e1520;
+
+  --qq-grad-titlebar: linear-gradient(
+    180deg,
+    #2f66ad 0%,
+    #285c9f 13%,
+    #1f4c86 45%,
+    #194275 76%,
+    #224f88 90%,
+    #2d61a4 100%
+  );
+  --qq-grad-titlebar-float: linear-gradient(180deg, #3067ae 0%, #295da0 18%, #1e4a82 52%, #173f70 82%, #2b5ea3 100%);
+  --qq-grad-toolbar: linear-gradient(180deg, #1c2a3d 0%, #182536 26%, #141f2e 60%, #121c29 88%, #101925 100%);
+  --qq-grad-toolbar-hover: linear-gradient(180deg, #273b55 0%, #1f3147 42%, #1a2b40 72%, #223650 100%);
+  --qq-grad-toolbar-active: linear-gradient(180deg, #1c3554 0%, #234a76 45%, #1d3e63 80%, #1a3350 100%);
+  --qq-grad-subhead: linear-gradient(180deg, #1b2739 0%, #182331 46%, #141d2a 100%);
+  --qq-grad-sidebar: linear-gradient(180deg, #111a26 0%, #0f1723 42%, #0d141e 100%);
+  --qq-grad-group-head: linear-gradient(180deg, #1c2a3c 0%, #172331 46%, #131c28 100%);
+  --qq-grad-group-head-hover: linear-gradient(180deg, #22334a 0%, #1b2a3d 50%, #162332 100%);
+  --qq-grad-row-active: linear-gradient(180deg, #21406a 0%, #1c375b 45%, #18304f 100%);
+  --qq-grad-row-hover: linear-gradient(180deg, #1c2e45 0%, #18273a 100%);
+  --qq-grad-statusbar: linear-gradient(180deg, #182535 0%, #131e2c 34%, #101926 74%, #0e1622 100%);
+  --qq-grad-primary-btn: linear-gradient(180deg, #2f74cc 0%, #2869bd 18%, #2060b2 52%, #1a519c 82%, #276bc6 100%);
+  --qq-grad-primary-btn-hover: linear-gradient(180deg, #2c70c8 0%, #2a6cc2 20%, #2364b7 54%, #1d58a2 84%, #2e76d0 100%);
+  --qq-grad-primary-btn-active: linear-gradient(180deg, #1c569e 0%, #2463b3 45%, #357bce 100%);
+  --qq-grad-btn: linear-gradient(180deg, #26394f 0%, #1e2e42 40%, #182536 80%, #162131 100%);
+  --qq-grad-btn-hover: linear-gradient(180deg, #2e4867 0%, #243b57 35%, #1f344d 78%, #1b2d43 100%);
+  --qq-grad-task-card: linear-gradient(180deg, #182331 0%, #16202c 60%, #141c27 100%);
+  --qq-grad-task-hover: linear-gradient(180deg, #1d2c40 0%, #192639 100%);
+  --qq-grad-advance: linear-gradient(180deg, #2b2415 0%, #292113 58%, #241c0f 100%);
+  --qq-grad-expired: linear-gradient(180deg, #2e1a20 0%, #2a161c 58%, #241318 100%);
+  --qq-grad-done: linear-gradient(180deg, #171f2a 0%, #141b24 100%);
+  --qq-grad-bubble: linear-gradient(180deg, #1a2637 0%, #152130 100%);
+  --qq-grad-card-head: linear-gradient(180deg, #1b2839 0%, #172231 100%);
+  --qq-grad-card: linear-gradient(180deg, #182331 0%, #141c27 100%);
+  --qq-grad-composer: linear-gradient(180deg, #172331 0%, #131d29 55%, #101822 100%);
+  --qq-grad-btn-soft: linear-gradient(180deg, #1d2c3e 0%, #172331 100%);
+  --qq-grad-switch-on: linear-gradient(180deg, #4f9df0 0%, #2769bf 100%);
+  --qq-grad-mascot-stage: radial-gradient(circle at 50% 34%, #22384f 0%, #1a2d43 34%, #152437 65%, #111d2c 100%);
+
+  --qq-stripe-normal: #4f8ad4;
+  --qq-stripe-high: #f07a87;
+  --qq-stripe-low: #7c8fa8;
+  --qq-stripe-advance: #e0aa45;
+  --qq-stripe-expired: #e86d80;
+  --qq-border-advance: #6b5426;
+  --qq-border-expired: #6a3440;
+  --qq-border-done: #273a50;
+
+  --qq-shadow-card: 0 1px 1px rgba(0, 0, 0, 0.35), inset 0 1px 0 rgba(255, 255, 255, 0.05);
+  --qq-shadow-card-hover: 0 2px 8px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --qq-shadow-inset: inset 0 1px 2px rgba(0, 0, 0, 0.5);
+  --qq-shadow-btn: 0 1px 1px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --qq-shadow-popover: 0 8px 22px rgba(0, 0, 0, 0.55), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --qq-shadow-toast: 0 4px 12px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.07);
+  --qq-shadow-window: 0 18px 48px rgba(0, 0, 0, 0.72), 0 0 0 1px rgba(0, 0, 0, 0.6);
+  --qq-focus-ring: 0 0 0 2px rgba(18, 28, 42, 0.9), 0 0 0 4px rgba(96, 164, 255, 0.85);
+
+  --qq-dark-bg: #0d131c;
+  --qq-dark-surface: #111823;
+  --qq-dark-surface-2: #16202e;
+  --qq-dark-surface-3: #1b2839;
+  --qq-dark-surface-4: #22344c;
+  --qq-dark-input: #0f1620;
+  --qq-dark-border: #2a3f5b;
+  --qq-dark-border-soft: #223247;
+  --qq-dark-ink: #dce7f5;
+  --qq-dark-ink-strong: #f3f8ff;
+  --qq-dark-ink-soft: #b6c7dc;
+  --qq-dark-ink-muted: #8fa3bd;
+  --qq-dark-ink-faint: #798da7;
+  --qq-dark-hover: #1c2d43;
+  --qq-dark-danger: #ff8e9c;
+  --qq-dark-warn: #f0c46a;
+  --qq-dark-success: #6ee096;
 }

@@ -9,7 +9,8 @@
 #   make eval-llm        Offline deterministic LLM extraction eval (core/cmd/eval-runner)
 #   make eval-llm-live   Explicit opt-in live LLM eval (requires EVAL_LLM_* env; never echoed)
 #   make test-eval       Run offline eval when core/cmd/eval-runner + eval/cases exist
-#   make test-ui-visual  Playwright 7-view visual/DOM regression audit
+#   make test-ui-visual  Playwright 10-view visual/DOM regression audit
+#   make test-ui-motion  Playwright motion, frame-time & dark-mode regression audit
 #   make verify-e2e      Hermetic end-to-end core-daemon + wx-todo-mcp smoke test
 #   make clean        Remove local build artifacts (never user data)
 
@@ -41,7 +42,7 @@ GO_BUILD_FLAGS ?= -trimpath
 TAURI_FLAGS ?=
 UI_AUDIT_PYTHON ?= $(shell for py in "$$(command -v python3 2>/dev/null)" "$(HOME)/anaconda3/bin/python" "$(HOME)/miniconda3/bin/python"; do if [ -n "$$py" ] && [ -x "$$py" ] && "$$py" -c "import playwright" >/dev/null 2>&1; then echo "$$py"; break; fi; done)
 
-.PHONY: help build-core build-mcp build build-app test-core test-mcp test-app test-ops test-ui-visual test-all eval-llm eval-llm-live test-eval verify-e2e clean
+.PHONY: help build-core build-mcp build build-app test-core test-mcp test-app test-ops test-ui-visual test-ui-motion test-all eval-llm eval-llm-live test-eval verify-e2e clean
 
 help:
 	@printf '%s\n' \
@@ -54,7 +55,8 @@ help:
 		'  make test-mcp      go vet + go test -race for mcp-server/' \
 		'  make test-app      pnpm typecheck/test + cargo test for app/' \
 		'  make test-ops        Hermetic launchd/MCP-client setup script tests' \
-		'  make test-ui-visual  Playwright 7-view visual/DOM regression audit' \
+		'  make test-ui-visual  Playwright 10-view visual/DOM regression audit' \
+		'  make test-ui-motion  Playwright motion, frame-time & dark-mode regression audit' \
 		'  make eval-llm        Run offline deterministic LLM extraction eval (core/cmd/eval-runner)' \
 		'  make eval-llm-live   Explicit opt-in live LLM eval (reads EVAL_LLM_* env; values never echoed)' \
 		'  make test-eval       Run offline eval if core/cmd/eval-runner and eval/cases exist' \
@@ -103,6 +105,11 @@ test-ui-visual:
 	@test -n "$(UI_AUDIT_PYTHON)" || { echo "error: no Python interpreter with playwright installed (set UI_AUDIT_PYTHON=...)" >&2; exit 2; }
 	cd "$(APP_DIR)" && pnpm build
 	"$(UI_AUDIT_PYTHON)" scripts/ui_visual_audit.py
+
+test-ui-motion:
+	@test -n "$(UI_AUDIT_PYTHON)" || { echo "error: no Python interpreter with playwright installed (set UI_AUDIT_PYTHON=...)" >&2; exit 2; }
+	cd "$(APP_DIR)" && pnpm build
+	"$(UI_AUDIT_PYTHON)" scripts/ui_motion_audit.py
 
 test-all:
 	cd "$(CORE_DIR)" && go vet ./... && go test -race -count=1 ./...

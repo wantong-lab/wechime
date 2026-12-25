@@ -1,5 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useAppStore } from '../../stores/appStore';
+import { Collapsible, useFlipList, usePresence } from '../../motion';
 import { useThemeSlots } from '../../themes/ThemeContext';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { formatPercent } from '../../utils/format';
@@ -31,6 +32,16 @@ const SORT_OPTIONS: Array<{ id: SortMode; label: string }> = [
   { id: 'created', label: '最新创建' },
 ];
 
+function FlipTaskList({ signature, children }: { signature: string; children: ReactNode }) {
+  const listRef = useRef<HTMLDivElement | null>(null);
+  useFlipList(listRef, signature);
+  return (
+    <div className="qq-task-list" role="list" ref={listRef}>
+      {children}
+    </div>
+  );
+}
+
 export function describeFilter(filter: TaskFilter): string {
   if (filter.chat) return filter.chat;
   switch (filter.quickView) {
@@ -61,10 +72,16 @@ function isFilterActive(filter: TaskFilter): boolean {
   );
 }
 
+export interface TaskWorkspaceProps {
+  /** Direction of the view-switch cross-glide (`forward` when entering, `back` when returning). */
+  viewDirection?: 'forward' | 'back';
+}
+
 /** Center workspace (tasks view): sub-header, KPI strip, task cards, QQ composer. */
-export function TaskWorkspace() {
+export function TaskWorkspace({ viewDirection = 'forward' }: TaskWorkspaceProps = {}) {
   const slots = useThemeSlots();
   const now = useClock(15_000);
+  const viewPresence = usePresence(true, { exitMs: 180 });
 
   const tasks = useAppStore((state) => state.tasks);
   const doneTotal = useAppStore((state) => state.doneTotal);
@@ -140,6 +157,23 @@ export function TaskWorkspace() {
   const title = describeFilter(filter);
   const doneCount = doneTotal ?? stats.done;
 
+  const confirmCountRef = useRef(doneCount);
+  if (confirmClearOpen && doneCount > 0) confirmCountRef.current = doneCount;
+  const overflowPresence = usePresence(overflowOpen, { exitMs: 160 });
+  const batchPresence = usePresence(batchMode, { exitMs: 180, value: selectedVisibleIds.length });
+  const syncPresence = usePresence(Boolean(syncProgress), { exitMs: 180, value: syncProgress });
+  const confirmPresence = usePresence(confirmClearOpen, { exitMs: 180, value: confirmCountRef.current });
+  const editPresence = usePresence(Boolean(editingTask), { exitMs: 180, value: editingTask ?? undefined });
+  const noisePresence = usePresence(Boolean(noiseTask), { exitMs: 180, value: noiseTask ?? undefined });
+  const flatSignature = visibleTasks.map((task) => task.id).join('|');
+  const batchCount = batchPresence.presentValue ?? 0;
+  const confirmDoneCount = confirmPresence.presentValue ?? doneCount;
+  const syncView = syncPresence.presentValue;
+  const syncExiting = syncPresence.phase === 'exiting';
+  const batchExiting = batchPresence.phase === 'exiting';
+  const overflowExiting = overflowPresence.phase === 'exiting';
+  const confirmExiting = confirmPresence.phase === 'exiting';
+
   const handleCreate = (input: QuickAddInput): Promise<boolean> => createTask(input);
 
   const handleRefresh = async (): Promise<void> => {
@@ -209,7 +243,14 @@ export function TaskWorkspace() {
   );
 
   return (
-    <section className="qq-paper" aria-label="待办工作台">
+    <section
+      className="qq-paper"
+      aria-label="待办工作台"
+      data-phase={viewPresence.phase}
+      data-view-active="true"
+      data-view-direction={viewDirection}
+      onTransitionEnd={viewPresence.onTransitionEnd}
+    >
       <header className="qq-paper__subhead">
         <div className="qq-paper__title-wrap">
           <span className="qq-paper__title-icon" aria-hidden="true">
@@ -286,8 +327,16 @@ export function TaskWorkspace() {
             >
               <span aria-hidden="true">⋯</span>
             </button>
-            {overflowOpen ? (
-              <div className="qq-paper__menu" role="menu" aria-label="更多操作">
+            {overflowPresence.mounted ? (
+              <div
+                className="qq-paper__menu"
+                role="menu"
+                aria-label="更多操作"
+                data-phase={overflowPresence.phase}
+                inert={overflowExiting || undefined}
+                aria-hidden={overflowExiting || undefined}
+                onTransitionEnd={overflowPresence.onTransitionEnd}
+              >
                 <button
                   type="button"
                   role="menuitem"
@@ -324,14 +373,26 @@ export function TaskWorkspace() {
 
       <KpiBar stats={stats} completion={completion} expired={urgent.expired} advance={urgent.advance} />
 
-      {syncProgress ? (
-        <div className="qq-sync-strip" role="status" aria-live="polite">
+      {syncPresence.mounted && syncView ? (
+        <div
+          className="qq-sync-strip"
+          role="status"
+          aria-live="polite"
+          data-phase={syncPresence.phase}
+          inert={syncExiting || undefined}
+          aria-hidden={syncExiting || undefined}
+          onTransitionEnd={syncPresence.onTransitionEnd}
+        >
           <Glyph name="sync" size={14} className="qq-spin" />
-          <span className="qq-sync-strip__text">{syncProgress.message}</span>
+          <span className="qq-sync-strip__text">{syncView.message}</span>
           <span className="qq-sync-strip__track">
-            <span className="qq-sync-strip__fill" style={{ width: `${Math.max(4, syncProgress.percent)}%` }} />
+            <span
+              className="qq-sync-strip__fill"
+              data-scale-fill="true"
+              style={{ transform: `scaleX(${Math.max(4, syncView.percent) / 100})` }}
+            />
           </span>
-          <span className="qq-sync-strip__percent">{formatPercent(syncProgress.percent)}</span>
+          <span className="qq-sync-strip__percent">{formatPercent(syncView.percent)}</span>
         </div>
       ) : null}
 
@@ -341,6 +402,7 @@ export function TaskWorkspace() {
             <div className="qq-bucket-list" role="list" aria-label="按时间分桶的待办列表">
               {buckets.map((bucket) => {
                 const collapsed = Boolean(collapsedBuckets[bucket.key]);
+                const bucketSignature = bucket.tasks.map((task) => task.id).join('|');
                 return (
                   <section key={bucket.key} className="qq-bucket" data-bucket={bucket.key} role="listitem">
                     <button
@@ -349,25 +411,24 @@ export function TaskWorkspace() {
                       aria-expanded={!collapsed}
                       onClick={() => toggleBucket(bucket.key)}
                     >
-                      <span className="qq-bucket-head__chevron" aria-hidden="true">
-                        <Glyph name={collapsed ? 'chevron-right' : 'chevron-down'} size={11} />
+                      <span
+                        className={`qq-bucket-head__chevron qq-chevron${collapsed ? '' : ' is-open'}`}
+                        aria-hidden="true"
+                      >
+                        <Glyph name="chevron-down" size={11} />
                       </span>
                       <span className="qq-bucket-head__name">{bucket.label}</span>
                       <span className="qq-bucket-head__count">{bucket.tasks.length}</span>
                     </button>
-                    {!collapsed ? (
-                      <div className="qq-task-list" role="list">
-                        {bucket.tasks.map(renderCard)}
-                      </div>
-                    ) : null}
+                    <Collapsible open={!collapsed}>
+                      <FlipTaskList signature={bucketSignature}>{bucket.tasks.map(renderCard)}</FlipTaskList>
+                    </Collapsible>
                   </section>
                 );
               })}
             </div>
           ) : (
-            <div className="qq-task-list" role="list">
-              {visibleTasks.map(renderCard)}
-            </div>
+            <FlipTaskList signature={flatSignature}>{visibleTasks.map(renderCard)}</FlipTaskList>
           )
         ) : (
           <div className="qq-empty">
@@ -398,13 +459,21 @@ export function TaskWorkspace() {
         )}
       </div>
 
-      {batchMode ? (
-        <div className="qq-batch-bar" role="region" aria-label="批量操作">
-          <span className="qq-batch-bar__count">已选 {selectedVisibleIds.length} 项</span>
+      {batchPresence.mounted ? (
+        <div
+          className="qq-batch-bar"
+          role="region"
+          aria-label="批量操作"
+          data-phase={batchPresence.phase}
+          inert={batchExiting || undefined}
+          aria-hidden={batchExiting || undefined}
+          onTransitionEnd={batchPresence.onTransitionEnd}
+        >
+          <span className="qq-batch-bar__count">已选 {batchCount} 项</span>
           <button
             type="button"
             className="qq-btn qq-btn--sm qq-btn--ghost"
-            disabled={visibleTasks.length === 0}
+            disabled={visibleTasks.length === 0 || batchExiting}
             onClick={handleSelectAll}
           >
             全选当前
@@ -413,7 +482,7 @@ export function TaskWorkspace() {
           <button
             type="button"
             className="qq-btn qq-btn--sm qq-btn--primary"
-            disabled={bulkBusy || selectedVisibleIds.length === 0}
+            disabled={bulkBusy || selectedVisibleIds.length === 0 || batchExiting}
             onClick={() => void handleBulk('done')}
           >
             批量完成
@@ -421,7 +490,7 @@ export function TaskWorkspace() {
           <button
             type="button"
             className="qq-btn qq-btn--sm"
-            disabled={bulkBusy || selectedVisibleIds.length === 0}
+            disabled={bulkBusy || selectedVisibleIds.length === 0 || batchExiting}
             onClick={() => void handleBulk('todo')}
           >
             设为待办
@@ -429,12 +498,17 @@ export function TaskWorkspace() {
           <button
             type="button"
             className="qq-btn qq-btn--sm qq-btn--danger"
-            disabled={bulkBusy || selectedVisibleIds.length === 0}
+            disabled={bulkBusy || selectedVisibleIds.length === 0 || batchExiting}
             onClick={() => void handleBulk('delete')}
           >
             批量删除
           </button>
-          <button type="button" className="qq-btn qq-btn--sm qq-btn--ghost" onClick={toggleBatchMode}>
+          <button
+            type="button"
+            className="qq-btn qq-btn--sm qq-btn--ghost"
+            disabled={batchExiting}
+            onClick={toggleBatchMode}
+          >
             退出
           </button>
         </div>
@@ -443,12 +517,35 @@ export function TaskWorkspace() {
       {batchMode ? null : <QuickAddComposer creating={creatingTask} focusSignal={composerFocusTick} onCreate={handleCreate} />}
 
       <UndoBar />
-      {editingTask ? <TaskEditModal task={editingTask} onClose={() => setEditingTask(null)} /> : null}
-      {noiseTask ? <DismissNoiseModal task={noiseTask} onClose={() => setNoiseTask(null)} /> : null}
-      {confirmClearOpen ? (
+      {editPresence.mounted && editPresence.presentValue ? (
+        <TaskEditModal
+          task={editPresence.presentValue}
+          open={Boolean(editingTask)}
+          phase={editPresence.phase}
+          exiting={editPresence.phase === 'exiting'}
+          onTransitionEnd={editPresence.onTransitionEnd}
+          onClose={() => setEditingTask(null)}
+        />
+      ) : null}
+      {noisePresence.mounted && noisePresence.presentValue ? (
+        <DismissNoiseModal
+          task={noisePresence.presentValue}
+          open={Boolean(noiseTask)}
+          phase={noisePresence.phase}
+          exiting={noisePresence.phase === 'exiting'}
+          onTransitionEnd={noisePresence.onTransitionEnd}
+          onClose={() => setNoiseTask(null)}
+        />
+      ) : null}
+      {confirmPresence.mounted ? (
         <div
           className="qq-dialog-backdrop"
+          data-phase={confirmPresence.phase}
+          inert={confirmExiting || undefined}
+          aria-hidden={confirmExiting || undefined}
+          onTransitionEnd={confirmPresence.onTransitionEnd}
           onMouseDown={(event) => {
+            if (confirmExiting) return;
             if (event.target === event.currentTarget) setConfirmClearOpen(false);
           }}
         >
@@ -457,6 +554,10 @@ export function TaskWorkspace() {
             role="dialog"
             aria-modal="true"
             aria-label="清除已完成"
+            data-phase={confirmPresence.phase}
+            inert={confirmExiting || undefined}
+            aria-hidden={confirmExiting || undefined}
+            onTransitionEnd={confirmPresence.onTransitionEnd}
             onMouseDown={(event) => event.stopPropagation()}
           >
             <header className="qq-dialog__titlebar">
@@ -469,23 +570,29 @@ export function TaskWorkspace() {
                 className="qq-dialog__close"
                 aria-label="关闭清除确认"
                 title="关闭 (Esc)"
+                disabled={confirmExiting}
                 onClick={() => setConfirmClearOpen(false)}
               >
                 <Glyph name="close" size={11} />
               </button>
             </header>
             <div className="qq-dialog__body">
-              <p className="qq-clear-modal__text">将删除全部 {doneCount} 条已完成待办</p>
+              <p className="qq-clear-modal__text">将删除全部 {confirmDoneCount} 条已完成待办</p>
             </div>
             <footer className="qq-dialog__foot">
               <div className="qq-dialog__actions">
-                <button type="button" className="qq-btn qq-btn--sm" onClick={() => setConfirmClearOpen(false)} disabled={clearingDone}>
+                <button
+                  type="button"
+                  className="qq-btn qq-btn--sm"
+                  onClick={() => setConfirmClearOpen(false)}
+                  disabled={clearingDone || confirmExiting}
+                >
                   取消
                 </button>
                 <button
                   type="button"
                   className="qq-btn qq-btn--primary qq-btn--sm"
-                  disabled={clearingDone}
+                  disabled={clearingDone || confirmExiting}
                   onClick={() => void handleConfirmClear()}
                 >
                   <Glyph name="check" size={12} />

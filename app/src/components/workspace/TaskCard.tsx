@@ -68,6 +68,7 @@ export function TaskCard({
     <article
       className={classes}
       data-task-id={task.id}
+      data-flip-key={task.id}
       data-urgency={done ? 'done' : urgency}
       data-platform={task.platform}
       data-selected={selected ? 'true' : 'false'}

@@ -1,5 +1,15 @@
-import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEvent, type MouseEvent } from 'react';
+import {
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type MouseEvent,
+  type TransitionEvent,
+} from 'react';
 import type { Task, TaskPriority } from '../../api/types';
+import { useTopLayerEscape, type PresencePhase } from '../../motion';
 import { useAppStore } from '../../stores/appStore';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { computeSnoozeDeadline, type SnoozePreset } from '../../utils/tasks';
@@ -7,6 +17,11 @@ import { computeSnoozeDeadline, type SnoozePreset } from '../../utils/tasks';
 export interface TaskEditModalProps {
   task: Task;
   onClose: () => void;
+  /** True while open; false during the presence exit phase. Defaults to `!exiting`. */
+  open?: boolean;
+  phase?: PresencePhase;
+  exiting?: boolean;
+  onTransitionEnd?: (event: TransitionEvent<HTMLElement>) => void;
 }
 
 const SNOOZE_BUTTONS: Array<{ preset: SnoozePreset; label: string; title: string }> = [
@@ -23,41 +38,104 @@ const PRIORITY_OPTIONS: Array<{ id: TaskPriority; label: string }> = [
 ];
 
 /** Retro QQ 2007 task edit dialog with quick snooze presets. */
-export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
+export function TaskEditModal({
+  task,
+  onClose,
+  open: openProp,
+  phase,
+  exiting: exitingProp,
+  onTransitionEnd,
+}: TaskEditModalProps) {
   const updateTask = useAppStore((state) => state.updateTask);
   const pushToast = useAppStore((state) => state.pushToast);
+
+  const exiting = exitingProp ?? phase === 'exiting';
+  const open = openProp ?? !exiting;
 
   const [title, setTitle] = useState(task.title);
   const [detail, setDetail] = useState(task.detail);
   const [priority, setPriority] = useState<TaskPriority>(task.priority);
   const [deadlineRaw, setDeadlineRaw] = useState(task.deadlineRaw ?? '');
   const [error, setError] = useState<string | null>(null);
+  const [errorNonce, setErrorNonce] = useState(0);
   const [saving, setSaving] = useState(false);
   const composingRef = useRef(false);
   const now = useMemo(() => new Date(), []);
 
-  useEffect(() => {
-    setTitle(task.title);
-    setDetail(task.detail);
-    setPriority(task.priority);
-    setDeadlineRaw(task.deadlineRaw ?? '');
-    setError(null);
-    setSaving(false);
-  }, [task.id, task.title, task.detail, task.priority, task.deadlineRaw]);
+  // Reset the form whenever the target task changes or the dialog (re)opens.
+  const [formTaskId, setFormTaskId] = useState(task.id);
+  const [formOpen, setFormOpen] = useState(open);
+  if (formTaskId !== task.id || formOpen !== open) {
+    setFormTaskId(task.id);
+    setFormOpen(open);
+    if (open) {
+      setTitle(task.title);
+      setDetail(task.detail);
+      setPriority(task.priority);
+      setDeadlineRaw(task.deadlineRaw ?? '');
+      setError(null);
+      setSaving(false);
+    }
+  }
+
+  // Session generation guard: a slow save for task A must never close task B
+  // or apply task A's completion/error state onto task B's form.
+  const sessionKey = `${task.id}:${open ? 'open' : 'closed'}`;
+  const sessionRef = useRef({ key: sessionKey, gen: 0 });
+  if (sessionRef.current.key !== sessionKey) {
+    sessionRef.current = { key: sessionKey, gen: sessionRef.current.gen + 1 };
+  }
+
+  // Capture the element that opened us, then restore focus as soon as we exit.
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasOpenRef = useRef(false);
+  if (open && !wasOpenRef.current) {
+    returnFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  wasOpenRef.current = open;
+
+  const restoreFocus = (): void => {
+    const previous = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (!previous || !previous.isConnected || typeof previous.focus !== 'function') return;
+    const root = rootRef.current;
+    const current = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusInside = Boolean(root && current && root.contains(current));
+    const focusOnBody = !current || current === document.body || current === document.documentElement;
+    if (!focusInside && !focusOnBody) return;
+    try {
+      previous.focus();
+    } catch {
+      // non-layout test environments may not implement focus cleanly
+    }
+  };
 
   useEffect(() => {
-    const onKey = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      // IME composition uses Esc to cancel candidates — never close the modal then.
-      if (event.isComposing || event.keyCode === 229 || composingRef.current) return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [onClose]);
+    if (!open || exiting) restoreFocus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, exiting]);
+
+  useEffect(
+    () => () => {
+      restoreFocus();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  useTopLayerEscape(open && !exiting, onClose, () => composingRef.current);
+
+  const showError = (message: string): void => {
+    setError(message);
+    setErrorNonce((value) => value + 1);
+  };
 
   const closeOnBackdrop = (event: MouseEvent<HTMLDivElement>): void => {
+    if (exiting) return;
     if (event.target === event.currentTarget) onClose();
   };
 
@@ -67,26 +145,29 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
-    if (saving) return;
+    if (saving || !open || exiting) return;
     const trimmed = title.trim();
     if (!trimmed) {
-      setError('待办标题不能为空');
+      showError('待办标题不能为空');
       return;
     }
+    const capturedSession = sessionRef.current;
+    const submitTaskId = task.id;
     setSaving(true);
     setError(null);
-    const ok = await updateTask(task.id, {
+    const ok = await updateTask(submitTaskId, {
       title: trimmed,
       detail: detail.trim(),
       priority,
       deadline_raw: deadlineRaw.trim(),
     });
+    if (sessionRef.current !== capturedSession) return;
     setSaving(false);
     if (ok) {
       pushToast('info', '已保存待办修改');
       onClose();
     } else {
-      setError('保存失败，请稍后重试');
+      showError('保存失败，请稍后重试');
     }
   };
 
@@ -97,12 +178,24 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
   };
 
   return (
-    <div className="qq-dialog-backdrop" onMouseDown={closeOnBackdrop}>
+    <div
+      ref={rootRef}
+      className="qq-dialog-backdrop"
+      data-phase={phase}
+      inert={exiting || undefined}
+      aria-hidden={exiting || undefined}
+      onTransitionEnd={onTransitionEnd}
+      onMouseDown={closeOnBackdrop}
+    >
       <form
         className="qq-dialog qq-edit-modal"
         role="dialog"
         aria-modal="true"
         aria-label="编辑待办"
+        data-phase={phase}
+        inert={exiting || undefined}
+        aria-hidden={exiting || undefined}
+        onTransitionEnd={onTransitionEnd}
         onSubmit={(event) => void handleSubmit(event)}
         onMouseDown={(event) => event.stopPropagation()}
         onKeyDown={handleKeyDown}
@@ -115,7 +208,14 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
           <span className="qq-dialog__sub" title={task.title}>
             {task.title}
           </span>
-          <button type="button" className="qq-dialog__close" aria-label="关闭编辑窗口" title="关闭 (Esc)" onClick={onClose}>
+          <button
+            type="button"
+            className="qq-dialog__close"
+            aria-label="关闭编辑窗口"
+            title="关闭 (Esc)"
+            disabled={exiting}
+            onClick={onClose}
+          >
             <Glyph name="close" size={11} />
           </button>
         </header>
@@ -221,17 +321,17 @@ export function TaskEditModal({ task, onClose }: TaskEditModalProps) {
 
         <footer className="qq-dialog__foot">
           {error ? (
-            <p className="qq-form-error" role="alert">
+            <p key={errorNonce} className="qq-form-error qq-shake-error" role="alert">
               {error}
             </p>
           ) : (
             <span className="qq-dialog__foot-hint" />
           )}
           <div className="qq-dialog__actions">
-            <button type="button" className="qq-btn qq-btn--sm" onClick={onClose} disabled={saving}>
+            <button type="button" className="qq-btn qq-btn--sm" onClick={onClose} disabled={saving || exiting}>
               取消
             </button>
-            <button type="submit" className="qq-btn qq-btn--primary qq-btn--sm" disabled={saving}>
+            <button type="submit" className="qq-btn qq-btn--primary qq-btn--sm" disabled={saving || exiting}>
               <Glyph name="check" size={12} />
               <span>{saving ? '保存中…' : '保存修改'}</span>
             </button>

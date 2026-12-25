@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { useFlipList, usePresence, useSlidingIndicator, useTopLayerEscape } from '../../motion';
 import type { TaskPriority } from '../../api/types';
 import { useAppStore } from '../../stores/appStore';
 import { useThemeSlots } from '../../themes/ThemeContext';
@@ -77,11 +78,20 @@ export function FloatWindow() {
   const [chip, setChip] = useState<FloatChip>('all');
   const [search, setSearch] = useState('');
   const [prefsOpen, setPrefsOpen] = useState(false);
+  const [scrubbing, setScrubbing] = useState(false);
   const [title, setTitle] = useState('');
   const [deadlineRaw, setDeadlineRaw] = useState('');
   const [priority, setPriority] = useState<TaskPriority>('normal');
   const [adding, setAdding] = useState(false);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const chipsRef = useRef<HTMLDivElement | null>(null);
+  const listRef = useRef<HTMLUListElement | null>(null);
+
+  const prefsPresence = usePresence(prefsOpen, { exitMs: 130 });
+  useTopLayerEscape(prefsOpen, () => setPrefsOpen(false));
+  const chipIndicator = useSlidingIndicator<HTMLSpanElement>(chipsRef, chip, {
+    activeSelector: '.qq-fb-chip.is-active',
+  });
 
   useEffect(() => {
     const onGlobalKey = (event: KeyboardEvent): void => {
@@ -107,6 +117,21 @@ export function FloatWindow() {
     [chip, search],
   );
   const visible = useMemo(() => filterAndSortTasks(tasks, filter, 'smart', now), [tasks, filter, now]);
+  const flipKeys = useMemo(() => visible.map((task) => task.id).join('|'), [visible]);
+  useFlipList(listRef, flipKeys);
+
+  useEffect(() => {
+    if (!scrubbing) return;
+    const stop = (): void => setScrubbing(false);
+    window.addEventListener('pointerup', stop);
+    window.addEventListener('pointercancel', stop);
+    window.addEventListener('blur', stop);
+    return () => {
+      window.removeEventListener('pointerup', stop);
+      window.removeEventListener('pointercancel', stop);
+      window.removeEventListener('blur', stop);
+    };
+  }, [scrubbing]);
 
   const bubbleText = useMemo(() => {
     if (mode === 'live' && !connected) return '核心服务未连接，连接恢复后小蓝会立刻继续同步待办～';
@@ -170,7 +195,7 @@ export function FloatWindow() {
 
   return (
     <slots.FloatChrome opacity={floatOpacity} zoom={floatZoom}>
-      <div className="qq-float-content" data-window="float">
+      <div className={`qq-float-content${scrubbing ? ' qq-is-scrubbing' : ''}`} data-window="float">
         <slots.TitleBar
           variant="float"
           title="待办小蓝"
@@ -234,7 +259,7 @@ export function FloatWindow() {
             </button>
           </div>
 
-          <div className="qq-fb-chips" role="tablist" aria-label="筛选待办">
+          <div className="qq-fb-chips" role="tablist" aria-label="筛选待办" ref={chipsRef} style={{ position: 'relative' }}>
             {FLOAT_CHIPS.map((item) => (
               <button
                 key={item.id}
@@ -249,6 +274,13 @@ export function FloatWindow() {
                 <span className="qq-fb-chip__count">{chipCount(item.id)}</span>
               </button>
             ))}
+            <span
+              ref={chipIndicator.indicatorRef}
+              className="qq-slide-indicator"
+              data-ready={chipIndicator.ready ? 'true' : 'false'}
+              style={chipIndicator.style}
+              aria-hidden="true"
+            />
           </div>
         </div>
 
@@ -259,7 +291,7 @@ export function FloatWindow() {
               <p>{chip === 'all' && !search ? '还没有待办，快速添加一条吧！' : '这个筛选下没有待办'}</p>
             </div>
           ) : (
-            <ul className="qq-fb-list" aria-label="待办列表">
+            <ul ref={listRef} className="qq-fb-list" aria-label="待办列表">
               {visible.map((task) => {
                 const done = task.status === 'done';
                 const urgency = resolveUrgency(task, now);
@@ -270,6 +302,7 @@ export function FloatWindow() {
                   <li
                     key={task.id}
                     className={`qq-fb-task ${urgencyClass}`}
+                    data-flip-key={task.id}
                     data-task-id={task.id}
                     data-urgency={done ? 'done' : urgency}
                     data-priority={task.priority}
@@ -395,8 +428,16 @@ export function FloatWindow() {
           <span className="qq-fb-status__clock">{formatClock(now)}</span>
         </footer>
 
-        {prefsOpen ? (
-          <div className="qq-fb-prefs" role="dialog" aria-label="浮窗设置">
+        {prefsPresence.mounted ? (
+          <div
+            className="qq-fb-prefs"
+            role="dialog"
+            aria-label="浮窗设置"
+            data-phase={prefsPresence.phase}
+            aria-hidden={!prefsOpen}
+            style={{ pointerEvents: prefsOpen ? undefined : 'none' }}
+            onTransitionEnd={prefsPresence.onTransitionEnd}
+          >
             <header className="qq-fb-prefs__head">
               <strong>浮窗设置</strong>
               <button type="button" className="qq-fb-prefs__close" aria-label="关闭浮窗设置" onClick={() => setPrefsOpen(false)}>
@@ -427,6 +468,10 @@ export function FloatWindow() {
                 step={1}
                 value={Math.round(floatOpacity * 100)}
                 onChange={(event) => setFloatOpacity(Number(event.target.value) / 100)}
+                onPointerDown={() => setScrubbing(true)}
+                onPointerUp={() => setScrubbing(false)}
+                onPointerCancel={() => setScrubbing(false)}
+                onBlur={() => setScrubbing(false)}
                 aria-label="浮窗不透明度"
               />
             </label>
@@ -441,6 +486,10 @@ export function FloatWindow() {
                 step={5}
                 value={Math.round(floatZoom * 100)}
                 onChange={(event) => setFloatZoom(Number(event.target.value) / 100)}
+                onPointerDown={() => setScrubbing(true)}
+                onPointerUp={() => setScrubbing(false)}
+                onPointerCancel={() => setScrubbing(false)}
+                onBlur={() => setScrubbing(false)}
                 aria-label="浮窗界面缩放"
               />
             </label>
