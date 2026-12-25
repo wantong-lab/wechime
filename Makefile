@@ -107,9 +107,9 @@ test-ui-visual:
 	"$(UI_AUDIT_PYTHON)" scripts/ui_visual_audit.py
 
 test-ui-motion:
-	@command -v python3 >/dev/null 2>&1 || { echo "error: python3 with playwright not found" >&2; exit 2; }
+	@test -n "$(UI_AUDIT_PYTHON)" || { echo "error: no Python interpreter with playwright installed (set UI_AUDIT_PYTHON=...)" >&2; exit 2; }
 	cd "$(APP_DIR)" && pnpm build
-	python3 scripts/ui_motion_audit.py
+	"$(UI_AUDIT_PYTHON)" scripts/ui_motion_audit.py
 
 test-all:
 	cd "$(CORE_DIR)" && go vet ./... && go test -race -count=1 ./...

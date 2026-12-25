@@ -15,6 +15,7 @@ import type {
   ToolbarProps,
 } from './themes/types';
 import qq2007Theme from './themes/qq-2007/index';
+import motionCssRaw from './themes/qq-2007/motion.css?raw';
 import { setWindowDragger } from './utils/windowCommands';
 
 const originalAnimateDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'animate');
@@ -594,6 +595,68 @@ describe('TitleBar float pin icon', () => {
     rerender(<qq2007Theme.slots.TitleBar {...base} pinned={false} />);
     expect(icon().classList.contains('is-pinned')).toBe(false);
     expect(icon().style.transform).toBe('rotate(-32deg)');
+  });
+});
+
+describe('SettingsTab footer exit presence', () => {
+  it('retains the dirty snapshot and keeps actions disabled while the footer exits', async () => {
+    setMotionPresenceInstantExit(false);
+    const { container } = renderRoute('main');
+    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(container.querySelector('.qq-settings')).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
+
+    const textarea = screen.getByLabelText('我的角色与工作视角') as HTMLTextAreaElement;
+    fireEvent.change(textarea, { target: { value: '临时修改' } });
+    await waitFor(() => expect(container.querySelector('.qq-settings__footer')).toBeTruthy());
+    const footer = container.querySelector('.qq-settings__footer') as HTMLElement;
+    expect(within(footer).getByText('● 有未保存的修改')).toBeTruthy();
+    expect(within(footer).getByRole('button', { name: '还原修改' })).toBeTruthy();
+
+    // Reverting clears dirty state; the exiting footer keeps the frozen snapshot on the same node.
+    fireEvent.click(within(footer).getByRole('button', { name: '还原修改' }));
+    await waitFor(() => expect(textarea.value).toBe(''));
+    expect(container.querySelector('.qq-settings__footer')).toBe(footer);
+    expect(footer.dataset.phase).toBe('exiting');
+    expect(footer.getAttribute('aria-hidden')).toBe('true');
+    expect(within(footer).getByText('● 有未保存的修改')).toBeTruthy();
+    const footerButtons = Array.from(footer.querySelectorAll('button'));
+    const revertBtn = footerButtons.find((btn) => btn.textContent?.includes('还原修改')) as HTMLButtonElement | undefined;
+    const saveBtn = footerButtons.find((btn) => btn.textContent?.includes('保存配置')) as HTMLButtonElement | undefined;
+    expect(revertBtn).toBeTruthy();
+    expect(saveBtn).toBeTruthy();
+    expect(revertBtn?.disabled).toBe(true);
+    expect(saveBtn?.disabled).toBe(true);
+
+    fireEvent.transitionEnd(footer);
+    expect(container.querySelector('.qq-settings__footer')).toBeNull();
+  });
+});
+
+describe('motion polish CSS contracts', () => {
+  it('reserves enough mobile composer height for the two-line placeholder and brightens dark delete icons', () => {
+    const mobileStart = motionCssRaw.indexOf('@media (max-width: 720px)');
+    expect(mobileStart).toBeGreaterThan(-1);
+    const inputRule = /\.qq-composer__input\s*\{([^}]*)\}/.exec(motionCssRaw.slice(mobileStart));
+    expect(inputRule).toBeTruthy();
+    const body = inputRule?.[1] ?? '';
+    const minHeight = Number(/min-height:\s*(\d+(?:\.\d+)?)px/.exec(body)?.[1] ?? 0);
+    const lineHeight = Number(/line-height:\s*([\d.]+)/.exec(body)?.[1] ?? 0);
+    const paddingY = Number(/padding:\s*(\d+(?:\.\d+)?)px/.exec(body)?.[1] ?? 0);
+    // 13px font wrapping to two lines plus vertical padding must fit within min-height.
+    expect(minHeight).toBeGreaterThanOrEqual(Math.ceil(13 * lineHeight * 2 + paddingY * 2));
+
+    const darkDelColors = Array.from(
+      motionCssRaw.matchAll(/\.qq-fb-task__del\s*\{\s*color:\s*(#[0-9a-f]{6})\s*!important;/gi),
+    ).map((match) => match[1].toLowerCase());
+    expect(darkDelColors).toHaveLength(2);
+    for (const hex of darkDelColors) {
+      const brightness =
+        (parseInt(hex.slice(1, 3), 16) + parseInt(hex.slice(3, 5), 16) + parseInt(hex.slice(5, 7), 16)) / 3;
+      expect(brightness).toBeGreaterThan(190);
+    }
   });
 });
 
