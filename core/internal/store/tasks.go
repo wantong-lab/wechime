@@ -27,19 +27,22 @@ type Task struct {
 	SourceAccount    string `json:"source_account,omitempty"`
 	SourceTalker     string `json:"source_talker,omitempty"`
 	SourceTalkerName string `json:"source_talker_name,omitempty"`
-	SourceSeq        int64  `json:"source_seq,omitempty"`
-	SourceTime       int64  `json:"source_time,omitempty"`
-	Deadline         string `json:"deadline"`
-	DeadlineAt       int64  `json:"deadline_at,omitempty"`
-	DeadlineDate     string `json:"deadline_date,omitempty"`
-	DeadlineTime     string `json:"deadline_time,omitempty"`
-	LeadDays         int    `json:"lead_days"`
-	LeadCategory     string `json:"lead_category"`
-	EarlyStartDate   string `json:"early_start_date,omitempty"`
-	DedupHash        string `json:"dedup_hash,omitempty"`
-	CreatedAt        int64  `json:"created_at"`
-	UpdatedAt        int64  `json:"updated_at"`
-	CompletedAt      int64  `json:"completed_at,omitempty"`
+	// SourceTalkerDisplayName is a non-persisted output projection for unnamed
+	// @chatroom talks; persisted SourceTalkerName stays raw.
+	SourceTalkerDisplayName string `json:"source_talker_display_name,omitempty"`
+	SourceSeq               int64  `json:"source_seq,omitempty"`
+	SourceTime              int64  `json:"source_time,omitempty"`
+	Deadline                string `json:"deadline"`
+	DeadlineAt              int64  `json:"deadline_at,omitempty"`
+	DeadlineDate            string `json:"deadline_date,omitempty"`
+	DeadlineTime            string `json:"deadline_time,omitempty"`
+	LeadDays                int    `json:"lead_days"`
+	LeadCategory            string `json:"lead_category"`
+	EarlyStartDate          string `json:"early_start_date,omitempty"`
+	DedupHash               string `json:"dedup_hash,omitempty"`
+	CreatedAt               int64  `json:"created_at"`
+	UpdatedAt               int64  `json:"updated_at"`
+	CompletedAt             int64  `json:"completed_at,omitempty"`
 
 	// Computed (not persisted) urgency metadata.
 	IsExpired         bool     `json:"is_expired"`

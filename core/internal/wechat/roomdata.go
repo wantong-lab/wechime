@@ -22,9 +22,29 @@ const maxRoomDataEntries = 2000
 // decoder stops at the first malformed field and returns everything decoded so
 // far. At most 2000 user entries are decoded.
 func ParseRoomData(buf []byte) map[string]string {
-	out := map[string]string{}
+	names, _ := ParseRoomMembers(buf)
+	return names
+}
+
+// ParseRoomMembers decodes WeChat 4.x chat_room.ext_buffer protobuf payloads
+// into a last-write-wins userName -> displayName map plus the deduplicated
+// first-appearance protobuf wire order of non-empty userNames.
+//
+// Wire layout:
+//
+//	RoomData     { repeated RoomDataUser user = 1; } // wire type 2
+//	RoomDataUser { string userName = 1; string displayName = 2; }
+//
+// Unknown fields/wire types are skipped cleanly (0 varint, 1 64-bit,
+// 2 length-delimited, 5 32-bit). Truncated or corrupt blobs never panic; the
+// decoder stops at the first malformed field and returns everything decoded so
+// far. At most 2000 user entries are decoded. Both returned containers are
+// freshly allocated and immutable to callers.
+func ParseRoomMembers(buf []byte) (names map[string]string, order []string) {
+	names = map[string]string{}
+	order = []string{}
 	if len(buf) == 0 {
-		return out
+		return names, order
 	}
 	entries := 0
 	i := 0
@@ -53,7 +73,10 @@ func ParseRoomData(buf []byte) map[string]string {
 			if ok {
 				entries++
 				if user != "" {
-					out[user] = display
+					if _, seen := names[user]; !seen {
+						order = append(order, user)
+					}
+					names[user] = display
 				}
 			}
 			i = end
@@ -65,7 +88,7 @@ func ParseRoomData(buf []byte) map[string]string {
 		}
 		i = next
 	}
-	return out
+	return names, order
 }
 
 func parseRoomDataUser(buf []byte) (userName, displayName string, ok bool) {

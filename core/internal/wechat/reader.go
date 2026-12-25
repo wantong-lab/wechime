@@ -51,16 +51,22 @@ var zstdDecoderPool = sync.Pool{
 }
 
 // Session is a WeChat session row with contact display metadata.
+//
+// DisplayName is always the raw persisted/contact name so routing, ignore and
+// watch matching, noise filtering, persistence and LLM prompts remain stable.
+// SynthesizedDisplayName is an output-only projection for unnamed @chatroom
+// sessions and must never participate in matching or persistence.
 type Session struct {
-	Username      string `json:"username"`
-	DisplayName   string `json:"display_name"`
-	Remark        string `json:"remark,omitempty"`
-	Nickname      string `json:"nickname,omitempty"`
-	LastTimestamp int64  `json:"last_timestamp"`
-	LastTime      string `json:"last_time,omitempty"`
-	UnreadCount   int    `json:"unread_count"`
-	IsHidden      bool   `json:"is_hidden"`
-	IsGroup       bool   `json:"is_group"`
+	Username               string `json:"username"`
+	DisplayName            string `json:"display_name"`
+	Remark                 string `json:"remark,omitempty"`
+	Nickname               string `json:"nickname,omitempty"`
+	LastTimestamp          int64  `json:"last_timestamp"`
+	LastTime               string `json:"last_time,omitempty"`
+	UnreadCount            int    `json:"unread_count"`
+	IsHidden               bool   `json:"is_hidden"`
+	IsGroup                bool   `json:"is_group"`
+	SynthesizedDisplayName string `json:"-"`
 }
 
 // Message is one decoded WeChat message.
@@ -120,11 +126,12 @@ type Reader struct {
 	Root     string
 	SelfWxid string
 
-	cacheMu     sync.RWMutex
-	cacheLoaded bool
-	contacts    map[string]contactEntry
-	strangers   map[string]contactEntry
-	roomMembers map[string]map[string]string
+	cacheMu         sync.RWMutex
+	cacheLoaded     bool
+	contacts        map[string]contactEntry
+	strangers       map[string]contactEntry
+	roomMembers     map[string]map[string]string
+	roomMemberOrder map[string][]string
 
 	// shardCache is the Service-level read-only message shard cache. It is nil
 	// for standalone NewReader roots, which open temporary handles per borrow.
@@ -283,27 +290,37 @@ func FirstNonEmpty(vals ...string) string {
 // contact.db. Snapshots are immutable once stored on Service.contactCache and
 // may be shared read-only by many Readers.
 type contactCache struct {
-	contacts    map[string]contactEntry
-	strangers   map[string]contactEntry
-	roomMembers map[string]map[string]string
+	contacts        map[string]contactEntry
+	strangers       map[string]contactEntry
+	roomMembers     map[string]map[string]string
+	roomMemberOrder map[string][]string
 }
 
 // contactCacheSnapshot is an immutable Service-level cache entry keyed by the
 // decrypted account root and validated by contact.db size and mtime.
 type contactCacheSnapshot struct {
-	root        string
-	size        int64
-	mtimeNS     int64
-	contacts    map[string]contactEntry
-	strangers   map[string]contactEntry
-	roomMembers map[string]map[string]string
+	root            string
+	size            int64
+	mtimeNS         int64
+	contacts        map[string]contactEntry
+	strangers       map[string]contactEntry
+	roomMembers     map[string]map[string]string
+	roomMemberOrder map[string][]string
+}
+
+// contactLoadCall tracks one in-flight contact.db load so concurrent readers
+// of the same root share a single SQLite load instead of blocking each other.
+type contactLoadCall struct {
+	done chan struct{}
+	snap *contactCacheSnapshot
 }
 
 func loadContactCache(ctx context.Context, root string) (contactCache, bool) {
 	cache := contactCache{
-		contacts:    map[string]contactEntry{},
-		strangers:   map[string]contactEntry{},
-		roomMembers: map[string]map[string]string{},
+		contacts:        map[string]contactEntry{},
+		strangers:       map[string]contactEntry{},
+		roomMembers:     map[string]map[string]string{},
+		roomMemberOrder: map[string][]string{},
 	}
 	path := filepath.Join(root, "contact", "contact.db")
 	db, err := openReadOnly(path)
@@ -315,7 +332,7 @@ func loadContactCache(ctx context.Context, root string) (contactCache, bool) {
 	defer db.Close()
 	cache.contacts = loadContactTable(ctx, db)
 	cache.strangers = loadStrangerTable(ctx, db)
-	cache.roomMembers = loadChatRoomTable(ctx, db)
+	cache.roomMembers, cache.roomMemberOrder = loadChatRoomTable(ctx, db)
 	return cache, true
 }
 
@@ -332,13 +349,25 @@ func (s *Service) attachContactCache(r *Reader) {
 	r.contacts = snap.contacts
 	r.strangers = snap.strangers
 	r.roomMembers = snap.roomMembers
+	r.roomMemberOrder = snap.roomMemberOrder
 	r.cacheLoaded = true
 }
 
 // cachedContactSnapshot validates contact.db (size, mtimeNS) and returns the
 // cached immutable snapshot, loading and storing a new one once when the file
 // appeared or changed. Missing contact.db never caches stale data.
+//
+// SQLite I/O always runs outside contactCacheMu: the lock is held only to
+// check/register the per-root singleflight entry and to publish the snapshot.
+// Goroutines reading hot entries or other roots never wait on a cold load.
 func (s *Service) cachedContactSnapshot(root string) *contactCacheSnapshot {
+	return s.cachedContactSnapshotContext(context.Background(), root)
+}
+
+func (s *Service) cachedContactSnapshotContext(ctx context.Context, root string) *contactCacheSnapshot {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	path := filepath.Join(root, "contact", "contact.db")
 	fi, err := os.Stat(path)
 	if err != nil || !fi.Mode().IsRegular() {
@@ -350,37 +379,207 @@ func (s *Service) cachedContactSnapshot(root string) *contactCacheSnapshot {
 	size := fi.Size()
 	mtimeNS := fi.ModTime().UnixNano()
 
-	s.contactCacheMu.RLock()
-	snap := s.contactCache[root]
-	if snap != nil && snap.size == size && snap.mtimeNS == mtimeNS {
-		s.contactCacheMu.RUnlock()
+	s.contactCacheMu.Lock()
+	if snap := s.contactCache[root]; snap != nil && snap.size == size && snap.mtimeNS == mtimeNS {
+		s.contactCacheMu.Unlock()
 		return snap
 	}
-	s.contactCacheMu.RUnlock()
+	if call, ok := s.contactInflight[root]; ok {
+		s.contactCacheMu.Unlock()
+		select {
+		case <-call.done:
+			return call.snap
+		case <-ctx.Done():
+			return nil
+		}
+	}
+	call := &contactLoadCall{done: make(chan struct{})}
+	if s.contactInflight == nil {
+		s.contactInflight = make(map[string]*contactLoadCall)
+	}
+	s.contactInflight[root] = call
+	s.contactCacheMu.Unlock()
+
+	loader := s.contactLoader
+	if loader == nil {
+		loader = loadContactCache
+	}
+	cache, ok := loader(ctx, root)
+	if ok && ctx.Err() != nil {
+		// Do not publish a partially loaded snapshot after cancellation.
+		ok = false
+	}
 
 	s.contactCacheMu.Lock()
-	defer s.contactCacheMu.Unlock()
-	if snap = s.contactCache[root]; snap != nil && snap.size == size && snap.mtimeNS == mtimeNS {
-		return snap
-	}
-	cache, ok := loadContactCache(context.Background(), root)
-	if !ok {
+	var snap *contactCacheSnapshot
+	if ok {
+		snap = &contactCacheSnapshot{
+			root:            root,
+			size:            size,
+			mtimeNS:         mtimeNS,
+			contacts:        cache.contacts,
+			strangers:       cache.strangers,
+			roomMembers:     cache.roomMembers,
+			roomMemberOrder: cache.roomMemberOrder,
+		}
+		if s.contactCache == nil {
+			s.contactCache = make(map[string]*contactCacheSnapshot)
+		}
+		s.contactCache[root] = snap
+	} else {
 		delete(s.contactCache, root)
-		return nil
 	}
-	snap = &contactCacheSnapshot{
-		root:        root,
-		size:        size,
-		mtimeNS:     mtimeNS,
-		contacts:    cache.contacts,
-		strangers:   cache.strangers,
-		roomMembers: cache.roomMembers,
-	}
-	if s.contactCache == nil {
-		s.contactCache = make(map[string]*contactCacheSnapshot)
-	}
-	s.contactCache[root] = snap
+	call.snap = snap
+	delete(s.contactInflight, root)
+	close(call.done)
+	s.contactCacheMu.Unlock()
 	return snap
+}
+
+// validAccountSegment reports whether wxid is a safe single path segment for
+// locating a decrypted account root. Empty/dot segments, path separators, NUL
+// bytes and ".." traversal fragments are rejected.
+func validAccountSegment(wxid string) bool {
+	if wxid == "" || wxid == "." || wxid == ".." {
+		return false
+	}
+	if strings.ContainsAny(wxid, `/\`+"\x00") || strings.Contains(wxid, "..") {
+		return false
+	}
+	return true
+}
+
+func (s *Service) accountContactRoot(accountWxid string) (string, bool) {
+	if s == nil {
+		return "", false
+	}
+	account := strings.TrimSpace(accountWxid)
+	if !validAccountSegment(account) {
+		return "", false
+	}
+	return filepath.Join(s.decryptedRoot, account), true
+}
+
+// triggerContactWarm starts at most one coalesced background contact snapshot
+// warm per decrypted root. It never blocks the caller and holds no cache lock
+// during SQLite I/O.
+func (s *Service) triggerContactWarm(root string) {
+	if s == nil || strings.TrimSpace(root) == "" {
+		return
+	}
+	s.contactCacheMu.Lock()
+	if s.contactWarming == nil {
+		s.contactWarming = make(map[string]struct{})
+	}
+	if _, busy := s.contactWarming[root]; busy {
+		s.contactCacheMu.Unlock()
+		return
+	}
+	s.contactWarming[root] = struct{}{}
+	s.contactCacheMu.Unlock()
+
+	go func() {
+		defer func() {
+			s.contactCacheMu.Lock()
+			delete(s.contactWarming, root)
+			s.contactCacheMu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = s.warmContactCache(ctx, root)
+	}()
+}
+
+func (s *Service) warmContactCache(ctx context.Context, root string) bool {
+	if s == nil || strings.TrimSpace(root) == "" {
+		return false
+	}
+	return s.cachedContactSnapshotContext(ctx, root) != nil
+}
+
+// TriggerContactWarm validates accountWxid as a single path segment and starts
+// a coalesced background contact cache warm for that account's decrypted root.
+func (s *Service) TriggerContactWarm(accountWxid string) {
+	root, ok := s.accountContactRoot(accountWxid)
+	if !ok {
+		return
+	}
+	s.triggerContactWarm(root)
+}
+
+// WarmContactCache synchronously warms the immutable contact snapshot for one
+// account, singleflight-coalesced with any in-flight load. It returns true
+// when a snapshot is available.
+func (s *Service) WarmContactCache(ctx context.Context, accountWxid string) bool {
+	root, ok := s.accountContactRoot(accountWxid)
+	if !ok {
+		return false
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return s.warmContactCache(ctx, root)
+}
+
+// ResolveUnnamedRoomNamesNonBlocking synthesizes friendly display names for
+// unnamed @chatroom IDs strictly from an already-hot immutable contact
+// snapshot. It validates accountWxid as a single path segment (never scanning
+// discovered accounts) and never blocks on SQLite I/O: on a cold or stale cache
+// it schedules one coalesced background warm and returns an empty map
+// immediately.
+func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroomIDs []string) map[string]string {
+	out := map[string]string{}
+	root, ok := s.accountContactRoot(accountWxid)
+	if !ok {
+		return out
+	}
+	ids := make([]string, 0, len(chatroomIDs))
+	seen := make(map[string]struct{}, len(chatroomIDs))
+	for _, raw := range chatroomIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || !strings.HasSuffix(id, "@chatroom") {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	if len(ids) == 0 {
+		return out
+	}
+
+	path := filepath.Join(root, "contact", "contact.db")
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		s.contactCacheMu.Lock()
+		delete(s.contactCache, root)
+		s.contactCacheMu.Unlock()
+		s.triggerContactWarm(root)
+		return out
+	}
+	size := fi.Size()
+	mtimeNS := fi.ModTime().UnixNano()
+
+	s.contactCacheMu.RLock()
+	snap := s.contactCache[root]
+	hot := snap != nil && snap.size == size && snap.mtimeNS == mtimeNS
+	s.contactCacheMu.RUnlock()
+	if !hot {
+		s.triggerContactWarm(root)
+		return out
+	}
+
+	self := strings.TrimSpace(accountWxid)
+	for _, id := range ids {
+		if syn := synthesizeUnnamedRoomNameFromSnapshot(
+			snap.contacts, snap.strangers, snap.roomMembers, snap.roomMemberOrder, self, id,
+		); syn != "" {
+			out[id] = syn
+		}
+	}
+	return out
 }
 
 // ensureCaches lazily loads contact.db metadata (contacts, strangers and
@@ -405,6 +604,7 @@ func (r *Reader) ensureCaches(ctx context.Context) {
 	r.contacts = cache.contacts
 	r.strangers = cache.strangers
 	r.roomMembers = cache.roomMembers
+	r.roomMemberOrder = cache.roomMemberOrder
 	r.cacheLoaded = true
 }
 
@@ -488,8 +688,9 @@ func loadStrangerTable(ctx context.Context, db *sql.DB) map[string]contactEntry 
 	return out
 }
 
-func loadChatRoomTable(ctx context.Context, db *sql.DB) map[string]map[string]string {
+func loadChatRoomTable(ctx context.Context, db *sql.DB) (map[string]map[string]string, map[string][]string) {
 	out := map[string]map[string]string{}
+	order := map[string][]string{}
 	queries := []string{
 		"SELECT username, owner, ext_buffer FROM chat_room",
 		"SELECT user_name, owner, ext_buffer FROM chat_room",
@@ -515,9 +716,10 @@ func loadChatRoomTable(ctx context.Context, db *sql.DB) map[string]map[string]st
 			if u == "" {
 				continue
 			}
-			members := ParseRoomData(asBytes(ext))
+			members, memberOrder := ParseRoomMembers(asBytes(ext))
 			if len(members) > 0 {
 				out[u] = members
+				order[u] = memberOrder
 			}
 		}
 		_ = rows.Close()
@@ -528,7 +730,7 @@ func loadChatRoomTable(ctx context.Context, db *sql.DB) map[string]map[string]st
 			break
 		}
 	}
-	return out
+	return out, order
 }
 
 func (r *Reader) loadContacts(ctx context.Context) map[string]contactEntry {
@@ -696,23 +898,72 @@ func resolveTalkerFromDir(dir []talkerDirEntry, token string) (id, name string, 
 	return "", "", false, false
 }
 
+// unnamedRoomNameFromContacts synthesizes a friendly display name for an
+// unnamed @chatroom using the reader's immutable contact snapshot maps.
+func (r *Reader) unnamedRoomNameFromContacts(contacts map[string]contactEntry, chatroomID string) string {
+	r.cacheMu.RLock()
+	strangers := r.strangers
+	roomMembers := r.roomMembers
+	roomMemberOrder := r.roomMemberOrder
+	r.cacheMu.RUnlock()
+	return synthesizeUnnamedRoomNameFromSnapshot(
+		contacts, strangers, roomMembers, roomMemberOrder, r.SelfWxid, chatroomID,
+	)
+}
+
+// DisplayNameForTalker returns a synthesized friendly name for an unnamed
+// @chatroom talker, or (rawName, false) when the talker is not an unnamed
+// chatroom or has no readable members. Matching callers must resolve IDs
+// against raw names first and only use this for output decoration.
+func (r *Reader) DisplayNameForTalker(ctx context.Context, talkerID, rawName string) (string, bool) {
+	if r == nil {
+		return rawName, false
+	}
+	talkerID = strings.TrimSpace(talkerID)
+	trimmedName := strings.TrimSpace(rawName)
+	if talkerID == "" || !strings.HasSuffix(talkerID, "@chatroom") {
+		return rawName, false
+	}
+	if trimmedName != "" && trimmedName != talkerID {
+		return rawName, false
+	}
+	r.ensureCaches(ctx)
+	r.cacheMu.RLock()
+	contacts := r.contacts
+	r.cacheMu.RUnlock()
+	if syn := r.unnamedRoomNameFromContacts(contacts, talkerID); syn != "" {
+		return syn, true
+	}
+	return rawName, false
+}
+
 // ResolveTalker resolves an exact wxid or a display/remark/nickname to the
 // canonical talker wxid and display name. Unresolved tokens are returned
-// unchanged so direct wxid queries still work.
+// unchanged so direct wxid queries still work. Matching is always performed
+// against raw names; unnamed @chatroom display names are decorated only on the
+// returned projection after the raw ID lookup succeeds.
 func (r *Reader) ResolveTalker(ctx context.Context, token string) (id, name string, isGroup bool) {
 	token = strings.TrimSpace(token)
 	if token == "" {
 		return "", "", false
 	}
 	dir := r.talkerDirectory(ctx)
-	if id, name, isGroup, ok := resolveTalkerFromDir(dir, token); ok {
-		return id, redact.Scrub(name), isGroup
+	if rid, rname, rg, ok := resolveTalkerFromDir(dir, token); ok {
+		id, name, isGroup = rid, rname, rg
+	} else {
+		id = token
+		name = token
+		if ce, ok := r.loadContacts(ctx)[token]; ok && ce.display != "" {
+			name = ce.display
+		}
+		isGroup = strings.HasSuffix(token, "@chatroom")
 	}
-	name = token
-	if ce, ok := r.loadContacts(ctx)[token]; ok && ce.display != "" {
-		name = ce.display
+	if isGroup && (name == "" || name == id) {
+		if syn, ok := r.DisplayNameForTalker(ctx, id, name); ok {
+			name = syn
+		}
 	}
-	return token, redact.Scrub(name), strings.HasSuffix(token, "@chatroom")
+	return id, redact.Scrub(name), isGroup
 }
 
 // ListSessions lists sessions ordered by most recent activity. It primarily
@@ -796,7 +1047,8 @@ func (r *Reader) sessionsFromSessionDB(ctx context.Context, contacts map[string]
 			display = ce.display
 			remark, nick = ce.remark, ce.nickname
 		}
-		out = append(out, Session{
+		isGroup := strings.HasSuffix(talker, "@chatroom")
+		sess := Session{
 			Username:      talker,
 			DisplayName:   display,
 			Remark:        remark,
@@ -805,8 +1057,12 @@ func (r *Reader) sessionsFromSessionDB(ctx context.Context, contacts map[string]
 			LastTime:      epochISO(ts),
 			UnreadCount:   int(asInt64(unread)),
 			IsHidden:      asInt64(hidden) != 0,
-			IsGroup:       strings.HasSuffix(talker, "@chatroom"),
-		})
+			IsGroup:       isGroup,
+		}
+		if isGroup && (display == "" || display == talker) {
+			sess.SynthesizedDisplayName = r.unnamedRoomNameFromContacts(contacts, talker)
+		}
+		out = append(out, sess)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, true, fmt.Errorf("iterate sessions: %w", err)
@@ -850,15 +1106,20 @@ func (r *Reader) sessionsFromName2Id(ctx context.Context, contacts map[string]co
 			remark, nick = ce.remark, ce.nickname
 		}
 		lastTS := r.maxMessageTime(ctx, talker)
-		out = append(out, Session{
+		isGroup := strings.HasSuffix(talker, "@chatroom")
+		sess := Session{
 			Username:      talker,
 			DisplayName:   display,
 			Remark:        remark,
 			Nickname:      nick,
 			LastTimestamp: lastTS,
 			LastTime:      epochISO(lastTS),
-			IsGroup:       strings.HasSuffix(talker, "@chatroom"),
-		})
+			IsGroup:       isGroup,
+		}
+		if isGroup && (display == "" || display == talker) {
+			sess.SynthesizedDisplayName = r.unnamedRoomNameFromContacts(contacts, talker)
+		}
+		out = append(out, sess)
 	}
 	return out, nil
 }

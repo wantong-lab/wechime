@@ -596,7 +596,7 @@ func TestTasksDigestAPI(t *testing.T) {
 			t.Fatalf("empty digest count %s = %v", k, body["counts"].(map[string]any)[key])
 		}
 	}
-	if md, _ := body["markdown"].(string); !strings.Contains(md, "（无）") {
+	if md, _ := body["markdown"].(string); !strings.Contains(md, "> 待办 0 · 今日完成 0") || !strings.Contains(md, "暂无待办事项") {
 		t.Fatalf("empty digest markdown = %q", md)
 	}
 	// Ensure config file / snapshots untouched by digest tests.

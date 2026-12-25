@@ -80,6 +80,7 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 	for i := range tasks {
 		pipeline.EnrichTask(&tasks[i], now)
 	}
+	s.decorateTasksDisplayNames(tasks)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"tasks":      tasks,
@@ -241,6 +242,7 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pipeline.EnrichTask(&updated, now)
+	s.decorateSingleTaskDisplayName(&updated)
 	s.hub.Publish("task.changed", map[string]any{"action": "updated", "task": updated})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": updated})
 }
@@ -576,6 +578,7 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pipeline.EnrichTask(&created, now)
+	s.decorateSingleTaskDisplayName(&created)
 	s.hub.Publish("task.changed", map[string]any{
 		"action":   "created",
 		"restored": true,

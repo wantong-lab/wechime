@@ -8,8 +8,8 @@ import (
 )
 
 func TestV18ServerVersion(t *testing.T) {
-	if DefaultVersion != "1.8.1" {
-		t.Fatalf("DefaultVersion = %q, want 1.8.1", DefaultVersion)
+	if DefaultVersion != "1.9.0" {
+		t.Fatalf("DefaultVersion = %q, want 1.9.0", DefaultVersion)
 	}
 
 	sock := shortSocketPath(t)
@@ -38,8 +38,8 @@ func TestV18ServerVersion(t *testing.T) {
 	if serverInfo["name"] != ServerName {
 		t.Fatalf("serverInfo.name = %v, want %s", serverInfo["name"], ServerName)
 	}
-	if serverInfo["version"] != "1.8.1" {
-		t.Fatalf("serverInfo.version = %v, want 1.8.1", serverInfo["version"])
+	if serverInfo["version"] != "1.9.0" {
+		t.Fatalf("serverInfo.version = %v, want 1.9.0", serverInfo["version"])
 	}
 }
 

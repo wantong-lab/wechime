@@ -142,8 +142,13 @@ type Service struct {
 	// contactCache holds immutable contact.db snapshots keyed by decrypted
 	// account root and validated against contact.db (size, mtimeNS). Readers
 	// share the maps read-only, avoiding a full contact.db reload per request.
-	contactCacheMu sync.RWMutex
-	contactCache   map[string]*contactCacheSnapshot
+	contactCacheMu  sync.RWMutex
+	contactCache    map[string]*contactCacheSnapshot
+	contactInflight map[string]*contactLoadCall
+	contactWarming  map[string]struct{}
+	// contactLoader loads one contact.db snapshot; tests may substitute a
+	// blocking loader to exercise singleflight/non-blocking behaviour.
+	contactLoader func(ctx context.Context, root string) (contactCache, bool)
 
 	// shardCache holds ref-counted read-only message_<N>.db handles keyed by
 	// absolute path and validated by (size, mtimeNS). Readers created by
@@ -182,20 +187,23 @@ func NewService(opts ServiceOptions) *Service {
 		nowFn = time.Now
 	}
 	return &Service{
-		wechatRoot:    opts.WeChatRoot,
-		decryptedRoot: opts.DecryptedRoot,
-		snapshotRoot:  opts.SnapshotRoot,
-		state:         opts.State,
-		keys:          opts.Keys,
-		workers:       opts.Workers,
-		page1Retries:  retries,
-		retryBackoff:  backoff,
-		now:           nowFn,
-		decryptSem:    make(chan struct{}, 1),
-		autoKeyNow:    nowFn,
-		autoDeriveFn:  DeriveV2ImageKeyOffline,
-		contactCache:  make(map[string]*contactCacheSnapshot),
-		shardCache:    newShardCache(),
+		wechatRoot:      opts.WeChatRoot,
+		decryptedRoot:   opts.DecryptedRoot,
+		snapshotRoot:    opts.SnapshotRoot,
+		state:           opts.State,
+		keys:            opts.Keys,
+		workers:         opts.Workers,
+		page1Retries:    retries,
+		retryBackoff:    backoff,
+		now:             nowFn,
+		decryptSem:      make(chan struct{}, 1),
+		autoKeyNow:      nowFn,
+		autoDeriveFn:    DeriveV2ImageKeyOffline,
+		contactCache:    make(map[string]*contactCacheSnapshot),
+		contactInflight: make(map[string]*contactLoadCall),
+		contactWarming:  make(map[string]struct{}),
+		contactLoader:   loadContactCache,
+		shardCache:      newShardCache(),
 	}
 }
 
@@ -372,6 +380,18 @@ func (s *Service) DecryptAccount(ctx context.Context, wxid string, opts DecryptO
 	report.TotalPlainMB = float64(report.TotalPlainBytes) / (1024 * 1024)
 	report.ElapsedMS = s.now().Sub(t0).Milliseconds()
 	report.OK = len(report.Failed) == 0
+	if report.OK {
+		// Refresh the immutable contact snapshot so API projections are hot
+		// immediately after a decrypt without blocking this call.
+		s.TriggerContactWarm(acc.Wxid)
+	} else {
+		for _, rel := range report.Decrypted {
+			if rel == "contact/contact.db" {
+				s.TriggerContactWarm(acc.Wxid)
+				break
+			}
+		}
+	}
 	report.Message = fmt.Sprintf(
 		"%s: decrypted %d, reused %d, failed %d",
 		acc.Wxid, len(report.Decrypted), len(report.Skipped), len(report.Failed),

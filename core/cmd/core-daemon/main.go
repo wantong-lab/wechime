@@ -25,7 +25,7 @@ import (
 	"wx-todo-studio/core/internal/wechat"
 )
 
-const version = "1.8.1"
+const version = "1.9.0"
 
 type managerConfigProvider struct {
 	m *config.Manager
@@ -107,6 +107,23 @@ func run() int {
 		State:         st,
 		Keys:          sec,
 	})
+	// Best-effort non-blocking contact cache warm so API read projections are
+	// hot shortly after startup without delaying socket listen.
+	go func() {
+		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
+		if account == "" {
+			// Only this background goroutine resolves the primary account so
+			// API read paths never scan the filesystem.
+			acc, err := wechatSvc.ResolveAccount("")
+			if err != nil || acc == nil {
+				return
+			}
+			account = acc.Wxid
+		}
+		warmCtx, cancel := context.WithTimeout(sigCtx, 5*time.Second)
+		defer cancel()
+		_ = wechatSvc.WarmContactCache(warmCtx, account)
+	}()
 	hub := api.NewHub()
 	remSyncer := reminders.NewSyncer(st, reminders.OsascriptRunner{})
 	orch, err := pipeline.NewOrchestrator(pipeline.OrchestratorOptions{

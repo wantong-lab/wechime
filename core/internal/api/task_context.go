@@ -51,6 +51,31 @@ func (s *Server) writeTaskContextUnavailable(w http.ResponseWriter, taskID, reas
 	})
 }
 
+// taskContextFallbackName keeps a real display name when present, and for an
+// unnamed @chatroom that would otherwise show its raw ID it projects the
+// friendly synthesized name from a hot contact snapshot when available.
+func (s *Server) taskContextFallbackName(explicitAccount, talker, current string) string {
+	talker = strings.TrimSpace(talker)
+	name := strings.TrimSpace(current)
+	if name != "" && name != talker {
+		return name
+	}
+	if s == nil || s.opts.WeChat == nil || talker == "" || !strings.HasSuffix(talker, "@chatroom") {
+		return name
+	}
+	account := strings.TrimSpace(explicitAccount)
+	if account == "" && s.opts.Config != nil {
+		account = strings.TrimSpace(s.opts.Config.Current().WeChatAccount)
+	}
+	if account == "" {
+		return name
+	}
+	if resolved := s.opts.WeChat.ResolveUnnamedRoomNamesNonBlocking(account, []string{talker}); resolved[talker] != "" {
+		return resolved[talker]
+	}
+	return name
+}
+
 func (s *Server) handleTaskContext(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
@@ -85,6 +110,7 @@ func (s *Server) handleTaskContext(w http.ResponseWriter, r *http.Request) {
 		s.writeTaskContextUnavailable(w, task.ID, "wechat_not_decrypted", talker, fallbackName)
 		return
 	}
+	fallbackName = s.taskContextFallbackName(task.SourceAccount, talker, fallbackName)
 
 	result, err := s.opts.WeChat.GetContextAround(
 		r.Context(), task.SourceAccount, talker, task.SourceSeq, task.SourceTime, before, after,
@@ -102,8 +128,8 @@ func (s *Server) handleTaskContext(w http.ResponseWriter, r *http.Request) {
 	}
 
 	talkerName := strings.TrimSpace(result.TalkerName)
-	if fallbackName != "" && (talkerName == "" || talkerName == talker) {
-		talkerName = fallbackName
+	if talkerName == "" || talkerName == talker {
+		talkerName = s.taskContextFallbackName(task.SourceAccount, talker, fallbackName)
 	}
 	if talkerName == "" {
 		talkerName = talker

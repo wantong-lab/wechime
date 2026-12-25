@@ -115,11 +115,11 @@ func TestParseRoomDataMalformedAndTruncatedNeverPanic(t *testing.T) {
 	}
 	corrupt := [][]byte{
 		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}, // overlong varint
-		{0x08, 0x96, 0x01},                                                // unknown varint field
-		{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f},                              // huge length
-		{0x0e}, // invalid wire type 6
-		{0x0b}, // unsupported group wire type 3
-		{0x0a, 0x02, 0x0a, 0x7f}, // truncated user string
+		{0x08, 0x96, 0x01},                   // unknown varint field
+		{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f}, // huge length
+		{0x0e},                               // invalid wire type 6
+		{0x0b},                               // unsupported group wire type 3
+		{0x0a, 0x02, 0x0a, 0x7f},             // truncated user string
 	}
 	for i, c := range corrupt {
 		func() {
@@ -161,5 +161,100 @@ func TestParseRoomDataUtf8DisplayNames(t *testing.T) {
 	got := ParseRoomData(protoRoomData([2]string{"wxid_a", long}))
 	if got["wxid_a"] != long {
 		t.Fatalf("long utf8 display name mismatch")
+	}
+}
+
+func TestParseRoomMembersWireOrderAndLastWriteWins(t *testing.T) {
+	payload := protoRoomData(
+		[2]string{"wxid_c", "丙"},
+		[2]string{"wxid_a", "甲"},
+		[2]string{"wxid_c", "丙新版"},
+		[2]string{"", "空用户"},
+		[2]string{"wxid_b", "乙"},
+		[2]string{"wxid_a", ""},
+	)
+	names, order := ParseRoomMembers(payload)
+	wantOrder := []string{"wxid_c", "wxid_a", "wxid_b"}
+	if len(order) != len(wantOrder) {
+		t.Fatalf("order = %v, want %v", order, wantOrder)
+	}
+	for i, want := range wantOrder {
+		if order[i] != want {
+			t.Fatalf("order[%d] = %q, want %q (all=%v)", i, order[i], want, order)
+		}
+	}
+	if names["wxid_c"] != "丙新版" {
+		t.Fatalf("last-write-wins for wxid_c = %q", names["wxid_c"])
+	}
+	if v, ok := names["wxid_a"]; !ok || v != "" {
+		t.Fatalf("last-write-wins empty value for wxid_a = %q ok=%v", v, ok)
+	}
+	if names["wxid_b"] != "乙" {
+		t.Fatalf("wxid_b = %q", names["wxid_b"])
+	}
+	if _, ok := names[""]; ok {
+		t.Fatal("empty userName must not be keyed")
+	}
+
+	// Fresh containers: callers cannot mutate the decoded result or order.
+	names["wxid_b"] = "篡改"
+	order[0] = "篡改"
+	names2, order2 := ParseRoomMembers(payload)
+	if names2["wxid_b"] != "乙" || order2[0] != "wxid_c" {
+		t.Fatalf("returned containers are not fresh: %v %v", names2, order2)
+	}
+}
+
+func TestParseRoomMembersCapsAndTruncation(t *testing.T) {
+	var payload []byte
+	for i := 0; i < 2005; i++ {
+		payload = append(payload, protoBytesField(1, protoRoomDataUser(
+			fmt.Sprintf("wxid_%04d", i),
+			"成员",
+		))...)
+	}
+	names, order := ParseRoomMembers(payload)
+	if len(names) != 2000 || len(order) != 2000 {
+		t.Fatalf("decoded names=%d order=%d, want 2000 cap", len(names), len(order))
+	}
+	if order[1999] != "wxid_1999" {
+		t.Fatalf("2000th order entry = %q", order[1999])
+	}
+	if _, ok := names["wxid_2000"]; ok {
+		t.Fatal("entry past cap should not be decoded")
+	}
+
+	// Truncated/corrupt payloads never panic and preserve the decoded prefix.
+	valid := protoRoomData([2]string{"wxid_1", "甲"}, [2]string{"wxid_2", "乙"})
+	for i := 0; i < len(valid); i++ {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("ParseRoomMembers panicked at truncation %d: %v", i, r)
+				}
+			}()
+			n, o := ParseRoomMembers(valid[:i])
+			if n == nil || o == nil {
+				t.Fatalf("truncation %d returned nil containers", i)
+			}
+		}()
+	}
+	corrupt := [][]byte{
+		{0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
+		{0x08, 0x96, 0x01},
+		{0x0a, 0xff, 0xff, 0xff, 0xff, 0x0f},
+		{0x0e},
+		{0x0b},
+		{0x0a, 0x02, 0x0a, 0x7f},
+	}
+	for i, c := range corrupt {
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("ParseRoomMembers panicked on corrupt case %d: %v", i, r)
+				}
+			}()
+			_, _ = ParseRoomMembers(c)
+		}()
 	}
 }

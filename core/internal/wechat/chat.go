@@ -151,11 +151,16 @@ func (r *Reader) ListContacts(ctx context.Context, q ContactsQuery) ([]ContactIn
 
 	r.ensureCaches(ctx)
 	r.cacheMu.RLock()
-	contacts := make(map[string]contactEntry, len(r.contacts))
-	for u, ce := range r.contacts {
+	allContacts := r.contacts
+	strangers := r.strangers
+	roomMembers := r.roomMembers
+	roomMemberOrder := r.roomMemberOrder
+	selfWxid := r.SelfWxid
+	contacts := make(map[string]contactEntry, len(allContacts))
+	for u, ce := range allContacts {
 		contacts[u] = ce
 	}
-	for room := range r.roomMembers {
+	for room := range roomMembers {
 		if _, ok := contacts[room]; !ok {
 			contacts[room] = contactEntry{display: room}
 		}
@@ -179,6 +184,13 @@ func (r *Reader) ListContacts(ctx context.Context, q ContactsQuery) ([]ContactIn
 			continue
 		}
 		display := FirstNonEmpty(ce.display, ce.remark, ce.nickname, u)
+		if isGroup && (ce.display == "" || ce.display == u) {
+			if syn := synthesizeUnnamedRoomNameFromSnapshot(
+				allContacts, strangers, roomMembers, roomMemberOrder, selfWxid, u,
+			); syn != "" {
+				display = syn
+			}
+		}
 		if needle != "" {
 			hay := strings.ToLower(strings.Join([]string{u, display, ce.remark, ce.nickname}, "\n"))
 			if !strings.Contains(hay, needle) {
@@ -365,12 +377,18 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 			if token == "" {
 				continue
 			}
-			id, name, _, ok := resolveTalkerFromDir(dir, token)
+			id, name, isGroup, ok := resolveTalkerFromDir(dir, token)
 			if !ok {
 				id = token
 				name = token
 				if ce, ok2 := contacts[token]; ok2 && ce.display != "" {
 					name = ce.display
+				}
+				isGroup = strings.HasSuffix(id, "@chatroom")
+			}
+			if isGroup && (name == "" || name == id) {
+				if syn, okSyn := r.DisplayNameForTalker(ctx, id, name); okSyn {
+					name = syn
 				}
 			}
 			if _, dup := seen[id]; dup {
@@ -405,6 +423,9 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 				name := strings.TrimSpace(sess.DisplayName)
 				if name == "" {
 					name = talker
+				}
+				if syn := strings.TrimSpace(sess.SynthesizedDisplayName); syn != "" {
+					name = syn
 				}
 				candidates = append(candidates, candidate{talker: talker, name: name})
 			}
@@ -720,6 +741,9 @@ func (r *Reader) GetChatHistory(ctx context.Context, talkerID string, opts ChatH
 	talkerName := talkerID
 	if ce, ok := r.loadContacts(ctx)[talkerID]; ok && ce.display != "" {
 		talkerName = ce.display
+	}
+	if syn, ok := r.DisplayNameForTalker(ctx, talkerID, talkerName); ok {
+		talkerName = syn
 	}
 	isGroup := strings.HasSuffix(talkerID, "@chatroom")
 	out := make([]ContextMessage, 0, len(msgs))
