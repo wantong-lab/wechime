@@ -357,9 +357,11 @@ func (s *Service) attachContactCache(r *Reader) {
 // cached immutable snapshot, loading and storing a new one once when the file
 // appeared or changed. Missing contact.db never caches stale data.
 //
-// SQLite I/O always runs outside contactCacheMu: the lock is held only to
-// check/register the per-root singleflight entry and to publish the snapshot.
-// Goroutines reading hot entries or other roots never wait on a cold load.
+// SQLite I/O always runs outside contactCacheMu with an independent bounded
+// timeout: the lock is held only to check/register the per-root singleflight
+// entry and to publish the snapshot. Goroutines reading hot entries or other
+// roots never wait on a cold load, and a cancelled caller returns early without
+// poisoning healthy waiters sharing the same load.
 func (s *Service) cachedContactSnapshot(root string) *contactCacheSnapshot {
 	return s.cachedContactSnapshotContext(context.Background(), root)
 }
@@ -367,6 +369,9 @@ func (s *Service) cachedContactSnapshot(root string) *contactCacheSnapshot {
 func (s *Service) cachedContactSnapshotContext(ctx context.Context, root string) *contactCacheSnapshot {
 	if ctx == nil {
 		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil
 	}
 	path := filepath.Join(root, "contact", "contact.db")
 	fi, err := os.Stat(path)
@@ -384,29 +389,41 @@ func (s *Service) cachedContactSnapshotContext(ctx context.Context, root string)
 		s.contactCacheMu.Unlock()
 		return snap
 	}
-	if call, ok := s.contactInflight[root]; ok {
-		s.contactCacheMu.Unlock()
-		select {
-		case <-call.done:
-			return call.snap
-		case <-ctx.Done():
-			return nil
+	call, inflight := s.contactInflight[root]
+	if !inflight {
+		call = &contactLoadCall{done: make(chan struct{})}
+		if s.contactInflight == nil {
+			s.contactInflight = make(map[string]*contactLoadCall)
 		}
+		s.contactInflight[root] = call
 	}
-	call := &contactLoadCall{done: make(chan struct{})}
-	if s.contactInflight == nil {
-		s.contactInflight = make(map[string]*contactLoadCall)
-	}
-	s.contactInflight[root] = call
 	s.contactCacheMu.Unlock()
 
+	if !inflight {
+		go s.runContactLoad(root, call, size, mtimeNS)
+	}
+
+	select {
+	case <-call.done:
+		return call.snap
+	case <-ctx.Done():
+		return nil
+	}
+}
+
+// runContactLoad performs one singleflight contact.db load using an independent
+// bounded background timeout so a cancelled leader caller never poisons waiters
+// sharing call.done. It publishes the snapshot and closes call.done on finish.
+func (s *Service) runContactLoad(root string, call *contactLoadCall, size, mtimeNS int64) {
+	loadCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	loader := s.contactLoader
 	if loader == nil {
 		loader = loadContactCache
 	}
-	cache, ok := loader(ctx, root)
-	if ok && ctx.Err() != nil {
-		// Do not publish a partially loaded snapshot after cancellation.
+	cache, ok := loader(loadCtx, root)
+	if ok && loadCtx.Err() != nil {
+		// Do not publish a partially loaded snapshot after a genuine timeout.
 		ok = false
 	}
 
@@ -433,7 +450,6 @@ func (s *Service) cachedContactSnapshotContext(ctx context.Context, root string)
 	delete(s.contactInflight, root)
 	close(call.done)
 	s.contactCacheMu.Unlock()
-	return snap
 }
 
 // validAccountSegment reports whether wxid is a safe single path segment for
@@ -450,7 +466,7 @@ func validAccountSegment(wxid string) bool {
 }
 
 func (s *Service) accountContactRoot(accountWxid string) (string, bool) {
-	if s == nil {
+	if s == nil || strings.TrimSpace(s.decryptedRoot) == "" {
 		return "", false
 	}
 	account := strings.TrimSpace(accountWxid)
@@ -526,7 +542,8 @@ func (s *Service) WarmContactCache(ctx context.Context, accountWxid string) bool
 // snapshot. It validates accountWxid as a single path segment (never scanning
 // discovered accounts) and never blocks on SQLite I/O: on a cold or stale cache
 // it schedules one coalesced background warm and returns an empty map
-// immediately.
+// immediately. A missing/unreadable contact.db clears any stale entry and
+// returns nil without starting a warm.
 func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroomIDs []string) map[string]string {
 	out := map[string]string{}
 	root, ok := s.accountContactRoot(accountWxid)
@@ -556,8 +573,7 @@ func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroo
 		s.contactCacheMu.Lock()
 		delete(s.contactCache, root)
 		s.contactCacheMu.Unlock()
-		s.triggerContactWarm(root)
-		return out
+		return nil
 	}
 	size := fi.Size()
 	mtimeNS := fi.ModTime().UnixNano()

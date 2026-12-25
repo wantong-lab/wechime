@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -109,7 +110,13 @@ func run() int {
 	})
 	// Best-effort non-blocking contact cache warm so API read projections are
 	// hot shortly after startup without delaying socket listen.
+	var prewarmWG sync.WaitGroup
+	prewarmWG.Add(1)
+	defer prewarmWG.Wait()
+	prewarmCtx, cancelPrewarm := context.WithCancel(sigCtx)
+	defer cancelPrewarm()
 	go func() {
+		defer prewarmWG.Done()
 		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
 		if account == "" {
 			// Only this background goroutine resolves the primary account so
@@ -120,7 +127,7 @@ func run() int {
 			}
 			account = acc.Wxid
 		}
-		warmCtx, cancel := context.WithTimeout(sigCtx, 5*time.Second)
+		warmCtx, cancel := context.WithTimeout(prewarmCtx, 5*time.Second)
 		defer cancel()
 		_ = wechatSvc.WarmContactCache(warmCtx, account)
 	}()
@@ -205,6 +212,10 @@ func run() int {
 	}
 
 	cancelRun()
+	// Join the startup contact prewarm before tearing down services so shutdown
+	// leaves zero background goroutines running.
+	cancelPrewarm()
+	prewarmWG.Wait()
 	schedTimer := time.NewTimer(3 * time.Second)
 	select {
 	case <-schedDone:

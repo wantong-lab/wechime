@@ -530,6 +530,241 @@ func TestV19UnnamedRoomProjectionAndReaderIsolation(t *testing.T) {
 	}
 }
 
+func TestV19SingleflightLeaderCancellationPreservesWaiters(t *testing.T) {
+	baseDir := t.TempDir()
+	decryptedRoot := filepath.Join(baseDir, "decrypted")
+	account := "wxid_v19_sf"
+	root := filepath.Join(decryptedRoot, account)
+	contactPath := filepath.Join(root, "contact", "contact.db")
+	if err := os.MkdirAll(filepath.Dir(contactPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(contactPath, []byte("singleflight-contact-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(ServiceOptions{
+		WeChatRoot:    filepath.Join(baseDir, "wechat"),
+		DecryptedRoot: decryptedRoot,
+		SnapshotRoot:  filepath.Join(baseDir, "snap"),
+	})
+	prepared := contactCache{
+		contacts: map[string]contactEntry{
+			v19MemberA: v19Ce(v19MemberA, "成员甲", ""),
+			v19MemberB: v19Ce(v19MemberB, "成员乙", ""),
+			v19MemberC: v19Ce(v19MemberC, "成员丙", ""),
+		},
+		strangers:   map[string]contactEntry{},
+		roomMembers: map[string]map[string]string{},
+		roomMemberOrder: map[string][]string{
+			v19Room: {v19MemberA, v19MemberB, v19MemberC},
+		},
+	}
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var startOnce sync.Once
+	var calls atomic.Int32
+	svc.contactLoader = func(loadCtx context.Context, loadRoot string) (contactCache, bool) {
+		calls.Add(1)
+		startOnce.Do(func() { close(started) })
+		select {
+		case <-release:
+			return prepared, true
+		case <-loadCtx.Done():
+			return contactCache{}, false
+		}
+	}
+
+	leaderCtx, cancelLeader := context.WithCancel(context.Background())
+	leaderDone := make(chan *contactCacheSnapshot, 1)
+	go func() { leaderDone <- svc.cachedContactSnapshotContext(leaderCtx, root) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("singleflight load did not start")
+	}
+
+	waiterDone := make(chan *contactCacheSnapshot, 1)
+	go func() { waiterDone <- svc.cachedContactSnapshotContext(context.Background(), root) }()
+	time.Sleep(20 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("loader calls before release = %d, want 1", got)
+	}
+	if got := svc.ResolveUnnamedRoomNamesNonBlocking(account, []string{v19Room}); len(got) != 0 {
+		t.Fatalf("resolve during blocked load = %v, want empty", got)
+	}
+
+	// Leader cancels mid-load; only the leader returns early.
+	cancelLeader()
+	select {
+	case got := <-leaderDone:
+		if got != nil {
+			t.Fatalf("cancelled leader got snapshot %+v, want nil", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("cancelled leader did not return promptly")
+	}
+	select {
+	case got := <-waiterDone:
+		t.Fatalf("healthy waiter returned before load release: %+v", got)
+	default:
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("loader calls after leader cancel = %d, want 1", got)
+	}
+
+	close(release)
+	var waiterSnap *contactCacheSnapshot
+	select {
+	case waiterSnap = <-waiterDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("healthy waiter did not receive loaded snapshot")
+	}
+	if waiterSnap == nil {
+		t.Fatal("healthy waiter received nil snapshot")
+	}
+	if waiterSnap.contacts[v19MemberA].remark != "成员甲" || len(waiterSnap.roomMemberOrder[v19Room]) != 3 {
+		t.Fatalf("healthy waiter snapshot = %+v", waiterSnap)
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("loader calls after release = %d, want 1", got)
+	}
+	svc.contactCacheMu.RLock()
+	cached := svc.contactCache[root]
+	svc.contactCacheMu.RUnlock()
+	if cached == nil || cached != waiterSnap {
+		t.Fatalf("cache not populated by shared load: cached=%p waiter=%p", cached, waiterSnap)
+	}
+	if got := svc.ResolveUnnamedRoomNamesNonBlocking(account, []string{v19Room}); got[v19Room] != "成员甲、成员乙、成员丙" {
+		t.Fatalf("post-load resolve = %v", got)
+	}
+}
+
+func TestV19MissingOrNonRegularContactDBSkipsWarm(t *testing.T) {
+	baseDir := t.TempDir()
+	decryptedRoot := filepath.Join(baseDir, "decrypted")
+	account := "wxid_v19_missing"
+	root := filepath.Join(decryptedRoot, account)
+	svc := NewService(ServiceOptions{
+		WeChatRoot:    filepath.Join(baseDir, "wechat"),
+		DecryptedRoot: decryptedRoot,
+		SnapshotRoot:  filepath.Join(baseDir, "snap"),
+	})
+	var calls atomic.Int32
+	svc.contactLoader = func(ctx context.Context, r string) (contactCache, bool) {
+		calls.Add(1)
+		return contactCache{}, false
+	}
+
+	assertNoLoadOrStale := func(label string) {
+		t.Helper()
+		svc.contactCacheMu.Lock()
+		svc.contactCache[root] = &contactCacheSnapshot{
+			root: root, size: 1, mtimeNS: 1, contacts: map[string]contactEntry{},
+		}
+		svc.contactCacheMu.Unlock()
+		if got := svc.ResolveUnnamedRoomNamesNonBlocking(account, []string{v19Room}); got != nil {
+			t.Fatalf("%s resolve = %v, want nil", label, got)
+		}
+		time.Sleep(30 * time.Millisecond)
+		if got := calls.Load(); got != 0 {
+			t.Fatalf("%s invoked loader %d times", label, got)
+		}
+		svc.contactCacheMu.RLock()
+		stale := svc.contactCache[root]
+		warming := len(svc.contactWarming)
+		svc.contactCacheMu.RUnlock()
+		if stale != nil {
+			t.Fatalf("%s stale snapshot not deleted: %+v", label, stale)
+		}
+		if warming != 0 {
+			t.Fatalf("%s started warm entries: %d", label, warming)
+		}
+	}
+
+	// Missing contact.db (contact directory absent).
+	assertNoLoadOrStale("missing file")
+
+	// contact.db exists but is not a regular file.
+	contactDir := filepath.Join(root, "contact", "contact.db")
+	if err := os.MkdirAll(contactDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	assertNoLoadOrStale("non-regular file")
+
+	// WarmContactCache on a missing path never invokes the loader either.
+	if err := os.RemoveAll(filepath.Join(root, "contact")); err != nil {
+		t.Fatal(err)
+	}
+	if svc.WarmContactCache(context.Background(), account) {
+		t.Fatal("warm on missing contact.db returned true")
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("warm on missing contact.db invoked loader %d times", got)
+	}
+}
+
+func TestV19EmptyDecryptedRootGuard(t *testing.T) {
+	svc := NewService(ServiceOptions{
+		WeChatRoot:    t.TempDir(),
+		DecryptedRoot: t.TempDir(),
+		SnapshotRoot:  t.TempDir(),
+	})
+	svc.decryptedRoot = ""
+
+	// Without the empty-root guard filepath.Join("", account) would resolve
+	// relative to the process CWD and stat this decoy contact.db.
+	tmp := t.TempDir()
+	decoyRoot := filepath.Join(tmp, "wxid_v19_empty_root")
+	if err := os.MkdirAll(filepath.Join(decoyRoot, "contact"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(decoyRoot, "contact", "contact.db"), []byte("decoy"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(tmp); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+
+	var calls atomic.Int32
+	svc.contactLoader = func(ctx context.Context, root string) (contactCache, bool) {
+		calls.Add(1)
+		return contactCache{
+			contacts:        map[string]contactEntry{},
+			strangers:       map[string]contactEntry{},
+			roomMembers:     map[string]map[string]string{},
+			roomMemberOrder: map[string][]string{},
+		}, true
+	}
+	if got := svc.ResolveUnnamedRoomNamesNonBlocking("wxid_v19_empty_root", []string{v19Room}); len(got) != 0 {
+		t.Fatalf("empty DecryptedRoot resolve = %v, want empty", got)
+	}
+	if svc.WarmContactCache(context.Background(), "wxid_v19_empty_root") {
+		t.Fatal("empty DecryptedRoot warm returned true")
+	}
+	svc.TriggerContactWarm("wxid_v19_empty_root")
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("empty DecryptedRoot invoked loader %d times", got)
+	}
+	// Whitespace-only DecryptedRoot is rejected the same way.
+	svc.decryptedRoot = "   "
+	if got := svc.ResolveUnnamedRoomNamesNonBlocking("wxid_v19_empty_root", []string{v19Room}); len(got) != 0 {
+		t.Fatalf("whitespace DecryptedRoot resolve = %v, want empty", got)
+	}
+	if svc.WarmContactCache(context.Background(), "wxid_v19_empty_root") {
+		t.Fatal("whitespace DecryptedRoot warm returned true")
+	}
+	if got := calls.Load(); got != 0 {
+		t.Fatalf("whitespace DecryptedRoot invoked loader %d times", got)
+	}
+}
+
 func TestV19UnnamedRoomNonBlockingCache(t *testing.T) {
 	ctx := context.Background()
 	baseDir := t.TempDir()
