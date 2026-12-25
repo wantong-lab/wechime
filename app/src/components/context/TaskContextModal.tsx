@@ -6,12 +6,14 @@ import type {
   ContextCard,
   ContextCardKind,
   ContextQuote,
+  Task,
   TaskContextMessage,
   TaskContextResponse,
   WechatImage,
 } from '../../api/types';
 import { getActiveProvider } from '../../api/runtime';
-import { useAppStore } from '../../stores/appStore';
+import { usePresence, useTopLayerEscape } from '../../motion';
+import { useAppStore, type ChatHistoryTarget } from '../../stores/appStore';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { formatContextTime } from '../../utils/format';
 
@@ -381,6 +383,19 @@ function ContextImageAttachment({
     return { status: 'loading' };
   });
   const [attempt, setAttempt] = useState(0);
+  const thumbRef = useRef<HTMLImageElement | null>(null);
+  const [thumbLoaded, setThumbLoaded] = useState(false);
+  const readyDataUrl = load.status === 'ready' ? load.dataUrl : '';
+
+  useEffect(() => {
+    setThumbLoaded(false);
+  }, [readyDataUrl]);
+
+  useEffect(() => {
+    if (load.status !== 'ready') return;
+    const image = thumbRef.current;
+    if (image && image.complete && image.naturalWidth > 0) setThumbLoaded(true);
+  }, [load.status, readyDataUrl]);
 
   useEffect(() => {
     if (!imageId) return;
@@ -449,7 +464,15 @@ function ContextImageAttachment({
           title="点击查看原图"
           onClick={() => onOpen(load.image, load.dataUrl)}
         >
-          <img className="qq-chat-image-thumb" src={load.dataUrl} alt="微信聊天原图" />
+          <img
+            ref={thumbRef}
+            className={`qq-chat-image-thumb${thumbLoaded ? ' is-loaded' : ''}`}
+            style={thumbLoaded ? undefined : { opacity: 0, animation: 'none' }}
+            src={load.dataUrl}
+            alt="微信聊天原图"
+            data-loaded={thumbLoaded ? 'true' : 'false'}
+            onLoad={() => setThumbLoaded(true)}
+          />
           <span className="qq-chat-image-thumb-meta">
             <span>
               {imageEncryptionLabel(load.image.encryption)} · {formatImageSize(load.image.size)}
@@ -462,18 +485,44 @@ function ContextImageAttachment({
   );
 }
 
+interface TranscriptSource {
+  task: Task | null;
+  historyTarget: ChatHistoryTarget | null;
+}
+
 /**
  * Read-only Retro QQ 2007 chat transcript modal for a task's original WeChat
  * messages. Strictly read-only: no reply box, no send button, no forwarding.
  */
 export function TaskContextModal() {
-  const task = useAppStore((state) => state.contextTask);
-  const historyTarget = useAppStore((state) => state.contextHistoryTarget);
+  const storeTask = useAppStore((state) => state.contextTask);
+  const storeHistoryTarget = useAppStore((state) => state.contextHistoryTarget);
   const closeTaskContext = useAppStore((state) => state.closeTaskContext);
+
+  const isOpen = Boolean(storeTask || storeHistoryTarget);
+  const transcriptPresence = usePresence<TranscriptSource>(isOpen, {
+    exitMs: 180,
+    value: { task: storeTask, historyTarget: storeHistoryTarget },
+  });
+  const transcriptSource = transcriptPresence.presentValue;
+  const task = transcriptSource?.task ?? null;
+  const historyTarget = transcriptSource?.historyTarget ?? null;
+  const hasTarget = Boolean(task || historyTarget);
+  const transcriptExiting = transcriptPresence.phase === 'exiting';
+
   const [state, setState] = useState<LoadState>({ status: 'loading', context: null, error: null });
+  const [stateKey, setStateKey] = useState('');
   const [reloadTick, setReloadTick] = useState(0);
   const [lightbox, setLightbox] = useState<LightboxState | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
+
+  const lightboxOpen = Boolean(lightbox);
+  const lightboxPresence = usePresence<LightboxState>(lightboxOpen, {
+    exitMs: 180,
+    value: lightbox ?? undefined,
+  });
+  const lightboxView = lightboxPresence.presentValue ?? null;
+  const lightboxExiting = lightboxPresence.phase === 'exiting';
 
   const historyMode = task === null && historyTarget !== null;
   const modeKey = task
@@ -491,25 +540,18 @@ export function TaskContextModal() {
   }, [modeKey]);
 
   useEffect(() => {
-    if (!task && !historyTarget) return;
-    const onKey = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      if (event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      // Closing the lightbox first must never dismiss the transcript modal.
-      if (lightbox) {
-        setLightbox(null);
-        return;
-      }
-      closeTaskContext();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [task, historyTarget, lightbox, closeTaskContext]);
+    if (!isOpen) setLightbox(null);
+  }, [isOpen]);
+
+  // Top-layer Escape order: Lightbox registers after the transcript modal so it
+  // always pops first; both layers disable themselves while exiting.
+  useTopLayerEscape(isOpen && !transcriptExiting, closeTaskContext);
+  useTopLayerEscape(lightboxOpen && !lightboxExiting, () => setLightbox(null));
 
   useEffect(() => {
-    if (!task && !historyTarget) return;
+    if (!isOpen || (!task && !historyTarget)) return;
     let cancelled = false;
+    setStateKey(modeKey);
     setState({ status: 'loading', context: null, error: null });
     const client = getActiveProvider().client;
     const request: Promise<ContextData> = task
@@ -532,11 +574,11 @@ export function TaskContextModal() {
     return () => {
       cancelled = true;
     };
-  }, [task, historyTarget, reloadTick]);
+  }, [isOpen, task, historyTarget, reloadTick, modeKey]);
 
   // Bring the anchored message into view once a history/task transcript loads.
   useEffect(() => {
-    if (state.status !== 'ready') return;
+    if (stateKey !== modeKey || state.status !== 'ready') return;
     const container = bodyRef.current;
     if (!container) return;
     const anchor = container.querySelector<HTMLElement>('.qq-chat-msg.is-anchor');
@@ -547,15 +589,25 @@ export function TaskContextModal() {
         // non-layout test environments may not implement scrollIntoView options
       }
     }
-  }, [state]);
+  }, [state, stateKey, modeKey]);
 
-  if (!task && !historyTarget) return null;
+  if (!transcriptPresence.mounted || !hasTarget) return null;
+
+  // Never flash the previous target's transcript while a new target loads.
+  const visibleState: LoadState =
+    stateKey === modeKey ? state : { status: 'loading', context: null, error: null };
 
   const closeOnBackdrop = (event: MouseEvent<HTMLDivElement>): void => {
+    if (transcriptExiting) return;
     if (event.target === event.currentTarget) closeTaskContext();
   };
 
-  const context = state.status === 'ready' ? state.context : null;
+  const closeOnLightboxBackdrop = (event: MouseEvent<HTMLDivElement>): void => {
+    if (lightboxExiting) return;
+    if (event.target === event.currentTarget) setLightbox(null);
+  };
+
+  const context = visibleState.status === 'ready' ? visibleState.context : null;
   const messages = context?.messages ?? [];
   const talkerName = context?.talkerName || historyTarget?.talkerName || task?.chatName || '微信会话';
   const talker = context?.talker ?? historyTarget?.talker ?? '';
@@ -567,12 +619,23 @@ export function TaskContextModal() {
 
   return (
     <>
-      <div className="qq-context-backdrop" onMouseDown={closeOnBackdrop}>
+      <div
+        className="qq-context-backdrop"
+        data-phase={transcriptPresence.phase}
+        inert={transcriptExiting || undefined}
+        aria-hidden={transcriptExiting || undefined}
+        onTransitionEnd={transcriptPresence.onTransitionEnd}
+        onMouseDown={closeOnBackdrop}
+      >
         <div
           className="qq-context-modal"
+          data-phase={transcriptPresence.phase}
           role="dialog"
           aria-modal="true"
           aria-label="查看微信原话"
+          inert={transcriptExiting || undefined}
+          aria-hidden={transcriptExiting || undefined}
+          onTransitionEnd={transcriptPresence.onTransitionEnd}
           onMouseDown={(event) => event.stopPropagation()}
         >
           <header className="qq-context-modal__titlebar">
@@ -585,6 +648,7 @@ export function TaskContextModal() {
               className="qq-context-modal__close"
               aria-label="关闭原话窗口"
               title="关闭 (Esc)"
+              disabled={transcriptExiting}
               onClick={closeTaskContext}
             >
               <Glyph name="close" size={11} />
@@ -613,26 +677,31 @@ export function TaskContextModal() {
           </div>
 
           <div className="qq-context-modal__body" ref={bodyRef}>
-            {state.status === 'loading' ? (
-              <div className="qq-context-state" role="status" aria-live="polite">
+            {visibleState.status === 'loading' ? (
+              <div className="qq-context-state qq-context-state--loading" role="status" aria-live="polite">
                 <Glyph name="sync" size={22} className="qq-spin" />
                 <p className="qq-context-state__title">正在读取微信原话…</p>
+                <div className="qq-context-skeleton" aria-hidden="true">
+                  <div className="qq-skeleton" style={{ height: 14, width: '78%' }} />
+                  <div className="qq-skeleton" style={{ height: 14, width: '58%' }} />
+                  <div className="qq-skeleton" style={{ height: 14, width: '68%' }} />
+                </div>
               </div>
             ) : null}
 
-            {state.status === 'error' ? (
+            {visibleState.status === 'error' ? (
               <div className="qq-context-state qq-context-state--error" role="alert">
                 <Glyph name="expired" size={24} />
                 <p className="qq-context-state__title">读取原话失败</p>
-                <p className="qq-context-state__hint">{state.error}</p>
-                <button type="button" className="qq-btn qq-btn--sm" onClick={retry}>
+                <p className="qq-context-state__hint">{visibleState.error}</p>
+                <button type="button" className="qq-btn qq-btn--sm" disabled={transcriptExiting} onClick={retry}>
                   <Glyph name="refresh" size={12} />
                   <span>重试</span>
                 </button>
               </div>
             ) : null}
 
-            {state.status === 'ready' && context && !context.available ? (
+            {visibleState.status === 'ready' && context && !context.available ? (
               <div className="qq-context-state" role="status">
                 <Glyph name="lock" size={24} />
                 <p className="qq-context-state__title">暂不可查看原话</p>
@@ -640,14 +709,14 @@ export function TaskContextModal() {
               </div>
             ) : null}
 
-            {state.status === 'ready' && context && context.available && messages.length === 0 ? (
+            {visibleState.status === 'ready' && context && context.available && messages.length === 0 ? (
               <div className="qq-context-state" role="status">
                 <Glyph name="chat" size={24} />
                 <p className="qq-context-state__title">没有找到原话上下文</p>
               </div>
             ) : null}
 
-            {state.status === 'ready' && context && context.available && messages.length > 0 ? (
+            {visibleState.status === 'ready' && context && context.available && messages.length > 0 ? (
               <ol className="qq-chat-log" aria-label="微信聊天记录">
                 {messages.map((message, index) => {
                   const self = message.isSelf;
@@ -758,46 +827,59 @@ export function TaskContextModal() {
           </div>
 
           <footer className="qq-context-modal__foot">
-            <button type="button" className="qq-btn qq-btn--sm" onClick={closeTaskContext}>
+            <button type="button" className="qq-btn qq-btn--sm" disabled={transcriptExiting} onClick={closeTaskContext}>
               关闭
             </button>
           </footer>
         </div>
       </div>
 
-      {lightbox ? (
+      {lightboxPresence.mounted && lightboxView ? (
         <div
           className="qq-image-lightbox"
+          data-phase={lightboxPresence.phase}
+          inert={lightboxExiting || undefined}
+          aria-hidden={lightboxExiting || undefined}
           role="dialog"
           aria-modal="true"
           aria-label="原图预览"
-          onMouseDown={(event) => {
-            if (event.target === event.currentTarget) setLightbox(null);
-          }}
-          onClick={(event) => {
-            if (event.target === event.currentTarget) setLightbox(null);
-          }}
+          onTransitionEnd={lightboxPresence.onTransitionEnd}
+          onMouseDown={closeOnLightboxBackdrop}
+          onClick={closeOnLightboxBackdrop}
         >
-          <div className="qq-image-lightbox__panel" onMouseDown={(event) => event.stopPropagation()}>
+          <div
+            className="qq-image-lightbox__panel"
+            data-phase={lightboxPresence.phase}
+            inert={lightboxExiting || undefined}
+            aria-hidden={lightboxExiting || undefined}
+            onTransitionEnd={lightboxPresence.onTransitionEnd}
+            onMouseDown={(event) => event.stopPropagation()}
+          >
             <header className="qq-image-lightbox__titlebar">
-              <span className="qq-image-lightbox__title">原图预览 · {lightbox.senderName}</span>
-              <span className="qq-image-lightbox__badge">{imageEncryptionLabel(lightbox.image.encryption)}</span>
-              <span className="qq-image-lightbox__size">{formatImageSize(lightbox.image.size)}</span>
+              <span className="qq-image-lightbox__title">原图预览 · {lightboxView.senderName}</span>
+              <span className="qq-image-lightbox__badge">{imageEncryptionLabel(lightboxView.image.encryption)}</span>
+              <span className="qq-image-lightbox__size">{formatImageSize(lightboxView.image.size)}</span>
               <button
                 type="button"
                 className="qq-context-modal__close"
                 aria-label="关闭原图预览"
                 title="关闭预览 (Esc)"
+                disabled={lightboxExiting}
                 onClick={() => setLightbox(null)}
               >
                 <Glyph name="close" size={11} />
               </button>
             </header>
             <div className="qq-image-lightbox__stage">
-              <img className="qq-image-lightbox__img" src={lightbox.dataUrl} alt="微信聊天原图预览" />
+              <img className="qq-image-lightbox__img" src={lightboxView.dataUrl} alt="微信聊天原图预览" />
             </div>
             <footer className="qq-image-lightbox__foot">
-              <button type="button" className="qq-btn qq-btn--sm" onClick={() => setLightbox(null)}>
+              <button
+                type="button"
+                className="qq-btn qq-btn--sm"
+                disabled={lightboxExiting}
+                onClick={() => setLightbox(null)}
+              >
                 关闭预览
               </button>
             </footer>

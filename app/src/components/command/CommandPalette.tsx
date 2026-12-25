@@ -1,11 +1,26 @@
-import { Fragment, useEffect, useMemo, useRef, useState, type KeyboardEvent, type MouseEvent } from 'react';
+import {
+  Fragment,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type MouseEvent,
+  type TransitionEvent,
+} from 'react';
 import type { Task } from '../../api/types';
+import { useTopLayerEscape, type PresencePhase } from '../../motion';
 import { useAppStore } from '../../stores/appStore';
 import { EmblemIcon, Glyph, type GlyphName } from '../../themes/qq-2007/icons';
 import { filterPaletteActions, parseQuickCreateQuery, searchPaletteTasks } from '../../utils/palette';
 
 export interface CommandPaletteProps {
   onClose: () => void;
+  /** Optional presence phase supplied by the parent presence owner. */
+  phase?: PresencePhase;
+  /** True while the palette is playing its exit transition. */
+  exiting?: boolean;
+  onTransitionEnd?: (event: TransitionEvent<HTMLElement>) => void;
 }
 
 interface ActionItem {
@@ -33,7 +48,13 @@ const PRIORITY_LABEL: Record<string, string> = { high: '高优', normal: '普通
  * Retro QQ 2007 Cmd+K command palette — instant filtering over quick actions
  * and live tasks, full keyboard navigation, and `>` quick-create syntax.
  */
-export function CommandPalette({ onClose }: CommandPaletteProps) {
+export function CommandPalette({
+  onClose,
+  phase,
+  exiting: exitingProp,
+  onTransitionEnd,
+}: CommandPaletteProps) {
+  const exiting = exitingProp ?? phase === 'exiting';
   const tasks = useAppStore((state) => state.tasks);
   const syncing = useAppStore((state) => state.syncing);
   const runSync = useAppStore((state) => state.runSync);
@@ -54,21 +75,55 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   const listRef = useRef<HTMLDivElement | null>(null);
   const composingRef = useRef(false);
 
-  useEffect(() => {
-    inputRef.current?.focus();
-  }, []);
+  // Restore focus to the trigger on exit (and on unmount, whichever comes first).
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasActiveRef = useRef(false);
+  if (!exiting && !wasActiveRef.current) {
+    returnFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  wasActiveRef.current = !exiting;
+
+  const restoreFocus = (): void => {
+    const previous = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (!previous || !previous.isConnected || typeof previous.focus !== 'function') return;
+    const root = rootRef.current;
+    const current = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusInside = Boolean(root && current && root.contains(current));
+    const focusOnBody = !current || current === document.body || current === document.documentElement;
+    // Never steal focus when an action already moved it somewhere intentional (e.g. composer).
+    if (!focusInside && !focusOnBody) return;
+    try {
+      previous.focus();
+    } catch {
+      // non-layout test environments may not implement focus cleanly
+    }
+  };
 
   useEffect(() => {
-    const onWindowKey = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      // Do not close while an IME composition is active (Esc cancels candidates).
-      if (event.isComposing || event.keyCode === 229) return;
-      event.preventDefault();
-      onClose();
-    };
-    window.addEventListener('keydown', onWindowKey);
-    return () => window.removeEventListener('keydown', onWindowKey);
-  }, [onClose]);
+    if (!exiting) inputRef.current?.focus();
+  }, [exiting]);
+
+  useEffect(() => {
+    if (exiting) restoreFocus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [exiting]);
+
+  useEffect(
+    () => () => {
+      restoreFocus();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
+
+  // Top-layer Escape with the triple IME guard; disabled while exiting so the
+  // layer underneath becomes reachable immediately.
+  useTopLayerEscape(!exiting, onClose, () => composingRef.current);
 
   const items = useMemo<PaletteItem[]>(() => {
     const parsed = parseQuickCreateQuery(query);
@@ -224,7 +279,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   }, [safeActive, items.length]);
 
   const selectItem = (item: PaletteItem | undefined): void => {
-    if (!item) return;
+    if (!item || exiting) return;
     if (item.kind === 'action') {
       item.run();
       return;
@@ -246,6 +301,7 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   };
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (exiting) return;
     // IME composition guard: pressing Enter/arrows while a Chinese pinyin
     // candidate window is open must commit/cancel the IME text only.
     if (composingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
@@ -258,13 +314,11 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
     } else if (event.key === 'Enter') {
       event.preventDefault();
       selectItem(items[safeActive]);
-    } else if (event.key === 'Escape') {
-      event.preventDefault();
-      onClose();
     }
   };
 
   const handleBackdropMouseDown = (event: MouseEvent<HTMLDivElement>): void => {
+    if (exiting) return;
     if (event.target === event.currentTarget) onClose();
   };
 
@@ -356,13 +410,25 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
   };
 
   return (
-    <div className="qq-cmdk" onMouseDown={handleBackdropMouseDown}>
+    <div
+      ref={rootRef}
+      className="qq-cmdk"
+      data-phase={phase}
+      inert={exiting || undefined}
+      aria-hidden={exiting || undefined}
+      onTransitionEnd={onTransitionEnd}
+      onMouseDown={handleBackdropMouseDown}
+    >
       <div
         id="RetroCommandPalette"
         className="qq-cmdk__dialog"
+        data-phase={phase}
         role="dialog"
         aria-modal="true"
         aria-label="命令面板"
+        inert={exiting || undefined}
+        aria-hidden={exiting || undefined}
+        onTransitionEnd={onTransitionEnd}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="qq-cmdk__titlebar">

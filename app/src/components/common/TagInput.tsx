@@ -57,7 +57,13 @@ export function TagInput({
       {values.length > 0 ? (
         <div className={`qq-chips qq-chips--keywords${chipClass ? ` ${chipClass}` : ''}`} aria-label={listAriaLabel ?? ariaLabel}>
           {values.map((value) => (
-            <span key={value} className={`qq-chip${chipClass ? ` ${chipClass}` : ''}`} data-tag={value}>
+            <span
+              key={value}
+              className={`qq-chip is-bumping${chipClass ? ` ${chipClass}` : ''}`}
+              data-tag={value}
+              data-chip-enter="true"
+              style={{ display: 'inline-flex', transformOrigin: 'center bottom' }}
+            >
               <span className="qq-chip__name" title={value}>
                 {value}
               </span>

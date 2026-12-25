@@ -1,5 +1,13 @@
+import { usePresence } from '../../motion';
 import { useAppStore } from '../../stores/appStore';
 import { Glyph } from '../../themes/qq-2007/icons';
+
+interface BannerSnapshot {
+  tone: 'mock' | 'offline';
+  text: string;
+  connectionError: string | null;
+  previewToggleAllowed: boolean;
+}
 
 /**
  * Slim banner shown when the app is in Mock preview mode or while the live
@@ -15,14 +23,51 @@ export function ConnectionBanner() {
   const setPreviewMode = useAppStore((state) => state.setPreviewMode);
   const bootstrap = useAppStore((state) => state.bootstrap);
 
-  if (providerMode === 'mock') {
+  const isMock = providerMode === 'mock';
+  const isOffline = !isMock && !connected && !offlineBannerDismissed;
+  const open = isMock || isOffline;
+  const snapshot: BannerSnapshot | undefined = open
+    ? isMock
+      ? {
+          tone: 'mock',
+          text: '离线预览',
+          connectionError: null,
+          previewToggleAllowed,
+        }
+      : {
+          tone: 'offline',
+          text: connectionError ?? '核心服务未连接，正在自动重连…',
+          connectionError,
+          previewToggleAllowed,
+        }
+    : undefined;
+
+  const presence = usePresence<BannerSnapshot>(open, { exitMs: 180, value: snapshot });
+  const view = presence.presentValue;
+  if (!presence.mounted || !view) return null;
+  const exiting = presence.phase === 'exiting';
+
+  if (view.tone === 'mock') {
     return (
-      <div className="qq-banner qq-banner--mock qq-banner--compact" role="status" title="离线预览模式（Mock 数据），所有操作仅用于界面演示">
+      <div
+        className="qq-banner qq-banner--mock qq-banner--compact"
+        role="status"
+        title="离线预览模式（Mock 数据），所有操作仅用于界面演示"
+        data-phase={presence.phase}
+        inert={exiting || undefined}
+        aria-hidden={exiting || undefined}
+        onTransitionEnd={presence.onTransitionEnd}
+      >
         <span className="qq-banner__badge">MOCK</span>
-        <span className="qq-banner__text">离线预览</span>
-        {previewToggleAllowed ? (
+        <span className="qq-banner__text">{view.text}</span>
+        {view.previewToggleAllowed ? (
           <div className="qq-banner__actions">
-            <button type="button" className="qq-banner__btn" onClick={() => void setPreviewMode(false)}>
+            <button
+              type="button"
+              className="qq-banner__btn"
+              disabled={exiting}
+              onClick={() => void setPreviewMode(false)}
+            >
               切换实时核心
             </button>
           </div>
@@ -31,27 +76,45 @@ export function ConnectionBanner() {
     );
   }
 
-  if (connected || offlineBannerDismissed) return null;
-
   return (
-    <div className="qq-banner qq-banner--offline" role="alert">
+    <div
+      className="qq-banner qq-banner--offline"
+      role="alert"
+      data-phase={presence.phase}
+      inert={exiting || undefined}
+      aria-hidden={exiting || undefined}
+      onTransitionEnd={presence.onTransitionEnd}
+    >
       <span className="qq-banner__badge">离线</span>
-      <span className="qq-banner__text" title={connectionError ?? undefined}>
-        {connectionError ?? '核心服务未连接，正在自动重连…'}
+      <span className="qq-banner__text" title={view.connectionError ?? undefined}>
+        {view.text}
       </span>
       <div className="qq-banner__actions">
-        {previewToggleAllowed ? (
-          <button type="button" className="qq-banner__btn" onClick={() => void setPreviewMode(true)}>
+        {view.previewToggleAllowed ? (
+          <button
+            type="button"
+            className="qq-banner__btn"
+            disabled={exiting}
+            onClick={() => void setPreviewMode(true)}
+          >
             切回 Mock 预览
           </button>
         ) : null}
-        <button type="button" className="qq-banner__btn" onClick={() => void bootstrap(true)}>
+        <button type="button" className="qq-banner__btn" disabled={exiting} onClick={() => void bootstrap(true)}>
           重试
         </button>
-        <button type="button" className="qq-banner__close" aria-label="关闭离线提示" onClick={dismissOfflineBanner}>
+        <button
+          type="button"
+          className="qq-banner__close"
+          aria-label="关闭离线提示"
+          disabled={exiting}
+          onClick={dismissOfflineBanner}
+        >
           <Glyph name="close" size={10} />
         </button>
       </div>
     </div>
   );
 }
+
+export default ConnectionBanner;
