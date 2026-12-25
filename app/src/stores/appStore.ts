@@ -35,7 +35,7 @@ import type {
   WechatStatus,
 } from '../api/types';
 import { callWindowCommand } from '../utils/windowCommands';
-import { DEFAULT_TASK_FILTER, taskToRestoreInput, type TaskFilter } from '../utils/tasks';
+import { DEFAULT_TASK_FILTER, formatDailyDigestToast, taskToRestoreInput, type TaskFilter } from '../utils/tasks';
 import { buildSyncAlertNotification, notifyDesktop, setDesktopNotifier } from '../utils/notifications';
 import { copyTextToClipboard } from '../utils/clipboard';
 
@@ -1382,11 +1382,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
         const digest = await getActiveProvider().client.getDailyDigest();
         const copied = await copyTextToClipboard(digest.markdown);
         if (!copied) {
-          get().pushToast('warn', '已生成今日待办简报，但系统剪贴板不可用');
+          get().pushToast('warn', '已生成全部待办简报，但系统剪贴板不可用');
           return false;
         }
-        const { overdue, today, upcoming } = digest.counts;
-        get().pushToast('success', `已复制今日待办简报（过期 ${overdue} · 今日 ${today} · 临期 ${upcoming}）`);
+        get().pushToast('success', formatDailyDigestToast(digest.counts));
         return true;
       } catch (error) {
         get().pushToast('error', `复制简报失败：${parseCoreError(error).message}`);

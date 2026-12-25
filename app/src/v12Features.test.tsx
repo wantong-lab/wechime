@@ -687,13 +687,17 @@ describe('v1.2 Daily digest copy', () => {
       expect(digest.markdown).toContain('# 今日待办简报');
       expect(digest.markdown).toContain('整理 12 月报销发票并提交财务');
 
-      fireEvent.click(screen.getByRole('button', { name: '简报' }));
+      const digestButton = screen.getByRole('button', { name: '简报' });
+      expect(digestButton.getAttribute('title')).toBe('复制全部待办简报');
+      fireEvent.click(digestButton);
       await waitFor(() => expect(writes).toHaveLength(1));
       expect(writes[0]).toContain('# 今日待办简报');
       expect(writes[0]).toContain('已过期');
       await waitFor(() =>
         expect(
-          useAppStore.getState().toasts.some((toast) => /已复制今日待办简报（过期 \d+ · 今日 \d+ · 临期 \d+）/.test(toast.text)),
+          useAppStore
+            .getState()
+            .toasts.some((toast) => /已复制全部待办简报 · 待办 \d+（[^）]+）(?: · 今日完成 \d+)?/.test(toast.text)),
         ).toBe(true),
       );
 
@@ -701,7 +705,7 @@ describe('v1.2 Daily digest copy', () => {
       fireEvent.click(screen.getByRole('button', { name: '打开命令面板' }));
       const palette = document.querySelector('#RetroCommandPalette') as HTMLElement;
       expect(palette).toBeTruthy();
-      const option = within(palette).getByRole('option', { name: /复制今日待办简报/ });
+      const option = within(palette).getByRole('option', { name: /复制全部待办简报/ });
       fireEvent.click(option);
       await waitFor(() => expect(writes).toHaveLength(2));
       expect(writes[1]).toContain('# 今日待办简报');

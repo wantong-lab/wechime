@@ -267,6 +267,16 @@ func (s *Service) GetMessages(ctx context.Context, wxid, talker string, q Messag
 	return r.GetMessages(ctx, talker, q)
 }
 
+// HasMessages reports whether talker has at least one message matching q in
+// the resolved account without decoding message payloads.
+func (s *Service) HasMessages(ctx context.Context, wxid, talker string, q MessageQuery) (bool, error) {
+	r, _, err := s.ReaderFor(wxid)
+	if err != nil {
+		return false, err
+	}
+	return r.HasMessages(ctx, talker, q)
+}
+
 // GetMessagesBeforeWatermark reads read-only pre-watermark context messages
 // for a talker in the resolved account.
 func (s *Service) GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]Message, error) {

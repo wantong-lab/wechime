@@ -280,7 +280,7 @@ export function TaskWorkspace({ viewDirection = 'forward' }: TaskWorkspaceProps 
             type="button"
             className="qq-btn qq-btn--ghost qq-btn--sm qq-btn--digest"
             onClick={() => void copyDailyDigest()}
-            title="复制今日待办简报"
+            title="复制全部待办简报"
           >
             <Glyph name="mail" size={13} />
             <span className="qq-action-label-narrow">简报</span>
