@@ -5,6 +5,7 @@ import { MockCoreClient } from './api/mock';
 import { setActiveProvider } from './api/runtime';
 import { setMotionPresenceInstantExit } from './motion';
 import { resetAppStore, useAppStore } from './stores/appStore';
+import baseCssRaw from './styles/base.css?raw';
 import type {
   BuddyPanelProps,
   PillProps,
@@ -16,6 +17,7 @@ import type {
 } from './themes/types';
 import qq2007Theme from './themes/qq-2007/index';
 import motionCssRaw from './themes/qq-2007/motion.css?raw';
+import skinCssRaw from './themes/qq-2007/skin.css?raw';
 import { setWindowDragger } from './utils/windowCommands';
 
 const originalAnimateDescriptor = Object.getOwnPropertyDescriptor(Element.prototype, 'animate');
@@ -797,6 +799,454 @@ describe('motion polish CSS contracts', () => {
         (parseInt(hex.slice(1, 3), 16) + parseInt(hex.slice(3, 5), 16) + parseInt(hex.slice(5, 7), 16)) / 3;
       expect(brightness).toBeGreaterThan(190);
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Browser preview backdrop CSS contracts (Tauri windows stay transparent)
+// ---------------------------------------------------------------------------
+
+interface ParsedCssRule {
+  selector: string;
+  declarations: string;
+}
+
+interface ParsedCssDeclaration {
+  property: string;
+  value: string;
+}
+
+const BACKGROUND_PROPERTIES = new Set(['background', 'background-color', 'background-image']);
+
+function stripCssComments(source: string): string {
+  return source.replace(/\/\*[\s\S]*?\*\//g, '');
+}
+
+/** Parse top-level rules, descending into @media / @keyframes / @supports / @layer blocks. */
+function parseCssRules(source: string): ParsedCssRule[] {
+  const rules: ParsedCssRule[] = [];
+  const text = stripCssComments(source);
+  let index = 0;
+  while (index < text.length) {
+    while (index < text.length && /[\s;]/.test(text[index])) index += 1;
+    if (index >= text.length) break;
+
+    const preludeStart = index;
+    let paren = 0;
+    let bracket = 0;
+    let quote: string | null = null;
+    while (index < text.length) {
+      const ch = text[index];
+      if (quote) {
+        if (ch === '\\') index += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '(') {
+        paren += 1;
+      } else if (ch === ')') {
+        paren = Math.max(0, paren - 1);
+      } else if (ch === '[') {
+        bracket += 1;
+      } else if (ch === ']') {
+        bracket = Math.max(0, bracket - 1);
+      } else if (paren === 0 && bracket === 0 && (ch === '{' || ch === ';')) {
+        break;
+      }
+      index += 1;
+    }
+    if (index >= text.length) break;
+    const prelude = text.slice(preludeStart, index).trim();
+    if (text[index] === ';') {
+      index += 1;
+      continue;
+    }
+
+    const bodyStart = index + 1;
+    let depth = 1;
+    let cursor = bodyStart;
+    quote = null;
+    while (cursor < text.length && depth > 0) {
+      const ch = text[cursor];
+      if (quote) {
+        if (ch === '\\') cursor += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+      }
+      cursor += 1;
+    }
+    const body = text.slice(bodyStart, Math.max(bodyStart, cursor - 1));
+    index = cursor;
+
+    if (prelude.startsWith('@')) {
+      rules.push(...parseCssRules(body));
+      continue;
+    }
+    if (prelude) rules.push({ selector: prelude, declarations: body });
+  }
+  return rules;
+}
+
+/** Split comma-separated selector branches while respecting (), [] and quotes. */
+function splitSelectorBranches(selector: string): string[] {
+  const branches: string[] = [];
+  let paren = 0;
+  let bracket = 0;
+  let quote: string | null = null;
+  let start = 0;
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      paren += 1;
+    } else if (ch === ')') {
+      paren = Math.max(0, paren - 1);
+    } else if (ch === '[') {
+      bracket += 1;
+    } else if (ch === ']') {
+      bracket = Math.max(0, bracket - 1);
+    } else if (ch === ',' && paren === 0 && bracket === 0) {
+      branches.push(selector.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  branches.push(selector.slice(start).trim());
+  return branches.filter((branch) => branch.length > 0);
+}
+
+/** Split a selector branch into compound selectors at top-level combinators. */
+function splitCompounds(selector: string): string[] {
+  const compounds: string[] = [];
+  let paren = 0;
+  let bracket = 0;
+  let quote: string | null = null;
+  let current = '';
+  const flush = () => {
+    if (current) {
+      compounds.push(current);
+      current = '';
+    }
+  };
+  for (let i = 0; i < selector.length; i += 1) {
+    const ch = selector[i];
+    if (quote) {
+      current += ch;
+      if (ch === '\\' && i + 1 < selector.length) {
+        current += selector[i + 1];
+        i += 1;
+      } else if (ch === quote) {
+        quote = null;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === '(') paren += 1;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    if (paren === 0 && bracket === 0 && (/\s/.test(ch) || ch === '>' || ch === '+' || ch === '~')) {
+      flush();
+      continue;
+    }
+    current += ch;
+  }
+  flush();
+  return compounds;
+}
+
+function hasPseudoElement(compound: string): boolean {
+  let paren = 0;
+  let bracket = 0;
+  let quote: string | null = null;
+  for (let i = 0; i < compound.length; i += 1) {
+    const ch = compound[i];
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '(') paren += 1;
+    else if (ch === ')') paren = Math.max(0, paren - 1);
+    else if (ch === '[') bracket += 1;
+    else if (ch === ']') bracket = Math.max(0, bracket - 1);
+    else if (ch === ':' && paren === 0 && bracket === 0) {
+      if (compound[i + 1] === ':') return true;
+      const rest = compound.slice(i + 1).toLowerCase();
+      if (/^(before|after|first-line|first-letter)(?![\w-])/.test(rest)) return true;
+    }
+  }
+  return false;
+}
+
+/** True only when the compound's subject is the standalone `tag` type selector. */
+function compoundTargetsElementType(compound: string, tag: string): boolean {
+  if (hasPseudoElement(compound)) return false;
+  const match = /^([a-zA-Z][a-zA-Z0-9-]*)/.exec(compound);
+  if (!match || match[1].toLowerCase() !== tag.toLowerCase()) return false;
+  const rest = compound.slice(match[0].length);
+  return rest === '' || /^[.#[:]/.test(rest);
+}
+
+function selectorTargetsElementType(selector: string, tag: string): boolean {
+  return splitSelectorBranches(selector).some((branch) => {
+    const compounds = splitCompounds(branch);
+    const subject = compounds[compounds.length - 1];
+    return subject ? compoundTargetsElementType(subject, tag) : false;
+  });
+}
+
+/** Selector targets the HTML `body` element (not `.qq-main-body`, `[data-body]`, `body::before`, ...). */
+function targetsBodyElement(selector: string): boolean {
+  return selectorTargetsElementType(selector, 'body');
+}
+
+function targetsHtmlElement(selector: string): boolean {
+  return selectorTargetsElementType(selector, 'html');
+}
+
+/** Strip balanced `:not(...)` clauses so `:not(.is-browser-preview)` is never a positive match. */
+function stripNotClauses(selector: string): string {
+  let result = '';
+  let cursor = 0;
+  const lower = selector.toLowerCase();
+  while (cursor < selector.length) {
+    const start = lower.indexOf(':not(', cursor);
+    if (start === -1) {
+      result += selector.slice(cursor);
+      break;
+    }
+    result += selector.slice(cursor, start);
+    let depth = 1;
+    let index = start + ':not('.length;
+    let quote: string | null = null;
+    while (index < selector.length && depth > 0) {
+      const ch = selector[index];
+      if (quote) {
+        if (ch === '\\') index += 1;
+        else if (ch === quote) quote = null;
+      } else if (ch === '"' || ch === "'") {
+        quote = ch;
+      } else if (ch === '(') {
+        depth += 1;
+      } else if (ch === ')') {
+        depth -= 1;
+      }
+      index += 1;
+    }
+    cursor = index;
+  }
+  return result;
+}
+
+function hasPositiveBrowserPreview(selector: string): boolean {
+  return /\.is-browser-preview(?![-\w])/.test(stripNotClauses(selector));
+}
+
+function parseDeclarations(body: string): ParsedCssDeclaration[] {
+  const declarations: ParsedCssDeclaration[] = [];
+  let start = 0;
+  let paren = 0;
+  let bracket = 0;
+  let quote: string | null = null;
+  const push = (chunk: string) => {
+    const colon = chunk.indexOf(':');
+    if (colon === -1) return;
+    const property = chunk.slice(0, colon).trim().toLowerCase();
+    const value = chunk.slice(colon + 1).trim();
+    if (property && value) declarations.push({ property, value });
+  };
+  for (let i = 0; i <= body.length; i += 1) {
+    const ch = body[i];
+    if (ch === undefined) {
+      push(body.slice(start));
+      break;
+    }
+    if (quote) {
+      if (ch === '\\') i += 1;
+      else if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+    } else if (ch === '(') {
+      paren += 1;
+    } else if (ch === ')') {
+      paren = Math.max(0, paren - 1);
+    } else if (ch === '[') {
+      bracket += 1;
+    } else if (ch === ']') {
+      bracket = Math.max(0, bracket - 1);
+    } else if (ch === ';' && paren === 0 && bracket === 0) {
+      push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return declarations;
+}
+
+function normalizeCssValue(value: string): string {
+  return value.replace(/!\s*important\s*$/i, '').trim().toLowerCase();
+}
+
+/** True when any background/background-color/background-image declaration is neither `transparent` nor `none`. */
+function setsNonTransparentBackground(declarations: string): boolean {
+  return parseDeclarations(declarations).some(({ property, value }) => {
+    if (!BACKGROUND_PROPERTIES.has(property)) return false;
+    const normalized = normalizeCssValue(value);
+    return normalized !== 'transparent' && normalized !== 'none';
+  });
+}
+
+function declaresTransparentBackground(declarations: string): boolean {
+  return parseDeclarations(declarations).some(
+    ({ property, value }) =>
+      (property === 'background' || property === 'background-color') && normalizeCssValue(value) === 'transparent',
+  );
+}
+
+function backgroundValues(declarations: string): string {
+  return parseDeclarations(declarations)
+    .filter(({ property }) => property === 'background' || property === 'background-image')
+    .map(({ value }) => normalizeCssValue(value))
+    .join(' ');
+}
+
+function hasAttributeValue(selector: string, attribute: string, value: string): boolean {
+  return new RegExp(`\\[\\s*${attribute}\\s*=\\s*(?:'${value}'|"${value}"|${value})\\s*\\]`, 'i').test(selector);
+}
+
+function hasPreviewBodyBackdrop(rules: ParsedCssRule[], options: { window: string; scheme?: string }): boolean {
+  return rules.some((rule) => {
+    if (!setsNonTransparentBackground(rule.declarations)) return false;
+    if (!backgroundValues(rule.declarations).includes('radial-gradient(')) return false;
+    return splitSelectorBranches(rule.selector).some((branch) => {
+      if (!targetsBodyElement(branch)) return false;
+      if (!hasPositiveBrowserPreview(branch)) return false;
+      if (!hasAttributeValue(branch, 'data-window', options.window)) return false;
+      if (options.scheme && !hasAttributeValue(branch, 'data-effective-scheme', options.scheme)) return false;
+      return true;
+    });
+  });
+}
+
+function findUnscopedBodyBackdrops(source: string): string[] {
+  const offenders: string[] = [];
+  for (const rule of parseCssRules(source)) {
+    if (!setsNonTransparentBackground(rule.declarations)) continue;
+    for (const branch of splitSelectorBranches(rule.selector)) {
+      if (targetsBodyElement(branch) && !hasPositiveBrowserPreview(branch)) {
+        offenders.push(branch);
+      }
+    }
+  }
+  return offenders;
+}
+
+describe('browser preview backdrop CSS contracts', () => {
+  const motionRules = parseCssRules(motionCssRaw);
+  const skinRules = parseCssRules(skinCssRaw);
+  const baseRules = parseCssRules(baseCssRaw);
+
+  it('targets body/html only as standalone type selectors and requires positive preview scoping', () => {
+    expect(targetsBodyElement('html.is-browser-preview body')).toBe(true);
+    expect(targetsBodyElement(":root[data-theme='qq-2007'][data-window='main'] body")).toBe(true);
+    expect(targetsBodyElement(':is(.qq-a, .qq-b) > body:hover')).toBe(true);
+    expect(targetsBodyElement('.qq-main-body')).toBe(false);
+    expect(targetsBodyElement('.qq-dialog__body')).toBe(false);
+    expect(targetsBodyElement('.qq-pill-page-body')).toBe(false);
+    expect(targetsBodyElement('.qq-body__inner')).toBe(false);
+    expect(targetsBodyElement('[data-body]')).toBe(false);
+    expect(targetsBodyElement('body::before')).toBe(false);
+    expect(targetsBodyElement('body > .qq-child')).toBe(false);
+    expect(targetsHtmlElement('html.is-browser-preview')).toBe(true);
+    expect(targetsHtmlElement('#root')).toBe(false);
+
+    expect(hasPositiveBrowserPreview("html.is-browser-preview[data-window='main'] body")).toBe(true);
+    expect(hasPositiveBrowserPreview(':root.is-browser-preview body')).toBe(true);
+    expect(hasPositiveBrowserPreview('html:not(.is-browser-preview) body')).toBe(false);
+    expect(hasPositiveBrowserPreview(":root:not(.is-browser-preview[data-window='main']) body")).toBe(false);
+    expect(hasPositiveBrowserPreview(':root:not(:is(.is-browser-preview, .x)) body')).toBe(false);
+
+    expect(setsNonTransparentBackground('background: transparent;')).toBe(false);
+    expect(setsNonTransparentBackground('background-color: transparent !important;')).toBe(false);
+    expect(setsNonTransparentBackground('background-image: none;')).toBe(false);
+    expect(setsNonTransparentBackground('background: none;')).toBe(false);
+    expect(setsNonTransparentBackground('background-color: #ffffff !important;')).toBe(true);
+    expect(
+      setsNonTransparentBackground('background: radial-gradient(circle at 20% 15%, #1c2e45 0%, #0a1320 100%);'),
+    ).toBe(true);
+
+    const unscopedRule =
+      ":root[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='pill'] body {\n" +
+      '  background: radial-gradient(circle at 25% 18%, #1b2c42 0%, #080e17 100%);\n' +
+      '}';
+    const sample = [
+      '@media (max-width: 720px) { .qq-a, .qq-b { background: transparent; } }',
+      '/* comment with body { background: #000; } */',
+      unscopedRule,
+      '.qq-main-body { background: #090e15; }',
+    ].join('\n');
+    const unscopedSelector = ":root[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='pill'] body";
+    expect(findUnscopedBodyBackdrops(sample)).toEqual([unscopedSelector]);
+    expect(
+      findUnscopedBodyBackdrops(sample.replace(unscopedSelector, unscopedSelector.replace(' body', '.is-browser-preview body'))),
+    ).toEqual([]);
+  });
+
+  it('keeps every non-transparent body backdrop in motion.css and skin.css scoped to positive .is-browser-preview', () => {
+    const offenders = [
+      ...findUnscopedBodyBackdrops(motionCssRaw).map((selector) => `motion.css: ${selector}`),
+      ...findUnscopedBodyBackdrops(skinCssRaw).map((selector) => `skin.css: ${selector}`),
+    ];
+    expect(offenders).toEqual([]);
+    expect(motionRules.length).toBeGreaterThan(0);
+    expect(skinRules.length).toBeGreaterThan(0);
+  });
+
+  it('preserves dark preview backdrop rules for main/float/pill in motion.css and light preview rules in skin.css', () => {
+    for (const route of ['main', 'float', 'pill'] as const) {
+      expect(hasPreviewBodyBackdrop(motionRules, { window: route, scheme: 'dark' })).toBe(true);
+      expect(hasPreviewBodyBackdrop(motionRules, { window: route, scheme: 'light' })).toBe(false);
+      expect(hasPreviewBodyBackdrop(skinRules, { window: route })).toBe(true);
+    }
+  });
+
+  it('declares explicit transparent backgrounds on html and body in base.css', () => {
+    const transparentTargets = new Set<string>();
+    const offending: string[] = [];
+    for (const rule of baseRules) {
+      for (const branch of splitSelectorBranches(rule.selector)) {
+        for (const [tag, matcher] of [
+          ['html', targetsHtmlElement],
+          ['body', targetsBodyElement],
+        ] as const) {
+          if (!matcher(branch)) continue;
+          if (declaresTransparentBackground(rule.declarations)) transparentTargets.add(tag);
+          if (setsNonTransparentBackground(rule.declarations)) offending.push(`${tag}: ${branch}`);
+        }
+      }
+    }
+    expect(offending).toEqual([]);
+    expect(Array.from(transparentTargets).sort()).toEqual(['body', 'html']);
   });
 });
 

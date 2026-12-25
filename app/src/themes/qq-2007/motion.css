@@ -2667,12 +2667,12 @@ details.qq-key-details[open] > :not(summary) {
   background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.08), transparent);
 }
 
-/* Dark browser preview frame backdrop */
-:root[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='main'] body {
+/* Dark browser preview frame backdrop (never paint behind transparent Tauri windows) */
+:root.is-browser-preview[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='main'] body {
   background: radial-gradient(circle at 20% 15%, #1c2e45 0%, #122034 38%, #0a1320 100%);
 }
-:root[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='float'] body,
-:root[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='pill'] body {
+:root.is-browser-preview[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='float'] body,
+:root.is-browser-preview[data-theme='qq-2007'][data-effective-scheme='dark'][data-window='pill'] body {
   background: radial-gradient(circle at 25% 18%, #1b2c42 0%, #101c2c 48%, #080e17 100%);
 }
 
