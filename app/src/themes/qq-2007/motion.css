@@ -1164,7 +1164,7 @@ details.qq-key-details[open] > :not(summary) {
   color: var(--qq-dark-ink-faint) !important;
 }
 :root[data-theme='qq-2007']:not([data-color-scheme='light']) .qq-task-card__del {
-  color: #8298b4 !important;
+  color: #c5d6ea !important;
 }
 :root[data-theme='qq-2007']:not([data-color-scheme='light']) .qq-task-card__del:hover:not(:disabled) {
   background: #3a1a21;
@@ -2127,7 +2127,7 @@ details.qq-key-details[open] > :not(summary) {
   background: #223a57;
 }
 :root[data-theme='qq-2007']:not([data-color-scheme='light']) .qq-fb-task__del {
-  color: #8298b4 !important;
+  color: #c5d6ea !important;
 }
 :root[data-theme='qq-2007']:not([data-color-scheme='light']) .qq-fb-task__del:hover:not(:disabled) {
   background: #3a1a21;
@@ -3177,7 +3177,7 @@ details.qq-key-details[open] > :not(summary) {
   color: var(--qq-dark-ink-faint) !important;
 }
 :root[data-theme='qq-2007'][data-color-scheme='dark'] .qq-task-card__del {
-  color: #8298b4 !important;
+  color: #c5d6ea !important;
 }
 :root[data-theme='qq-2007'][data-color-scheme='dark'] .qq-task-card__del:hover:not(:disabled) {
   background: #3a1a21;
@@ -4140,7 +4140,7 @@ details.qq-key-details[open] > :not(summary) {
   background: #223a57;
 }
 :root[data-theme='qq-2007'][data-color-scheme='dark'] .qq-fb-task__del {
-  color: #8298b4 !important;
+  color: #c5d6ea !important;
 }
 :root[data-theme='qq-2007'][data-color-scheme='dark'] .qq-fb-task__del:hover:not(:disabled) {
   background: #3a1a21;
@@ -4881,6 +4881,12 @@ details.qq-key-details[open] > :not(summary) {
 
   .qq-composer__deadline {
     min-width: 0;
+  }
+
+  .qq-composer__input {
+    min-height: 52px;
+    line-height: 1.45;
+    padding: 6px 8px;
   }
 
   .qq-composer__submit {

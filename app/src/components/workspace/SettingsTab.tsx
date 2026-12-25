@@ -520,8 +520,12 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
       : 'sk-…';
 
   const showFooter = dirty || Boolean(formError) || savingConfig;
-  const footerPresence = usePresence(showFooter, { exitMs: 180 });
+  const footerPresence = usePresence(showFooter, {
+    exitMs: 180,
+    value: { formError, dirty, hasConfig: Boolean(config) },
+  });
   const footerExiting = footerPresence.phase === 'exiting';
+  const footerView = footerPresence.presentValue ?? { formError, dirty, hasConfig: Boolean(config) };
 
   return (
     <section
@@ -1585,20 +1589,20 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
         onTransitionEnd={footerPresence.onTransitionEnd}
       >
         <div className="qq-settings__footer-status">
-          {formError ? (
+          {footerView.formError ? (
             <p className="qq-form-error qq-settings__footer-error" role="alert">
-              {formError}
+              {footerView.formError}
             </p>
-          ) : dirty ? (
+          ) : footerView.dirty ? (
             <strong className="qq-dirty-flag">● 有未保存的修改</strong>
           ) : (
             <span className="qq-form-hint qq-form-hint--inline">
-              {config ? '当前配置已同步' : '配置尚未加载'}
+              {footerView.hasConfig ? '当前配置已同步' : '配置尚未加载'}
             </span>
           )}
         </div>
         <div className="qq-card__actions-right">
-          {dirty && config ? (
+          {footerView.dirty && footerView.hasConfig ? (
             <button type="button" className="qq-btn qq-btn--ghost" disabled={footerExiting} onClick={handleReset}>
               还原修改
             </button>
@@ -1606,7 +1610,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
           <button
             type="button"
             className="qq-btn qq-btn--primary"
-            disabled={savingConfig || !dirty || footerExiting}
+            disabled={savingConfig || !footerView.dirty || footerExiting}
             onClick={() => void handleSaveConfig()}
           >
             <Glyph name="check" size={13} />
