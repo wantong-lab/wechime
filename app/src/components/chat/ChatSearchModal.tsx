@@ -7,8 +7,10 @@ import {
   type KeyboardEvent,
   type MouseEvent,
   type ReactNode,
+  type TransitionEvent,
 } from 'react';
 import { parseCoreError } from '../../api/client';
+import { useTopLayerEscape, type PresencePhase } from '../../motion';
 import { getActiveProvider } from '../../api/runtime';
 import type {
   ChatSearchParams,
@@ -132,10 +134,21 @@ type SearchState =
  * transcripts and opens a task-style context transcript anchored at a result.
  * Strictly read-only — zero reply/send controls and zero links.
  */
-export function ChatSearchModal() {
+export interface ChatSearchModalProps {
+  /** Optional presence phase supplied by the parent presence owner. */
+  phase?: PresencePhase;
+  /** True while the modal is playing its exit transition. */
+  exiting?: boolean;
+  onTransitionEnd?: (event: TransitionEvent<HTMLElement>) => void;
+}
+
+export function ChatSearchModal({ phase, exiting: exitingProp, onTransitionEnd }: ChatSearchModalProps = {}) {
   const open = useAppStore((state) => state.chatSearchOpen);
   const closeChatSearch = useAppStore((state) => state.closeChatSearch);
   const openChatHistory = useAppStore((state) => state.openChatHistory);
+
+  const exiting = exitingProp ?? phase === 'exiting';
+  const active = open && !exiting;
 
   const [keyword, setKeyword] = useState('');
   const [talkerInput, setTalkerInput] = useState('');
@@ -146,33 +159,73 @@ export function ChatSearchModal() {
   const keywordComposingRef = useRef(false);
   const talkerComposingRef = useRef(false);
   const keywordInputRef = useRef<HTMLInputElement | null>(null);
+  const rootRef = useRef<HTMLDivElement | null>(null);
+
+  // Closing must invalidate in-flight searches synchronously, before any late
+  // promise continuation can mutate closed or reopened state.
+  const previousActiveRef = useRef(active);
+  if (previousActiveRef.current && !active) requestSeqRef.current += 1;
+  previousActiveRef.current = active;
+
+  // Restore focus to the opener as soon as the modal begins exiting.
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  const wasActiveRef = useRef(false);
+  if (active && !wasActiveRef.current) {
+    returnFocusRef.current =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
+        ? document.activeElement
+        : null;
+  }
+  wasActiveRef.current = active;
+
+  const restoreFocus = (): void => {
+    const previous = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (!previous || !previous.isConnected || typeof previous.focus !== 'function') return;
+    const root = rootRef.current;
+    const current = typeof document !== 'undefined' ? document.activeElement : null;
+    const focusInside = Boolean(root && current && root.contains(current));
+    const focusOnBody = !current || current === document.body || current === document.documentElement;
+    // Never steal focus when an opened dialog (e.g. context history) already took over.
+    if (!focusInside && !focusOnBody) return;
+    try {
+      previous.focus();
+    } catch {
+      // non-layout test environments may not implement focus cleanly
+    }
+  };
 
   useEffect(() => {
-    if (open) keywordInputRef.current?.focus();
-  }, [open]);
+    if (active) keywordInputRef.current?.focus();
+  }, [active]);
 
   useEffect(() => {
-    return () => {
+    if (!active) restoreFocus();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active]);
+
+  useEffect(() => {
+    // Invalidate any in-flight search when closing or exiting so late results
+    // never mutate closed or reopened state.
+    if (!active) requestSeqRef.current += 1;
+  }, [active]);
+
+  useEffect(
+    () => () => {
       // Invalidate any in-flight search when the modal unmounts.
       requestSeqRef.current += 1;
-    };
-  }, []);
+      restoreFocus();
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
 
-  useEffect(() => {
-    if (!open) return;
-    const onKey = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape') return;
-      // Never steal Escape while an IME candidate window is active.
-      if (event.isComposing || event.keyCode === 229) return;
-      if (keywordComposingRef.current || talkerComposingRef.current) return;
-      event.preventDefault();
-      closeChatSearch();
-    };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
-  }, [open, closeChatSearch]);
+  // Top-layer Escape with the triple IME guard; disabled while exiting so the
+  // layer underneath becomes reachable immediately.
+  useTopLayerEscape(active, closeChatSearch, () => keywordComposingRef.current || talkerComposingRef.current);
 
   const runSearch = useCallback(async (targetRange: ChatSearchRange = range): Promise<void> => {
+    if (!open || exiting) return;
     requestSeqRef.current += 1;
     const requestId = requestSeqRef.current;
     const q = keyword.trim();
@@ -191,7 +244,7 @@ export function ChatSearchModal() {
       if (requestSeqRef.current !== requestId) return;
       setState({ status: 'error', message: parseCoreError(error).message });
     }
-  }, [keyword, talkerInput, range]);
+  }, [keyword, talkerInput, range, open, exiting]);
 
   const handleRangeChange = (next: ChatSearchRange): void => {
     setRange(next);
@@ -199,7 +252,7 @@ export function ChatSearchModal() {
   };
 
   const handleKeywordKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (keywordComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (!active || keywordComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       void runSearch();
@@ -207,7 +260,7 @@ export function ChatSearchModal() {
   };
 
   const handleTalkerKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (talkerComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
+    if (!active || talkerComposingRef.current || event.nativeEvent.isComposing || event.keyCode === 229) return;
     if (event.key === 'Enter') {
       event.preventDefault();
       void runSearch();
@@ -224,21 +277,34 @@ export function ChatSearchModal() {
     openChatHistory(target);
   };
 
-  if (!open) return null;
+  if (!open && !exiting) return null;
 
   const loading = state.status === 'loading';
 
   const closeOnBackdrop = (event: MouseEvent<HTMLDivElement>): void => {
+    if (exiting) return;
     if (event.target === event.currentTarget) closeChatSearch();
   };
 
   return (
-    <div className="qq-chatsearch-backdrop" onMouseDown={closeOnBackdrop}>
+    <div
+      ref={rootRef}
+      className="qq-chatsearch-backdrop"
+      data-phase={phase}
+      inert={exiting || undefined}
+      aria-hidden={exiting || undefined}
+      onTransitionEnd={onTransitionEnd}
+      onMouseDown={closeOnBackdrop}
+    >
       <div
         className="qq-chatsearch-modal"
+        data-phase={phase}
         role="dialog"
         aria-modal="true"
         aria-label="查聊天"
+        inert={exiting || undefined}
+        aria-hidden={exiting || undefined}
+        onTransitionEnd={onTransitionEnd}
         onMouseDown={(event) => event.stopPropagation()}
       >
         <header className="qq-chatsearch__titlebar">
@@ -251,6 +317,7 @@ export function ChatSearchModal() {
             className="qq-context-modal__close"
             aria-label="关闭查聊天窗口"
             title="关闭 (Esc)"
+            disabled={exiting}
             onClick={closeChatSearch}
           >
             <Glyph name="close" size={11} />
@@ -346,9 +413,14 @@ export function ChatSearchModal() {
           ) : null}
 
           {state.status === 'loading' ? (
-            <div className="qq-chatsearch-state" role="status" aria-live="polite">
+            <div className="qq-chatsearch-state qq-chatsearch-state--loading" role="status" aria-live="polite">
               <Glyph name="sync" size={22} className="qq-spin" />
               <p className="qq-chatsearch-state__title">正在检索聊天记录…</p>
+              <div className="qq-chatsearch-skeleton" aria-hidden="true">
+                <div className="qq-skeleton" style={{ height: 14, width: '82%' }} />
+                <div className="qq-skeleton" style={{ height: 14, width: '64%' }} />
+                <div className="qq-skeleton" style={{ height: 14, width: '74%' }} />
+              </div>
             </div>
           ) : null}
 
@@ -465,7 +537,7 @@ export function ChatSearchModal() {
         </div>
 
         <footer className="qq-chatsearch__foot">
-          <button type="button" className="qq-btn qq-btn--sm" onClick={closeChatSearch}>
+          <button type="button" className="qq-btn qq-btn--sm" disabled={exiting} onClick={closeChatSearch}>
             关闭
           </button>
         </footer>

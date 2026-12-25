@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { Collapsible, usePresence, useSlidingIndicator } from '../../motion';
 import {
   normalizeMentionOnlySessions,
   normalizeSelfAliases,
@@ -100,9 +101,16 @@ function sameList(a: readonly string[], b: readonly string[]): boolean {
   return a.length === b.length && a.every((value, index) => value === b[index]);
 }
 
+export interface SettingsTabProps {
+  /** Direction of the view-switch cross-glide (`forward` when entering, `back` when returning). */
+  viewDirection?: 'forward' | 'back';
+}
+
 /** Settings & Sync tab: macOS read-only DB panel, AI backend, sync policy, runs log. */
-export function SettingsTab() {
+export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}) {
   const now = useClock(30_000);
+  const viewPresence = usePresence(true, { exitMs: 180 });
+  const tabsRef = useRef<HTMLElement | null>(null);
   const settingsSection = useAppStore((state) => state.settingsSection);
   const setSettingsSection = useAppStore((state) => state.setSettingsSection);
   const config = useAppStore((state) => state.config);
@@ -142,6 +150,8 @@ export function SettingsTab() {
   const pushToast = useAppStore((state) => state.pushToast);
   const refreshWechatSessions = useAppStore((state) => state.refreshWechatSessions);
   const sendTestNotification = useAppStore((state) => state.sendTestNotification);
+
+  const tabIndicator = useSlidingIndicator<HTMLSpanElement>(tabsRef, settingsSection);
 
   // Form state mirrors the saved config; API key input stays local-only and is cleared after save.
   const [enabled, setEnabled] = useState(true);
@@ -510,9 +520,18 @@ export function SettingsTab() {
       : 'sk-…';
 
   const showFooter = dirty || Boolean(formError) || savingConfig;
+  const footerPresence = usePresence(showFooter, { exitMs: 180 });
+  const footerExiting = footerPresence.phase === 'exiting';
 
   return (
-    <section className="qq-settings" aria-label="系统设置">
+    <section
+      className="qq-settings"
+      aria-label="系统设置"
+      data-phase={viewPresence.phase}
+      data-view-active="true"
+      data-view-direction={viewDirection}
+      onTransitionEnd={viewPresence.onTransitionEnd}
+    >
       <header className="qq-paper__subhead">
         <div className="qq-paper__title-wrap">
           <span className="qq-paper__title-icon" aria-hidden="true">
@@ -528,7 +547,7 @@ export function SettingsTab() {
         </div>
       </header>
 
-      <nav className="qq-settings__tabs" role="tablist" aria-label="设置分类">
+      <nav className="qq-settings__tabs" role="tablist" aria-label="设置分类" ref={tabsRef}>
         {SETTINGS_SECTIONS.map((tab) => {
           const active = settingsSection === tab.id;
           return (
@@ -546,6 +565,12 @@ export function SettingsTab() {
             </button>
           );
         })}
+        <span
+          className="qq-slide-indicator"
+          style={tabIndicator.style}
+          data-ready={tabIndicator.ready ? 'true' : 'false'}
+          aria-hidden="true"
+        />
       </nav>
 
       <div className="qq-settings__scroll">
@@ -1018,7 +1043,7 @@ export function SettingsTab() {
                   </label>
                 </div>
               </div>
-              {visionEnabled ? (
+              <Collapsible open={visionEnabled}>
                 <div className="qq-form-grid qq-media-box__grid">
                   <div className="qq-field">
                     <label htmlFor="llm-vision-model">独立识图模型</label>
@@ -1061,7 +1086,7 @@ export function SettingsTab() {
                     />
                   </div>
                 </div>
-              ) : null}
+              </Collapsible>
             </div>
           </div>
         </section>
@@ -1438,7 +1463,11 @@ export function SettingsTab() {
                 <Glyph name="sync" size={14} className="qq-spin" />
                 <span className="qq-sync-strip__text">{syncProgress?.message ?? '正在同步…'}</span>
                 <span className="qq-sync-strip__track">
-                  <span className="qq-sync-strip__fill" style={{ width: `${Math.max(4, syncProgress?.percent ?? 4)}%` }} />
+                  <span
+                    className="qq-sync-strip__fill"
+                    data-scale-fill="true"
+                    style={{ transform: `scaleX(${Math.max(4, syncProgress?.percent ?? 4) / 100})` }}
+                  />
                 </span>
                 <span className="qq-sync-strip__percent">{syncProgress?.percent ?? 0}%</span>
               </div>
@@ -1546,8 +1575,15 @@ export function SettingsTab() {
         ) : null}
       </div>
 
-      {showFooter ? (
-      <footer className="qq-settings__footer" aria-label="配置保存操作栏">
+      {footerPresence.mounted ? (
+      <footer
+        className="qq-settings__footer"
+        aria-label="配置保存操作栏"
+        data-phase={footerPresence.phase}
+        inert={footerExiting || undefined}
+        aria-hidden={footerExiting || undefined}
+        onTransitionEnd={footerPresence.onTransitionEnd}
+      >
         <div className="qq-settings__footer-status">
           {formError ? (
             <p className="qq-form-error qq-settings__footer-error" role="alert">
@@ -1563,11 +1599,16 @@ export function SettingsTab() {
         </div>
         <div className="qq-card__actions-right">
           {dirty && config ? (
-            <button type="button" className="qq-btn qq-btn--ghost" onClick={handleReset}>
+            <button type="button" className="qq-btn qq-btn--ghost" disabled={footerExiting} onClick={handleReset}>
               还原修改
             </button>
           ) : null}
-          <button type="button" className="qq-btn qq-btn--primary" disabled={savingConfig || !dirty} onClick={() => void handleSaveConfig()}>
+          <button
+            type="button"
+            className="qq-btn qq-btn--primary"
+            disabled={savingConfig || !dirty || footerExiting}
+            onClick={() => void handleSaveConfig()}
+          >
             <Glyph name="check" size={13} />
             <span>{savingConfig ? '保存中…' : '保存配置'}</span>
           </button>
