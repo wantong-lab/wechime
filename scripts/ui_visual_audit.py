@@ -1,9 +1,13 @@
 #!/usr/bin/env python3
 """Automated UI delivery & visual layout regression audit for wx-todo-studio.
 
-Serves the built frontend (`app/dist`) via `pnpm preview`, captures all 7 core
-windows/states with Playwright Chromium at 2x DPI, and fails non-zero on any:
+Serves the built frontend (`app/dist`) via `pnpm preview`, captures all 10
+required windows/states with Playwright Chromium at 2x DPI, and fails non-zero
+on any:
 - console error or uncaught pageerror
+- missing expected view button / tab / modal element (never silently skipped)
+- fewer or more than the 10 required views
+- a narrow viewport that failed to navigate back to the task workspace
 - horizontal document/body overflow
 - clipped button text or offscreen interactive control
 
@@ -26,6 +30,19 @@ from pathlib import Path
 
 ROOT_DIR = Path(__file__).resolve().parent.parent
 APP_DIR = ROOT_DIR / "app"
+
+EXPECTED_VIEWS = [
+    "01_main_todos",
+    "02_main_narrow",
+    "03_main_cmdk",
+    "04_main_context",
+    "05a_settings_wechat",
+    "05b_settings_ai",
+    "05c_settings_sync",
+    "05d_settings_system",
+    "06_float",
+    "07_pill",
+]
 
 
 def _free_port() -> int:
@@ -76,6 +93,9 @@ def _audit_dom(page, label: str) -> dict:
             bodyOverflow,
             clippedButtons: clippedButtons.slice(0, 12),
             offscreen: offscreen.slice(0, 12),
+            taskCards: document.querySelectorAll('.qq-task-card').length,
+            hasTaskWorkspace: Boolean(document.querySelector('.qq-paper')),
+            hasSettings: Boolean(document.querySelector('.qq-settings')),
           };
         }""",
         label,
@@ -110,7 +130,7 @@ def main() -> int:
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
     )
-    report: dict = {"console_errors": [], "page_errors": [], "views": [], "out_dir": str(out_dir)}
+    report: dict = {"console_errors": [], "page_errors": [], "views": [], "missing": [], "out_dir": str(out_dir)}
     try:
         deadline = time.time() + 10.0
         while time.time() < deadline:
@@ -138,70 +158,113 @@ def main() -> int:
                 page.wait_for_timeout(400)
                 return page
 
+            def require_click(page, selector: str, desc: str) -> bool:
+                locator = page.locator(selector).first
+                try:
+                    locator.wait_for(state="visible", timeout=4000)
+                    locator.click()
+                    return True
+                except Exception:
+                    report["missing"].append(f"{desc} ({selector})")
+                    return False
+
+            def wait_detached(page, selector: str, desc: str) -> None:
+                try:
+                    page.wait_for_selector(selector, state="hidden", timeout=3500)
+                except Exception:
+                    report["missing"].append(f"{desc} did not close ({selector})")
+
             p1 = open_view("#/main", 1160, 740)
+            try:
+                p1.wait_for_selector(".qq-task-card", timeout=5000)
+            except Exception:
+                report["missing"].append("01_main_todos task cards")
             p1.screenshot(path=str(out_dir / "01_main_todos.png"))
             report["views"].append(_audit_dom(p1, "01_main_todos"))
 
             p1.keyboard.press("Control+k")
+            try:
+                p1.wait_for_selector(".qq-cmdk", timeout=3000)
+            except Exception:
+                report["missing"].append("03_main_cmdk dialog")
             p1.wait_for_timeout(250)
             p1.screenshot(path=str(out_dir / "03_main_cmdk.png"))
             report["views"].append(_audit_dom(p1, "03_main_cmdk"))
             p1.keyboard.press("Escape")
-            p1.wait_for_timeout(200)
+            wait_detached(p1, ".qq-cmdk", "03_main_cmdk")
 
-            ctx_btn = p1.locator("button:has-text('查看原话')").first
-            if ctx_btn.count() > 0:
-                ctx_btn.click()
+            if require_click(p1, "button:has-text('查看原话')", "04_main_context trigger"):
+                try:
+                    p1.wait_for_selector(".qq-context-modal", timeout=4000)
+                except Exception:
+                    report["missing"].append("04_main_context modal")
                 p1.wait_for_timeout(350)
                 p1.screenshot(path=str(out_dir / "04_main_context.png"))
                 report["views"].append(_audit_dom(p1, "04_main_context"))
                 p1.keyboard.press("Escape")
-                p1.wait_for_timeout(200)
+                wait_detached(p1, ".qq-context-modal", "04_main_context")
 
-            sync_set_btn = p1.locator(".qq-toolbar__item[data-action='sync-settings']").first
-            if sync_set_btn.count() > 0:
-                sync_set_btn.click()
+            if require_click(p1, ".qq-toolbar__item[data-action='sync-settings']", "05a_settings_wechat button"):
+                try:
+                    p1.wait_for_selector(".qq-settings", timeout=4000)
+                except Exception:
+                    report["missing"].append("05a_settings_wechat settings view")
                 p1.wait_for_timeout(300)
                 p1.screenshot(path=str(out_dir / "05a_settings_wechat.png"))
                 report["views"].append(_audit_dom(p1, "05a_settings_wechat"))
 
-            ai_set_btn = p1.locator(".qq-toolbar__item[data-action='ai-settings']").first
-            if ai_set_btn.count() > 0:
-                ai_set_btn.click()
+            if require_click(p1, ".qq-toolbar__item[data-action='ai-settings']", "05b_settings_ai button"):
                 p1.wait_for_timeout(300)
                 p1.screenshot(path=str(out_dir / "05b_settings_ai.png"))
                 report["views"].append(_audit_dom(p1, "05b_settings_ai"))
 
-            sync_tab_btn = p1.locator("[data-settings-tab='sync']").first
-            if sync_tab_btn.count() > 0:
-                sync_tab_btn.click()
+            if require_click(p1, "[data-settings-tab='sync']", "05c_settings_sync tab"):
                 p1.wait_for_timeout(300)
                 p1.screenshot(path=str(out_dir / "05c_settings_sync.png"))
                 report["views"].append(_audit_dom(p1, "05c_settings_sync"))
 
-            sys_tab_btn = p1.locator("[data-settings-tab='system']").first
-            if sys_tab_btn.count() > 0:
-                sys_tab_btn.click()
+            if require_click(p1, "[data-settings-tab='system']", "05d_settings_system tab"):
                 p1.wait_for_timeout(300)
                 p1.screenshot(path=str(out_dir / "05d_settings_system.png"))
                 report["views"].append(_audit_dom(p1, "05d_settings_system"))
 
-            todo_btn = p1.locator("button:has-text('日常待办'), button:has-text('全部待办')").first
-            if todo_btn.count() > 0:
-                todo_btn.click()
-                p1.wait_for_timeout(200)
+            # Navigate back to the task workspace (never silently screenshot Settings).
+            if require_click(p1, ".qq-toolbar__item[data-action='tasks']", "02_main_narrow tasks toolbar button"):
+                try:
+                    p1.wait_for_selector(".qq-paper", timeout=4000)
+                except Exception:
+                    report["missing"].append("02_main_narrow task workspace")
+            if require_click(p1, "[data-quickview='all']", "02_main_narrow all-tasks quick view"):
+                p1.wait_for_timeout(150)
+            try:
+                p1.wait_for_selector(".qq-task-card", timeout=4000)
+            except Exception:
+                report["missing"].append("02_main_narrow task cards")
             p1.set_viewport_size({"width": 980, "height": 640})
             p1.wait_for_timeout(300)
             p1.screenshot(path=str(out_dir / "02_main_narrow.png"))
-            report["views"].append(_audit_dom(p1, "02_main_narrow"))
+            narrow = _audit_dom(p1, "02_main_narrow")
+            report["views"].append(narrow)
+            if narrow.get("taskCards", 0) <= 0:
+                report["missing"].append("02_main_narrow rendered zero .qq-task-card")
+            if narrow.get("hasSettings"):
+                report["missing"].append("02_main_narrow unexpectedly rendered settings")
             p1.close()
 
             p2 = open_view("#/float", 380, 600)
+            try:
+                p2.wait_for_selector(".qq-fb-task", timeout=5000)
+            except Exception:
+                report["missing"].append("06_float task list")
             p2.screenshot(path=str(out_dir / "06_float.png"))
             report["views"].append(_audit_dom(p2, "06_float"))
             p2.close()
 
             p3 = open_view("#/pill", 148, 42)
+            try:
+                p3.wait_for_selector(".qq-pill", timeout=5000)
+            except Exception:
+                report["missing"].append("07_pill capsule")
             p3.screenshot(path=str(out_dir / "07_pill.png"))
             report["views"].append(_audit_dom(p3, "07_pill"))
             p3.close()
@@ -219,6 +282,35 @@ def main() -> int:
         failures.append(f"console_errors={len(report['console_errors'])}")
     if report["page_errors"]:
         failures.append(f"page_errors={len(report['page_errors'])}")
+    if report["missing"]:
+        failures.append("missing=" + ",".join(report["missing"]))
+
+    labels = [v["label"] for v in report["views"]]
+    if len(report["views"]) != len(EXPECTED_VIEWS):
+        failures.append(f"expected {len(EXPECTED_VIEWS)} views, got {len(report['views'])}")
+    missing_views = [label for label in EXPECTED_VIEWS if label not in labels]
+    if missing_views:
+        failures.append("missing_views=" + ",".join(missing_views))
+
+    v01 = next((v for v in report["views"] if v["label"] == "01_main_todos"), None)
+    v02 = next((v for v in report["views"] if v["label"] == "02_main_narrow"), None)
+    if v01 is not None and v02 is not None:
+        if v01["viewport"] == v02["viewport"]:
+            failures.append(f"01/02 viewport did not change ({v01['viewport']})")
+        if v01["viewport"] != {"w": 1160, "h": 740}:
+            failures.append(f"01_main_todos viewport mismatch: {v01['viewport']}")
+        if v02["viewport"] != {"w": 980, "h": 640}:
+            failures.append(f"02_main_narrow viewport mismatch: {v02['viewport']}")
+        for v in (v01, v02):
+            if not v.get("hasTaskWorkspace"):
+                failures.append(f"{v['label']}: missing .qq-paper task workspace")
+            if v.get("hasSettings"):
+                failures.append(f"{v['label']}: rendered .qq-settings instead of task workspace")
+            if v.get("taskCards", 0) <= 0:
+                failures.append(f"{v['label']}: .qq-task-card count is 0")
+    else:
+        failures.append("01_main_todos or 02_main_narrow view missing")
+
     for v in report["views"]:
         if v["docOverflow"] > 0 or v["bodyOverflow"] > 0:
             failures.append(f"{v['label']}: overflow doc={v['docOverflow']} body={v['bodyOverflow']}")

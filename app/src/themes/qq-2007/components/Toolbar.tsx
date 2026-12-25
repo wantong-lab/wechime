@@ -68,7 +68,11 @@ export function QQ2007Toolbar({ actions, onAction, syncing, progressPercent, onO
         {syncing && typeof progressPercent === 'number' ? (
           <div className="qq-toolbar__progress" role="status" aria-live="polite">
             <span className="qq-toolbar__progress-track">
-              <span className="qq-toolbar__progress-fill" style={{ width: `${Math.max(4, Math.min(100, progressPercent))}%` }} />
+              <span
+                className="qq-toolbar__progress-fill"
+                data-scale-fill="true"
+                style={{ transform: `scaleX(${Math.max(4, Math.min(100, progressPercent)) / 100})` }}
+              />
             </span>
             <span className="qq-toolbar__progress-text">同步中 {Math.max(0, Math.min(100, progressPercent))}%</span>
           </div>
