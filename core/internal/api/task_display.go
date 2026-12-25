@@ -7,8 +7,9 @@ import (
 	"wx-todo-studio/core/internal/store"
 )
 
-// isUnnamedRoomTask reports whether a task references an unnamed @chatroom
-// whose friendly display name may be synthesized from hot contact metadata.
+// isUnnamedRoomTask reports whether a task references a @chatroom whose
+// persisted raw name is empty or equal to the raw chatroom ID, so a friendlier
+// display name (real contact name or synthesized members) may be projected.
 func isUnnamedRoomTask(t *store.Task) bool {
 	if t == nil {
 		return false
@@ -25,10 +26,11 @@ func isUnnamedRoomTask(t *store.Task) bool {
 }
 
 // decorateTasksDisplayNames fills the non-persisted SourceTalkerDisplayName
-// projection for unnamed @chatroom tasks using the hot immutable contact
-// snapshot only. It never persists or mutates SourceTalkerName and never
-// blocks on SQLite I/O: a cold cache degrades cleanly and triggers a coalesced
-// background warm.
+// projection for @chatroom tasks whose persisted raw name is empty or the raw
+// ID, using the hot immutable contact snapshot only. A real contact.db group
+// name is preferred over member synthesis. It never persists or mutates
+// SourceTalkerName and never blocks on SQLite I/O: a cold cache degrades
+// cleanly and triggers a coalesced background warm.
 func (s *Server) decorateTasksDisplayNames(tasks []store.Task) {
 	if s == nil || s.opts.WeChat == nil || len(tasks) == 0 {
 		return
@@ -77,7 +79,7 @@ func (s *Server) decorateTasksDisplayNames(tasks []store.Task) {
 	sort.Strings(accounts)
 	resolved := make(map[string]map[string]string, len(accounts))
 	for _, account := range accounts {
-		resolved[account] = s.opts.WeChat.ResolveUnnamedRoomNamesNonBlocking(account, byAccount[account])
+		resolved[account] = s.opts.WeChat.ResolveRoomDisplayNamesNonBlocking(account, byAccount[account])
 	}
 	for i := range tasks {
 		account := taskAccounts[i]

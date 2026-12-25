@@ -704,6 +704,158 @@ func TestV19MissingOrNonRegularContactDBSkipsWarm(t *testing.T) {
 	}
 }
 
+func TestV19ResolveRoomDisplayNamesPrefersRealContactNameOverSynthesis(t *testing.T) {
+	const (
+		namedRoomID    = "900010@chatroom"
+		nicknameRoomID = "900011@chatroom"
+		unnamedRoomID  = "900012@chatroom"
+	)
+	baseDir := t.TempDir()
+	decryptedRoot := filepath.Join(baseDir, "decrypted")
+	account := "wxid_v19_display"
+	root := filepath.Join(decryptedRoot, account)
+	contactPath := filepath.Join(root, "contact", "contact.db")
+	if err := os.MkdirAll(filepath.Dir(contactPath), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(contactPath, []byte("display-contact-db"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	svc := NewService(ServiceOptions{
+		WeChatRoot:    filepath.Join(baseDir, "wechat"),
+		DecryptedRoot: decryptedRoot,
+		SnapshotRoot:  filepath.Join(baseDir, "snap"),
+	})
+	prepared := contactCache{
+		contacts: map[string]contactEntry{
+			namedRoomID:    v19Ce("示例已命名群 二期", "  示例已命名群 \n 二期  ", "备注优先昵称"),
+			nicknameRoomID: v19Ce("示例昵称群", "", "示例昵称群 sk-live-secret123456"),
+			unnamedRoomID:  v19Ce(unnamedRoomID, "", ""),
+			v19MemberA:     v19Ce(v19MemberA, "成员甲", ""),
+			v19MemberB:     v19Ce(v19MemberB, "成员乙", ""),
+			v19MemberC:     v19Ce(v19MemberC, "成员丙", ""),
+		},
+		strangers: map[string]contactEntry{},
+		roomMembers: map[string]map[string]string{
+			unnamedRoomID: {v19MemberA: "成员甲", v19MemberB: "成员乙", v19MemberC: "成员丙"},
+		},
+		roomMemberOrder: map[string][]string{
+			unnamedRoomID: {v19MemberA, v19MemberB, v19MemberC},
+		},
+	}
+	var calls atomic.Int32
+	svc.contactLoader = func(ctx context.Context, loadRoot string) (contactCache, bool) {
+		calls.Add(1)
+		return prepared, true
+	}
+	if !svc.WarmContactCache(context.Background(), account) {
+		t.Fatal("warm contact cache failed")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("warm loader calls = %d, want 1", got)
+	}
+
+	got := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{
+		namedRoomID, nicknameRoomID, unnamedRoomID, namedRoomID, "not-a-room",
+	})
+	if len(got) != 3 {
+		t.Fatalf("ResolveRoomDisplayNamesNonBlocking = %v, want 3 entries", got)
+	}
+	if got[namedRoomID] != "示例已命名群 二期" {
+		t.Fatalf("named remark projection = %q", got[namedRoomID])
+	}
+	if got[nicknameRoomID] != "示例昵称群 sk-[REDACTED]" {
+		t.Fatalf("named nickname projection = %q", got[nicknameRoomID])
+	}
+	if got[unnamedRoomID] != "成员甲、成员乙、成员丙" {
+		t.Fatalf("unnamed synthesis projection = %q", got[unnamedRoomID])
+	}
+	if _, exists := got["not-a-room"]; exists {
+		t.Fatalf("non-chatroom key projected: %v", got)
+	}
+
+	// The unnamed-only resolver keeps its original behavior unchanged.
+	unnamedOnly := svc.ResolveUnnamedRoomNamesNonBlocking(account, []string{namedRoomID, nicknameRoomID, unnamedRoomID})
+	if len(unnamedOnly) != 1 || unnamedOnly[unnamedRoomID] != "成员甲、成员乙、成员丙" {
+		t.Fatalf("ResolveUnnamedRoomNamesNonBlocking changed behavior: %v", unnamedOnly)
+	}
+
+	// Stale contact.db triggers a coalesced warm and degrades to empty map.
+	bumped := time.Now().Add(2 * time.Second)
+	if err := os.Chtimes(contactPath, bumped, bumped); err != nil {
+		t.Fatal(err)
+	}
+	if stale := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{namedRoomID}); stale == nil || len(stale) != 0 {
+		t.Fatalf("stale display resolve = %v, want non-nil empty", stale)
+	}
+	if !svc.WarmContactCache(context.Background(), account) {
+		t.Fatal("warm after stale failed")
+	}
+	if refreshed := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{namedRoomID}); refreshed[namedRoomID] != "示例已命名群 二期" {
+		t.Fatalf("refreshed display resolve = %v", refreshed)
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("loader calls after stale refresh = %d, want 2", got)
+	}
+
+	// Missing contact.db clears stale cache, returns nil and starts no warm.
+	if err := os.Remove(contactPath); err != nil {
+		t.Fatal(err)
+	}
+	beforeCalls := calls.Load()
+	if missing := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{namedRoomID}); missing != nil {
+		t.Fatalf("missing contact.db display resolve = %v, want nil", missing)
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != beforeCalls {
+		t.Fatalf("missing contact.db invoked loader: %d -> %d", beforeCalls, got)
+	}
+	svc.contactCacheMu.RLock()
+	staleSnap := svc.contactCache[root]
+	warming := len(svc.contactWarming)
+	svc.contactCacheMu.RUnlock()
+	if staleSnap != nil || warming != 0 {
+		t.Fatalf("missing contact.db left stale/warm state: snap=%v warming=%d", staleSnap, warming)
+	}
+	if svc.WarmContactCache(context.Background(), account) {
+		t.Fatal("warm missing contact.db returned true")
+	}
+	if got := calls.Load(); got != beforeCalls {
+		t.Fatalf("warm missing contact.db invoked loader: %d -> %d", beforeCalls, got)
+	}
+
+	// Non-regular contact.db (directory) also returns nil without loading.
+	if err := os.MkdirAll(contactPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{namedRoomID}); got != nil {
+		t.Fatalf("non-regular contact.db display resolve = %v, want nil", got)
+	}
+	if got := calls.Load(); got != beforeCalls {
+		t.Fatalf("non-regular contact.db invoked loader: %d -> %d", beforeCalls, got)
+	}
+
+	// Empty decryptedRoot and traversal account IDs are rejected before I/O.
+	svc.decryptedRoot = ""
+	if _, ok := svc.accountContactRoot(account); ok {
+		t.Fatal("empty decryptedRoot accepted")
+	}
+	if got := svc.ResolveRoomDisplayNamesNonBlocking(account, []string{namedRoomID}); len(got) != 0 {
+		t.Fatalf("empty decryptedRoot display resolve = %v, want empty", got)
+	}
+	svc.decryptedRoot = decryptedRoot
+	for _, bad := range []string{"", ".", "..", "../evil", "a/b", `a\b`, "x..y"} {
+		if got := svc.ResolveRoomDisplayNamesNonBlocking(bad, []string{namedRoomID}); len(got) != 0 {
+			t.Fatalf("invalid account %q display resolve = %v, want empty", bad, got)
+		}
+	}
+	time.Sleep(30 * time.Millisecond)
+	if got := calls.Load(); got != beforeCalls {
+		t.Fatalf("empty/traversal guards invoked loader: %d -> %d", beforeCalls, got)
+	}
+}
+
 func TestV19EmptyDecryptedRootGuard(t *testing.T) {
 	svc := NewService(ServiceOptions{
 		WeChatRoot:    t.TempDir(),
