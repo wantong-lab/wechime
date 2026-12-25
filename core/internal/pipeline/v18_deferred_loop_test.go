@@ -362,6 +362,62 @@ func TestV18FreshCheckerStaleSessionTimestampNoFreshRows(t *testing.T) {
 	}
 }
 
+func TestV18FreshCheckerBypassesLaggingSessionMetadataPreSkip(t *testing.T) {
+	now := v18Now()
+	base := now.Add(-30 * time.Minute).Unix()
+	wmTS := base + 30
+	wmSeq := int64(5)
+	freshTime := base + 60
+	talker := "lagging_metadata"
+	backend := newFreshCheckBackend(
+		[]wechat.Session{{Username: talker, DisplayName: "滞后元数据", LastTimestamp: base + 10}},
+		map[string][]wechat.Message{talker: {
+			{Seq: wmSeq, Time: wmTS, Content: "水印消息"},
+			{Seq: 6, Time: freshTime, Content: "请明天提交迟到更新任务"},
+		}},
+	)
+	ext := &updateExtractor{reply: func(req llm.ExtractRequest) (llm.ExtractResponse, error) {
+		return llm.ExtractResponse{Tasks: []llm.TaskSuggestion{{
+			Title: "迟到更新任务", Ownership: "self", Anchor: 1,
+		}}}, nil
+	}}
+	cfg := config.Default()
+	cfg.LookbackHours = 3
+	cfg.MaxSessions = 25
+	orch, st := newV18LoopOrchestrator(t, backend, ext, ConfigFunc(func() config.Config { return cfg }), now, &recordingSink{})
+	ctx := context.Background()
+	if _, err := st.AdvanceWatermark(ctx, "acct1", talker, wmSeq, wmTS); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := orch.RunSync(ctx, SyncRequest{Mode: "incremental", Now: now})
+	if err != nil {
+		t.Fatalf("sync: %v", err)
+	}
+	if res.SessionsScanned != 1 || res.SessionsFailed != 0 || res.WatermarksAdvanced != 1 || res.TasksCreated != 1 {
+		t.Fatalf("lagging metadata run = %+v", res)
+	}
+	wm, err := st.GetWatermark(ctx, "acct1", talker)
+	if err != nil || wm == nil || wm.LastSeq != 6 || wm.LastTS != freshTime {
+		t.Fatalf("watermark = %+v err=%v, want seq 6 ts %d", wm, err, freshTime)
+	}
+	tasks, _, err := st.ListTasks(ctx, store.TaskFilter{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(tasks) != 1 || tasks[0].Title != "迟到更新任务" || tasks[0].SourceSeq != 6 || tasks[0].SourceTime != freshTime {
+		t.Fatalf("tasks = %+v", tasks)
+	}
+	hasCalls := backend.hasCallsFor(talker)
+	if len(hasCalls) != 1 || hasCalls[0].WatermarkTS != wmTS || hasCalls[0].WatermarkSeq != wmSeq {
+		t.Fatalf("HasMessages calls = %+v", hasCalls)
+	}
+	gets := backend.getCallsFor(talker)
+	if len(gets) == 0 || gets[0].WatermarkTS != wmTS || gets[0].WatermarkSeq != wmSeq {
+		t.Fatalf("GetMessages calls = %+v", gets)
+	}
+}
+
 func TestV18FreshCheckerLookbackExpansionNeverPermanentlySkipped(t *testing.T) {
 	now := v18Now()
 	msgTime := now.Add(-6 * time.Hour).Unix()

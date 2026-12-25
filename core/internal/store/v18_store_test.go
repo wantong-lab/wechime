@@ -164,6 +164,14 @@ func TestV18ReconcileSessionDeferralsAtomicActions(t *testing.T) {
 	at2 := at1.Add(10 * time.Minute)
 	st.now = func() time.Time { return at1 }
 
+	// Seed watermarks: reconciliation must never disturb session_watermarks.
+	if _, err := st.AdvanceWatermark(ctx, "acct1", "deferred_keep", 12, 1700000000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.AdvanceWatermark(ctx, "acct1", "suspended_keep", 7, 1700000100); err != nil {
+		t.Fatal(err)
+	}
+
 	// Seed one previously-scanned deferred row with voice telemetry for both
 	// proven-empty and suspended outcomes.
 	for talker, voice := range map[string]int64{"proven_empty": 3, "suspended_keep": 2} {
@@ -272,6 +280,15 @@ func TestV18ReconcileSessionDeferralsAtomicActions(t *testing.T) {
 	fs := get("acct1", "failed_suspended")
 	if fs.LastStatus != SessionStatusDeferred || fs.ConsecutiveFailures != 1 || fs.PendingFloorTS != 350 {
 		t.Fatalf("failed_suspended mutated: %+v", fs)
+	}
+	// Watermarks for reconciled talkers stay byte-for-byte untouched.
+	if wm, err := st.GetWatermark(ctx, "acct1", "deferred_keep"); err != nil || wm == nil ||
+		wm.LastSeq != 12 || wm.LastTS != 1700000000 {
+		t.Fatalf("deferred_keep watermark mutated: %+v err=%v", wm, err)
+	}
+	if wm, err := st.GetWatermark(ctx, "acct1", "suspended_keep"); err != nil || wm == nil ||
+		wm.LastSeq != 7 || wm.LastTS != 1700000100 {
+		t.Fatalf("suspended_keep watermark mutated: %+v err=%v", wm, err)
 	}
 
 	// Account isolation: acct2 same-named rows keep their own state.

@@ -997,6 +997,9 @@ func (r *Reader) HasMessages(ctx context.Context, talkerID string, q MessageQuer
 	}
 	msgDBs := r.filterMessageDBsByTimeRange(ctx, allDBs, q)
 	table := "Msg_" + md5Hex(talkerID)
+	if !msgTableNameRe.MatchString(table) {
+		return false, fmt.Errorf("invalid message table: %q", table)
+	}
 	for i := len(msgDBs) - 1; i >= 0; i-- {
 		if err := ctx.Err(); err != nil {
 			return false, err
@@ -1036,12 +1039,16 @@ func (r *Reader) HasMessages(ctx context.Context, talkerID string, q MessageQuer
 }
 
 // shardHasMessageEpochSort probes the newest row via the sort_seq index. With
-// epoch-ms sort_seq monotonic in create_time, a newest row that does not match
-// monotone predicates proves no older row matches either. The caller must only
-// use this path when q.EndTime <= 0.
+// epoch-ms sort_seq monotonic in create_time, a newest row that fails any
+// monotone predicate proves no older row matches either. All provided
+// monotone predicates must hold on that row. The caller must only use this
+// path when q.EndTime <= 0.
 func shardHasMessageEpochSort(ctx context.Context, db *sql.DB, table string, q MessageQuery) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if !msgTableNameRe.MatchString(table) {
+		return false, fmt.Errorf("invalid message table: %q", table)
 	}
 	var createTimeRaw, sortSeqRaw any
 	err := db.QueryRowContext(ctx,
@@ -1055,16 +1062,16 @@ func shardHasMessageEpochSort(ctx context.Context, db *sql.DB, table string, q M
 	}
 	ct := asInt64(createTimeRaw)
 	ss := asInt64(sortSeqRaw)
-	switch {
-	case q.WatermarkTS > 0:
-		return ct > q.WatermarkTS || (ct == q.WatermarkTS && ss > q.WatermarkSeq), nil
-	case q.AfterSeq > 0:
-		return ss > q.AfterSeq, nil
-	case q.StartTime > 0:
-		return ct >= q.StartTime, nil
-	default:
-		return true, nil
+	if q.WatermarkTS > 0 && !(ct > q.WatermarkTS || (ct == q.WatermarkTS && ss > q.WatermarkSeq)) {
+		return false, nil
 	}
+	if q.StartTime > 0 && ct < q.StartTime {
+		return false, nil
+	}
+	if q.AfterSeq > 0 && ss <= q.AfterSeq {
+		return false, nil
+	}
+	return true, nil
 }
 
 // shardHasMessageExact probes existence using the exact GetMessages predicate
@@ -1072,6 +1079,9 @@ func shardHasMessageEpochSort(ctx context.Context, db *sql.DB, table string, q M
 func shardHasMessageExact(ctx context.Context, db *sql.DB, table string, q MessageQuery) (bool, error) {
 	if err := ctx.Err(); err != nil {
 		return false, err
+	}
+	if !msgTableNameRe.MatchString(table) {
+		return false, fmt.Errorf("invalid message table: %q", table)
 	}
 	where := make([]string, 0, 4)
 	args := make([]any, 0, 5)

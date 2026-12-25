@@ -709,8 +709,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		finish(retErr)
 		return res, retErr
 	}
-	allSessions := sessions
-	sessions = o.filterSessions(allSessions, cfg)
+	sessions = o.filterSessions(sessions, cfg)
 	profile := llm.ContextProfileFor(cfg.LLMBackend)
 	floorTS := now.Unix() - int64(lookback)*3600
 	if floorTS < 0 {
@@ -865,9 +864,10 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	}
 
 	type sessionJob struct {
-		sess         wechat.Session
-		wm           *store.Watermark
-		pendingFloor int64
+		sess           wechat.Session
+		wm             *store.Watermark
+		pendingFloor   int64
+		gatedByChecker bool
 	}
 	plannedJobs := make([]sessionJob, 0, len(sessions))
 	if req.Mode == "rescan" {
@@ -887,6 +887,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	} else {
 		candidates := make([]wechat.Session, 0, len(sessions))
 		provenEmpty := make([]string, 0)
+		checkerFresh := make(map[string]struct{})
 		checker, hasChecker := o.wechat.(FreshMessageChecker)
 		isDeferredHealthy := func(st *store.SessionSyncState) bool {
 			return st != nil && st.LastStatus == store.SessionStatusDeferred && st.ConsecutiveFailures == 0
@@ -938,6 +939,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 					continue
 				}
 				if has {
+					checkerFresh[talkerKey] = struct{}{}
 					candidates = append(candidates, sess)
 				} else {
 					markProvenEmpty(talkerKey, st)
@@ -1011,7 +1013,10 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			if st := stateByTalker[talkerKey]; st != nil {
 				pending = st.PendingFloorTS
 			}
-			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy, pendingFloor: pending})
+			_, gatedByChecker := checkerFresh[talkerKey]
+			plannedJobs = append(plannedJobs, sessionJob{
+				sess: sess, wm: wmCopy, pendingFloor: pending, gatedByChecker: gatedByChecker,
+			})
 		}
 	}
 	totalSessions = len(plannedJobs)
@@ -1030,7 +1035,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 					ctx, acc.Wxid, acc.AccountDir, job.sess, req.Mode, floorTS, now, cfg,
 					accountTasks, existingCandidates, sessionOpenTasks,
 					getExtractor, o.maxPerSess, &imageBudget,
-					job.wm, job.pendingFloor, profile,
+					job.wm, job.pendingFloor, job.gatedByChecker, profile,
 				)
 				resMu.Lock()
 				res.SessionsScanned++
@@ -1270,6 +1275,7 @@ func (o *Orchestrator) processSession(
 	imageBudget *atomic.Int64,
 	wm *store.Watermark,
 	pendingFloor int64,
+	gatedByChecker bool,
 	profile llm.ContextProfile,
 ) (out sessionOutcome) {
 	out.scanned = true
@@ -1326,8 +1332,10 @@ func (o *Orchestrator) processSession(
 
 	// Watermark pre-skip: in incremental mode a session whose newest known
 	// message is strictly older than its saved watermark cannot have fresh
-	// messages. Strict '<' preserves same-second higher-seq messages.
-	if mode != "rescan" && wm != nil && wm.LastTS > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < wm.LastTS {
+	// messages. Strict '<' preserves same-second higher-seq messages. When a
+	// FreshMessageChecker already proved fresh rows exist, lagging SessionTable
+	// metadata must never discard the session.
+	if !gatedByChecker && mode != "rescan" && wm != nil && wm.LastTS > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < wm.LastTS {
 		return out
 	}
 

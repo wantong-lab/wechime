@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"wx-todo-studio/core/internal/testutil"
@@ -103,6 +104,13 @@ func TestV18HasMessagesEpochSortFastPathPredicates(t *testing.T) {
 		{"afterseq above newest", MessageQuery{AfterSeq: (base+10)*1000 + 251}, false},
 		{"watermark+end same second lower seq", MessageQuery{WatermarkTS: base, WatermarkSeq: base*1000 + 499, EndTime: base}, true},
 		{"watermark+end same second exact", MessageQuery{WatermarkTS: base, WatermarkSeq: base*1000 + 500, EndTime: base}, false},
+		// Combined monotone predicates on the epoch-ms fast path: every provided
+		// predicate must hold on the max-sort_seq row.
+		{"combined watermark+start excludes older max", MessageQuery{WatermarkTS: base, WatermarkSeq: base*1000 + 500, StartTime: base + 11}, false},
+		{"combined watermark+start includes newest", MessageQuery{WatermarkTS: base, WatermarkSeq: base*1000 + 500, StartTime: base + 10}, true},
+		{"combined watermark+afterseq fails newest", MessageQuery{WatermarkTS: base + 10, WatermarkSeq: (base+10)*1000 + 249, AfterSeq: (base+10)*1000 + 250}, false},
+		{"combined start+afterseq excludes older max", MessageQuery{StartTime: base + 11, AfterSeq: base*1000 + 500}, false},
+		{"combined start+afterseq includes newest", MessageQuery{StartTime: base, AfterSeq: base*1000 + 500}, true},
 	}
 	for _, tc := range cases {
 		got, err := r.HasMessages(ctx, talker, tc.q)
@@ -280,6 +288,20 @@ func TestV18HasMessagesValidationCancelAndDBError(t *testing.T) {
 	}
 	if errors.Is(err, ErrNotDecrypted) {
 		t.Fatalf("corrupt shard misclassified as ErrNotDecrypted: %v", err)
+	}
+}
+
+func TestV18HasMessagesHelpersRejectInvalidTableName(t *testing.T) {
+	ctx := context.Background()
+	bad := `Msg_bad" OR 1=1`
+	for name, fn := range map[string]func(context.Context, *sql.DB, string, MessageQuery) (bool, error){
+		"epoch": shardHasMessageEpochSort,
+		"exact": shardHasMessageExact,
+	} {
+		got, err := fn(ctx, nil, bad, MessageQuery{})
+		if got || err == nil || !strings.Contains(err.Error(), "invalid message table") {
+			t.Fatalf("%s invalid table = %v err=%v, want invalid message table error", name, got, err)
+		}
 	}
 }
 
