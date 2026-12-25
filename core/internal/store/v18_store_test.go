@@ -156,3 +156,161 @@ func TestV18MarkSessionsDeferredAndCoverageScoped(t *testing.T) {
 		t.Fatalf("get sync run = %+v err=%v", got, err)
 	}
 }
+
+func TestV18ReconcileSessionDeferralsAtomicActions(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	at1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
+	at2 := at1.Add(10 * time.Minute)
+	st.now = func() time.Time { return at1 }
+
+	// Seed one previously-scanned deferred row with voice telemetry for both
+	// proven-empty and suspended outcomes.
+	for talker, voice := range map[string]int64{"proven_empty": 3, "suspended_keep": 2} {
+		if _, err := st.CommitSessionSync(ctx, "acct1", talker, 0, 0, at1, int(voice)); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.MarkSessionsDeferred(ctx, "acct1", []SessionDeferral{{Talker: talker, PendingFloorTS: 800}}, at1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.MarkSessionsDeferred(ctx, "acct1", []SessionDeferral{
+		{Talker: "deferred_keep", PendingFloorTS: 900},
+		{Talker: "selected_keep", PendingFloorTS: 600},
+	}, at1); err != nil {
+		t.Fatal(err)
+	}
+	// Failed rows (consecutive_failures > 0) must never be cleared or reset by
+	// deferral reconciliation.
+	for talker, floor := range map[string]int64{"failed_proven": 400, "failed_suspended": 350, "failed_deferred": 350} {
+		if _, err := st.FailSessionSync(ctx, "acct1", talker, SessionErrRead, at1, floor); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.MarkSessionsDeferred(ctx, "acct1", []SessionDeferral{
+		{Talker: "failed_proven"}, {Talker: "failed_suspended"}, {Talker: "failed_deferred"},
+	}, at1); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.FailSessionSync(ctx, "acct1", "failed_deferred", SessionErrRead, at1, 350); err != nil {
+		t.Fatal(err)
+	}
+	// Another account's identically named rows must stay isolated.
+	if err := st.MarkSessionsDeferred(ctx, "acct2", []SessionDeferral{
+		{Talker: "deferred_keep", PendingFloorTS: 111},
+		{Talker: "proven_empty", PendingFloorTS: 222},
+		{Talker: "suspended_keep", PendingFloorTS: 333},
+	}, at1); err != nil {
+		t.Fatal(err)
+	}
+	// A third account seeds the cancellation rollback check.
+	if err := st.MarkSessionsDeferred(ctx, "acct3", []SessionDeferral{{Talker: "c3_keep", PendingFloorTS: 10}}, at1); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := st.ReconcileSessionDeferrals(ctx, "acct1",
+		[]SessionDeferral{
+			{Talker: "deferred_keep", PendingFloorTS: 500},
+			{Talker: "failed_deferred", PendingFloorTS: 999},
+		},
+		[]string{"proven_empty", "failed_proven"},
+		[]string{"suspended_keep", "failed_suspended"},
+		at2,
+	); err != nil {
+		t.Fatalf("ReconcileSessionDeferrals: %v", err)
+	}
+
+	get := func(account, talker string) *SessionSyncState {
+		t.Helper()
+		state, err := st.GetSessionSyncState(ctx, account, talker)
+		if err != nil {
+			t.Fatalf("get state %s/%s: %v", account, talker, err)
+		}
+		if state == nil {
+			t.Fatalf("state %s/%s missing", account, talker)
+		}
+		return state
+	}
+
+	// Deferral upsert preserves earliest deferred_since and earliest floor.
+	dk := get("acct1", "deferred_keep")
+	if dk.LastStatus != SessionStatusDeferred || dk.DeferredSince != at1.Unix() || dk.PendingFloorTS != 500 {
+		t.Fatalf("deferred_keep = %+v", dk)
+	}
+	// Failed deferral preserves failures and earliest floor, sets deferred_since
+	// from the first deferral timestamp.
+	fd := get("acct1", "failed_deferred")
+	if fd.LastStatus != SessionStatusDeferred || fd.ConsecutiveFailures != 2 ||
+		fd.PendingFloorTS != 350 || fd.DeferredSince != at2.Unix() {
+		t.Fatalf("failed_deferred = %+v", fd)
+	}
+	// provenEmpty clears deferred status and pending floor but keeps scan time
+	// and skipped voice accounting.
+	pe := get("acct1", "proven_empty")
+	if pe.LastStatus != SessionStatusOK || pe.DeferredSince != 0 || pe.PendingFloorTS != 0 ||
+		pe.LastScannedAt != at1.Unix() || pe.SkippedVoiceCount != 3 {
+		t.Fatalf("proven_empty = %+v", pe)
+	}
+	// suspended clears deferred status while preserving pending_floor_ts, scan
+	// time and skipped voice accounting.
+	sk := get("acct1", "suspended_keep")
+	if sk.LastStatus != SessionStatusOK || sk.DeferredSince != 0 || sk.PendingFloorTS != 800 ||
+		sk.LastScannedAt != at1.Unix() || sk.SkippedVoiceCount != 2 {
+		t.Fatalf("suspended_keep = %+v", sk)
+	}
+	// Selected (not passed to reconcile) rows stay deferred and untouched.
+	sel := get("acct1", "selected_keep")
+	if sel.LastStatus != SessionStatusDeferred || sel.DeferredSince != at1.Unix() || sel.PendingFloorTS != 600 {
+		t.Fatalf("selected_keep = %+v", sel)
+	}
+	// Rows with consecutive_failures > 0 are never cleared by provenEmpty or
+	// suspended updates.
+	fp := get("acct1", "failed_proven")
+	if fp.LastStatus != SessionStatusDeferred || fp.ConsecutiveFailures != 1 || fp.PendingFloorTS != 400 || fp.DeferredSince != at1.Unix() {
+		t.Fatalf("failed_proven mutated: %+v", fp)
+	}
+	fs := get("acct1", "failed_suspended")
+	if fs.LastStatus != SessionStatusDeferred || fs.ConsecutiveFailures != 1 || fs.PendingFloorTS != 350 {
+		t.Fatalf("failed_suspended mutated: %+v", fs)
+	}
+
+	// Account isolation: acct2 same-named rows keep their own state.
+	a2d := get("acct2", "deferred_keep")
+	if a2d.LastStatus != SessionStatusDeferred || a2d.PendingFloorTS != 111 || a2d.DeferredSince != at1.Unix() {
+		t.Fatalf("acct2 deferred_keep = %+v", a2d)
+	}
+	a2p := get("acct2", "proven_empty")
+	if a2p.LastStatus != SessionStatusDeferred || a2p.PendingFloorTS != 222 {
+		t.Fatalf("acct2 proven_empty mutated: %+v", a2p)
+	}
+	a2s := get("acct2", "suspended_keep")
+	if a2s.LastStatus != SessionStatusDeferred || a2s.PendingFloorTS != 333 {
+		t.Fatalf("acct2 suspended_keep mutated: %+v", a2s)
+	}
+
+	// Coverage matches reconciled healthy deferred rows only.
+	cov, err := st.GetSyncCoverage(ctx, "acct1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cov.DeferredSessions != 2 || cov.FailedSessions != 3 || cov.OldestDeferredAt != at1.Unix() {
+		t.Fatalf("coverage after reconcile = %+v", cov)
+	}
+
+	// A canceled context rolls back the whole transaction with no partial
+	// deferral inserts or clears.
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if err := st.ReconcileSessionDeferrals(cctx, "acct3",
+		[]SessionDeferral{{Talker: "c3_new", PendingFloorTS: 42}},
+		[]string{"c3_keep"}, nil, at2); err == nil {
+		t.Fatal("canceled reconcile unexpectedly succeeded")
+	}
+	c3 := get("acct3", "c3_keep")
+	if c3.LastStatus != SessionStatusDeferred || c3.PendingFloorTS != 10 {
+		t.Fatalf("canceled reconcile partially applied: %+v", c3)
+	}
+	if state, err := st.GetSessionSyncState(ctx, "acct3", "c3_new"); err != nil || state != nil {
+		t.Fatalf("canceled reconcile inserted c3_new: state=%+v err=%v", state, err)
+	}
+}

@@ -980,6 +980,134 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 	return out, nil
 }
 
+// HasMessages reports whether talkerID has at least one message matching q
+// across the filtered message shards, without decoding message payloads.
+// Shards are probed newest-first so active chats short-circuit on the first
+// matching shard. Epoch-ms sort_seq (WeChat 4.x) tables hit the SORTSEQ index
+// leaf in O(1) when q.EndTime is unset; other layouts fall back to an exact
+// indexed WHERE probe matching GetMessages predicates.
+func (r *Reader) HasMessages(ctx context.Context, talkerID string, q MessageQuery) (bool, error) {
+	talkerID = strings.TrimSpace(talkerID)
+	if talkerID == "" {
+		return false, ErrInvalidTalker
+	}
+	allDBs := r.messageDBs()
+	if len(allDBs) == 0 {
+		return false, ErrNotDecrypted
+	}
+	msgDBs := r.filterMessageDBsByTimeRange(ctx, allDBs, q)
+	table := "Msg_" + md5Hex(talkerID)
+	for i := len(msgDBs) - 1; i >= 0; i-- {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		mdb := msgDBs[i]
+		lease, err := r.borrowShard(ctx, mdb.path)
+		if err != nil {
+			if errors.Is(err, ErrNotDecrypted) {
+				continue
+			}
+			return false, err
+		}
+		if !lease.shard.msgTables[table] {
+			lease.release()
+			continue
+		}
+		tm := lease.shard.tableMetaFor(ctx, table)
+		var found bool
+		var qerr error
+		if tm.epochSort && q.EndTime <= 0 {
+			found, qerr = shardHasMessageEpochSort(ctx, lease.shard.db, table, q)
+		} else {
+			found, qerr = shardHasMessageExact(ctx, lease.shard.db, table, q)
+		}
+		lease.release()
+		if qerr != nil {
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return false, ctxErr
+			}
+			return false, fmt.Errorf("probe messages in %s: %w", mdb.rel, qerr)
+		}
+		if found {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// shardHasMessageEpochSort probes the newest row via the sort_seq index. With
+// epoch-ms sort_seq monotonic in create_time, a newest row that does not match
+// monotone predicates proves no older row matches either. The caller must only
+// use this path when q.EndTime <= 0.
+func shardHasMessageEpochSort(ctx context.Context, db *sql.DB, table string, q MessageQuery) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	var createTimeRaw, sortSeqRaw any
+	err := db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT create_time, sort_seq FROM "%s" ORDER BY sort_seq DESC LIMIT 1`, table),
+	).Scan(&createTimeRaw, &sortSeqRaw)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	ct := asInt64(createTimeRaw)
+	ss := asInt64(sortSeqRaw)
+	switch {
+	case q.WatermarkTS > 0:
+		return ct > q.WatermarkTS || (ct == q.WatermarkTS && ss > q.WatermarkSeq), nil
+	case q.AfterSeq > 0:
+		return ss > q.AfterSeq, nil
+	case q.StartTime > 0:
+		return ct >= q.StartTime, nil
+	default:
+		return true, nil
+	}
+}
+
+// shardHasMessageExact probes existence using the exact GetMessages predicate
+// set, relying on the caller-selected create_time/sort_seq indexes.
+func shardHasMessageExact(ctx context.Context, db *sql.DB, table string, q MessageQuery) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	where := make([]string, 0, 4)
+	args := make([]any, 0, 5)
+	if q.WatermarkTS > 0 {
+		where = append(where, "(create_time > ? OR (create_time = ? AND sort_seq > ?))")
+		args = append(args, q.WatermarkTS, q.WatermarkTS, q.WatermarkSeq)
+	}
+	if q.StartTime > 0 {
+		where = append(where, "create_time >= ?")
+		args = append(args, q.StartTime)
+	}
+	if q.EndTime > 0 {
+		where = append(where, "create_time <= ?")
+		args = append(args, q.EndTime)
+	}
+	if q.AfterSeq > 0 {
+		where = append(where, "sort_seq > ?")
+		args = append(args, q.AfterSeq)
+	}
+	clause := ""
+	if len(where) > 0 {
+		clause = " WHERE " + strings.Join(where, " AND ")
+	}
+	var one int
+	err := db.QueryRowContext(ctx,
+		fmt.Sprintf(`SELECT 1 FROM "%s"%s LIMIT 1`, table, clause), args...,
+	).Scan(&one)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // GetMessagesBeforeWatermark returns up to limit messages whose exact compound
 // position is at or before (wmTS, wmSeq), restricted to create_time >= minTS.
 // The compound upper bound is pushed into SQL before LIMIT for both epoch-ms

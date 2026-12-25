@@ -346,7 +346,22 @@ func (s *Store) FailSessionSync(ctx context.Context, account, talker, errorCode 
 // It preserves each row's earliest deferred_since, earliest pending_floor_ts,
 // watermarks and failure/voice accounting.
 func (s *Store) MarkSessionsDeferred(ctx context.Context, account string, entries []SessionDeferral, at time.Time) error {
-	if len(entries) == 0 {
+	return s.ReconcileSessionDeferrals(ctx, account, entries, nil, nil, at)
+}
+
+// ReconcileSessionDeferrals atomically applies one incremental run's session
+// coverage reconciliation inside a single write transaction:
+//   - deferrals are upserted identically to MarkSessionsDeferred (preserving
+//     earliest deferred_since, earliest pending_floor_ts, failure and voice
+//     accounting);
+//   - provenEmpty talkers were deferred but now have no matching messages, so
+//     both the deferred state and the pending first-sync floor are cleared;
+//   - suspended talkers were deferred but temporarily excluded from scheduling
+//     (watch_sessions / ignore_sessions / hidden / noise / absent), so the
+//     deferred state is cleared while preserving pending_floor_ts, last
+//     scanned time and skipped voice accounting.
+func (s *Store) ReconcileSessionDeferrals(ctx context.Context, account string, deferrals []SessionDeferral, provenEmpty []string, suspended []string, at time.Time) error {
+	if len(deferrals) == 0 && len(provenEmpty) == 0 && len(suspended) == 0 {
 		return nil
 	}
 	if err := s.ensureOpen(); err != nil {
@@ -361,7 +376,7 @@ func (s *Store) MarkSessionsDeferred(ctx context.Context, account string, entrie
 		nowUnix = at.Unix()
 	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		for _, ent := range entries {
+		for _, ent := range deferrals {
 			talker := strings.TrimSpace(ent.Talker)
 			if talker == "" {
 				continue
@@ -400,6 +415,32 @@ func (s *Store) MarkSessionsDeferred(ctx context.Context, account string, entrie
 				SessionStatusDeferred, since, pending, nowUnix, account, talker,
 			); uerr != nil {
 				return fmt.Errorf("store: update deferred session state: %w", uerr)
+			}
+		}
+		for _, rawTalker := range provenEmpty {
+			talker := strings.TrimSpace(rawTalker)
+			if talker == "" {
+				continue
+			}
+			if _, uerr := tx.ExecContext(ctx, `UPDATE session_sync_state SET
+				last_status=?, deferred_since=0, pending_floor_ts=0, updated_at=?
+				WHERE account=? AND talker=? AND last_status=? AND consecutive_failures=0`,
+				SessionStatusOK, nowUnix, account, talker, SessionStatusDeferred,
+			); uerr != nil {
+				return fmt.Errorf("store: clear proven-empty session state: %w", uerr)
+			}
+		}
+		for _, rawTalker := range suspended {
+			talker := strings.TrimSpace(rawTalker)
+			if talker == "" {
+				continue
+			}
+			if _, uerr := tx.ExecContext(ctx, `UPDATE session_sync_state SET
+				last_status=?, deferred_since=0, updated_at=?
+				WHERE account=? AND talker=? AND last_status=? AND consecutive_failures=0`,
+				SessionStatusOK, nowUnix, account, talker, SessionStatusDeferred,
+			); uerr != nil {
+				return fmt.Errorf("store: suspend deferred session state: %w", uerr)
 			}
 		}
 		return nil

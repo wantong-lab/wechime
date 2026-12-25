@@ -57,6 +57,14 @@ type PreWatermarkReader interface {
 	GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]wechat.Message, error)
 }
 
+// FreshMessageChecker optionally probes whether a session has any message
+// matching a query without loading message rows. *wechat.Service implements it.
+// It is optional so existing WeChatBackend test doubles keep their exact
+// GetMessages call behavior.
+type FreshMessageChecker interface {
+	HasMessages(ctx context.Context, wxid, talker string, q wechat.MessageQuery) (bool, error)
+}
+
 // SelfAliasProvider optionally resolves human-readable aliases for the
 // signed-in account so group prompts can identify the user by name. Optional
 // so existing WeChatBackend test doubles require no changes.
@@ -115,12 +123,28 @@ func classifyLLMErrorCode(err error) string {
 	}
 }
 
+// effectiveFirstSyncFloor returns the earliest still-needed first-sync floor:
+// an existing pending floor is preserved when it is older than the current
+// sliding lookback floor.
+func effectiveFirstSyncFloor(floorTS int64, st *store.SessionSyncState) int64 {
+	if st != nil && st.PendingFloorTS > 0 && (floorTS <= 0 || st.PendingFloorTS < floorTS) {
+		return st.PendingFloorTS
+	}
+	return floorTS
+}
+
 // sessionHasCandidate reports whether an incremental session may have fresh
-// messages. Same-second (LastTimestamp == watermark TS) and unknown (0)
-// timestamps are never pre-skipped, and legacy seq-only watermarks cannot
-// safely be compared by timestamp.
-func sessionHasCandidate(sess wechat.Session, wm *store.Watermark) bool {
+// messages when no lightweight FreshMessageChecker is available. Same-second
+// (LastTimestamp == watermark TS) and unknown (0) timestamps are never
+// pre-skipped, and legacy seq-only watermarks cannot safely be compared by
+// timestamp. Watermark-less sessions use the effective first-sync floor so a
+// preserved pending floor keeps older messages reachable.
+func sessionHasCandidate(sess wechat.Session, wm *store.Watermark, st *store.SessionSyncState, floorTS int64) bool {
 	if wm == nil || (wm.LastTS <= 0 && wm.LastSeq <= 0) {
+		eff := effectiveFirstSyncFloor(floorTS, st)
+		if sess.LastTimestamp > 0 && eff > 0 && sess.LastTimestamp < eff {
+			return false
+		}
 		return true
 	}
 	if wm.LastTS > 0 && sess.LastTimestamp > 0 && sess.LastTimestamp < wm.LastTS {
@@ -685,7 +709,8 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		finish(retErr)
 		return res, retErr
 	}
-	sessions = o.filterSessions(sessions, cfg)
+	allSessions := sessions
+	sessions = o.filterSessions(allSessions, cfg)
 	profile := llm.ContextProfileFor(cfg.LLMBackend)
 	floorTS := now.Unix() - int64(lookback)*3600
 	if floorTS < 0 {
@@ -826,7 +851,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	}
 
 	doneSessions := 0
-	totalSessions := len(sessions)
+	totalSessions := 0
 
 	updateProgress := func() {
 		resMu.Lock()
@@ -847,37 +872,135 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	plannedJobs := make([]sessionJob, 0, len(sessions))
 	if req.Mode == "rescan" {
 		for _, sess := range sessions {
+			talkerKey := strings.TrimSpace(sess.Username)
 			var wmCopy *store.Watermark
-			if w := wmByTalker[strings.TrimSpace(sess.Username)]; w != nil {
+			if w := wmByTalker[talkerKey]; w != nil {
 				c := *w
 				wmCopy = &c
 			}
-			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy})
+			pending := int64(0)
+			if st := stateByTalker[talkerKey]; st != nil {
+				pending = st.PendingFloorTS
+			}
+			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy, pendingFloor: pending})
 		}
 	} else {
 		candidates := make([]wechat.Session, 0, len(sessions))
-		skippedNoCandidate := 0
+		provenEmpty := make([]string, 0)
+		checker, hasChecker := o.wechat.(FreshMessageChecker)
+		isDeferredHealthy := func(st *store.SessionSyncState) bool {
+			return st != nil && st.LastStatus == store.SessionStatusDeferred && st.ConsecutiveFailures == 0
+		}
+		markProvenEmpty := func(talker string, st *store.SessionSyncState) {
+			if isDeferredHealthy(st) {
+				provenEmpty = append(provenEmpty, talker)
+			}
+		}
+		abortCanceled := func() (*SyncResult, error) {
+			cerr := ctx.Err()
+			retErr = cerr
+			res.Errors = append(res.Errors, "sync canceled")
+			finish(cerr)
+			return res, cerr
+		}
 		for _, sess := range sessions {
-			if !sessionHasCandidate(sess, wmByTalker[strings.TrimSpace(sess.Username)]) {
-				skippedNoCandidate++
+			if ctx.Err() != nil {
+				return abortCanceled()
+			}
+			talkerKey := strings.TrimSpace(sess.Username)
+			wm := wmByTalker[talkerKey]
+			st := stateByTalker[talkerKey]
+			// Failed sessions are always offered to the fair scheduler so retry
+			// caps and exponential backoff decide their slot; never skip or probe
+			// them during backoff.
+			if st != nil && (st.ConsecutiveFailures > 0 || st.LastStatus == store.SessionStatusFailed) {
+				candidates = append(candidates, sess)
 				continue
 			}
-			candidates = append(candidates, sess)
-		}
-		res.SessionsScanned += skippedNoCandidate
-		if !hasWatchSessions(cfg.WatchSessions) && cfg.MaxSessions > 0 && len(candidates) > cfg.MaxSessions {
-			selected, deferrals := scheduleFairSessions(candidates, wmByTalker, stateByTalker, cfg.MaxSessions, now, floorTS)
-			if len(deferrals) > 0 {
-				if derr := o.store.MarkSessionsDeferred(ctx, acc.Wxid, deferrals, now); derr != nil {
-					retErr = fmt.Errorf("mark deferred sessions: %w", derr)
-					finish(retErr)
-					return res, retErr
+			if hasChecker {
+				q := wechat.MessageQuery{}
+				if wm != nil && wm.LastTS > 0 {
+					q.WatermarkTS = wm.LastTS
+					q.WatermarkSeq = wm.LastSeq
+				} else if wm != nil && wm.LastSeq > 0 {
+					q.AfterSeq = wm.LastSeq
+				} else {
+					q.StartTime = effectiveFirstSyncFloor(floorTS, st)
 				}
+				has, perr := checker.HasMessages(ctx, acc.Wxid, talkerKey, q)
+				if ctx.Err() != nil {
+					return abortCanceled()
+				}
+				if perr != nil {
+					// Fail-safe: let processSession record the bounded read error
+					// and backoff instead of silently dropping the session.
+					candidates = append(candidates, sess)
+					continue
+				}
+				if has {
+					candidates = append(candidates, sess)
+				} else {
+					markProvenEmpty(talkerKey, st)
+				}
+				continue
 			}
-			res.SessionsDeferred = len(candidates) - len(selected)
-			candidates = selected
+			if sessionHasCandidate(sess, wm, st, floorTS) {
+				candidates = append(candidates, sess)
+			} else {
+				markProvenEmpty(talkerKey, st)
+			}
 		}
-		for _, sess := range candidates {
+
+		selected := candidates
+		var deferrals []store.SessionDeferral
+		if !hasWatchSessions(cfg.WatchSessions) && cfg.MaxSessions > 0 && len(candidates) > cfg.MaxSessions {
+			selected, deferrals = scheduleFairSessions(candidates, wmByTalker, stateByTalker, cfg.MaxSessions, now, floorTS)
+		}
+		selectedSet := make(map[string]struct{}, len(selected))
+		for _, sess := range selected {
+			selectedSet[strings.TrimSpace(sess.Username)] = struct{}{}
+		}
+		deferralSet := make(map[string]struct{}, len(deferrals))
+		for _, d := range deferrals {
+			deferralSet[strings.TrimSpace(d.Talker)] = struct{}{}
+		}
+		provenEmptySet := make(map[string]struct{}, len(provenEmpty))
+		for _, t := range provenEmpty {
+			provenEmptySet[t] = struct{}{}
+		}
+		var suspended []string
+		for talkerKey, st := range stateByTalker {
+			if !isDeferredHealthy(st) {
+				continue
+			}
+			if _, ok := selectedSet[talkerKey]; ok {
+				continue
+			}
+			if _, ok := deferralSet[talkerKey]; ok {
+				continue
+			}
+			if _, ok := provenEmptySet[talkerKey]; ok {
+				continue
+			}
+			suspended = append(suspended, talkerKey)
+		}
+		sort.Strings(suspended)
+		if len(deferrals) > 0 || len(provenEmpty) > 0 || len(suspended) > 0 {
+			if rerr := o.store.ReconcileSessionDeferrals(ctx, acc.Wxid, deferrals, provenEmpty, suspended, now); rerr != nil {
+				retErr = fmt.Errorf("reconcile deferred sessions: %w", rerr)
+				finish(retErr)
+				return res, retErr
+			}
+		}
+		healthyUnselected := 0
+		for _, d := range deferrals {
+			st := stateByTalker[strings.TrimSpace(d.Talker)]
+			if st == nil || (st.ConsecutiveFailures == 0 && st.LastStatus != store.SessionStatusFailed) {
+				healthyUnselected++
+			}
+		}
+		res.SessionsDeferred = healthyUnselected
+		for _, sess := range selected {
 			talkerKey := strings.TrimSpace(sess.Username)
 			var wmCopy *store.Watermark
 			if w := wmByTalker[talkerKey]; w != nil {
@@ -891,6 +1014,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			plannedJobs = append(plannedJobs, sessionJob{sess: sess, wm: wmCopy, pendingFloor: pending})
 		}
 	}
+	totalSessions = len(plannedJobs)
 
 	jobs := make(chan sessionJob)
 	var wg sync.WaitGroup
@@ -1271,6 +1395,12 @@ func (o *Orchestrator) processSession(
 	// maxMessages rows were returned). Only advance an existing watermark when
 	// the window is contiguous from the prior watermark position.
 	advanceAllowed := true
+	// Narrow rescan guard: a watermark-less talker protected by an older
+	// pending first-sync floor must never get a watermark from a narrower
+	// rescan window that could skip messages between pendingFloor and floorTS.
+	if mode == "rescan" && (wm == nil || (wm.LastTS <= 0 && wm.LastSeq <= 0)) && pendingFloor > 0 && floorTS > pendingFloor {
+		advanceAllowed = false
+	}
 	if q.Latest && wm != nil && (wm.LastTS > 0 || wm.LastSeq > 0) {
 		oldest := fresh[0]
 		if positionAfter(oldest.Time, oldest.Seq, wm.LastTS, wm.LastSeq) {
