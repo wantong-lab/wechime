@@ -248,6 +248,80 @@ SURFACE_BG_JS = """(selectors) => {
 }"""
 
 
+TRANSPARENCY_AUDIT_JS = """({scheme, kind}) => {
+  const root = document.documentElement;
+  const expectedStops = {
+    dark: { main: 'rgb(28, 46, 69)', float: 'rgb(27, 44, 66)', pill: 'rgb(27, 44, 66)' },
+    light: { main: 'rgb(220, 240, 255)', float: 'rgb(217, 236, 255)', pill: 'rgb(217, 236, 255)' },
+  };
+  const expectedStop = (expectedStops[scheme] || {})[kind] || '';
+  const previewBodyBgImage = getComputedStyle(document.body).backgroundImage || '';
+  const parseStops = (str) => {
+    const out = [];
+    const re = /rgba?\\(\\s*([\\d.]+)[,\\s]+([\\d.]+)[,\\s]+([\\d.]+)(?:[,\\s/]+([\\d.]+))?\\s*\\)/g;
+    let m;
+    while ((m = re.exec(str || ''))) {
+      out.push([parseFloat(m[1]), parseFloat(m[2]), parseFloat(m[3])]);
+    }
+    return out;
+  };
+  const previewStops = parseStops(previewBodyBgImage);
+  const preview = {
+    hasPreviewClass: root.classList.contains('is-browser-preview'),
+    windowAttr: root.dataset.window || '',
+    effectiveScheme: root.dataset.effectiveScheme || '',
+    bodyBackgroundImage: previewBodyBgImage,
+    expectedStop,
+    isRadialGradient: previewBodyBgImage.includes('radial-gradient'),
+    matchedExpectedStop: Boolean(expectedStop) && previewBodyBgImage.includes(expectedStop),
+    stops: previewStops,
+    avgStopLuminance: previewStops.length
+      ? Math.round(
+          (previewStops.reduce((sum, c) => sum + (c[0] + c[1] + c[2]) / 3, 0) / previewStops.length) * 100
+        ) / 100
+      : null,
+  };
+
+  const nodes = [
+    ['html', document.documentElement],
+    ['body', document.body],
+    ['#root', document.getElementById('root')],
+  ];
+  if (kind === 'pill') {
+    nodes.push(['.qq-pill-page', document.querySelector('.qq-pill-page')]);
+    nodes.push(['.qq-pill-root', document.querySelector('.qq-pill-root')]);
+  }
+  if (kind === 'float') {
+    nodes.push(['.qq-float-root', document.querySelector('.qq-float-root')]);
+    nodes.push(['.qq-float-scaler', document.querySelector('.qq-float-scaler')]);
+  }
+
+  const hadPreview = root.classList.contains('is-browser-preview');
+  const nonPreviewNodes = [];
+  try {
+    root.classList.remove('is-browser-preview');
+    void document.body.getBoundingClientRect();
+    for (const [selector, el] of nodes) {
+      if (!el) {
+        nonPreviewNodes.push({ selector, found: false, backgroundColor: null, backgroundImage: null });
+        continue;
+      }
+      void el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      nonPreviewNodes.push({
+        selector,
+        found: true,
+        backgroundColor: cs.backgroundColor,
+        backgroundImage: cs.backgroundImage,
+      });
+    }
+  } finally {
+    if (hadPreview) root.classList.add('is-browser-preview');
+  }
+  return { preview, hadPreview, nonPreviewNodes };
+}"""
+
+
 SEED_TASKS_JS = """(count) => {
   const KEY = 'wx-todo-studio:mock:v2';
   const raw = localStorage.getItem(KEY);
@@ -955,6 +1029,58 @@ def run_matrix(browser, base_url: str, out_dir: Path, report: dict, failures: li
                         shot_path = out_dir / KEY_PNGS[key]
                         page.screenshot(path=str(shot_path))
                         entry["screenshot"] = shot_path.name
+
+                    transparency = page.evaluate(TRANSPARENCY_AUDIT_JS, {"scheme": scheme, "kind": kind})
+                    entry["transparency"] = transparency
+                    preview = transparency["preview"]
+                    if not preview["hasPreviewClass"]:
+                        failures.append(f"matrix {label}: preview phase missing .is-browser-preview on html")
+                    if preview["windowAttr"] != kind:
+                        failures.append(
+                            f"matrix {label}: preview phase data-window={preview['windowAttr']!r}, expected {kind!r}"
+                        )
+                    if preview["effectiveScheme"] != scheme:
+                        failures.append(
+                            f"matrix {label}: preview phase data-effective-scheme={preview['effectiveScheme']!r}, "
+                            f"expected {scheme!r}"
+                        )
+                    preview_bg = preview["bodyBackgroundImage"]
+                    if not preview["isRadialGradient"]:
+                        failures.append(
+                            f"matrix {label}: preview body backgroundImage is not radial-gradient ({preview_bg[:120]!r})"
+                        )
+                    if not preview["matchedExpectedStop"]:
+                        failures.append(
+                            f"matrix {label}: preview body backgroundImage missing expected {scheme}/{kind} stop "
+                            f"{preview['expectedStop']!r} ({preview_bg[:160]!r})"
+                        )
+                    avg_stop = preview["avgStopLuminance"]
+                    if avg_stop is None:
+                        failures.append(
+                            f"matrix {label}: preview body backgroundImage has no parseable RGB stops "
+                            f"({preview_bg[:160]!r})"
+                        )
+                    elif scheme == "dark" and float(avg_stop) >= DARK_LUMINANCE_MAX:
+                        failures.append(
+                            f"matrix {label}: dark preview body backdrop too bright "
+                            f"(avg stop RGB {avg_stop} >= {DARK_LUMINANCE_MAX})"
+                        )
+                    elif scheme == "light" and float(avg_stop) <= DARK_LUMINANCE_MAX:
+                        failures.append(
+                            f"matrix {label}: light preview body backdrop too dark "
+                            f"(avg stop RGB {avg_stop} <= {DARK_LUMINANCE_MAX})"
+                        )
+                    for node in transparency["nonPreviewNodes"]:
+                        selector = node["selector"]
+                        if not node["found"]:
+                            failures.append(f"matrix {label}: non-preview transparency node missing {selector}")
+                            continue
+                        if node["backgroundColor"] != "rgba(0, 0, 0, 0)" or node["backgroundImage"] != "none":
+                            failures.append(
+                                f"matrix {label}: non-preview transparency regression on {selector}: "
+                                f"backgroundColor={node['backgroundColor']!r} backgroundImage={node['backgroundImage']!r}"
+                            )
+
                     matrix.append(entry)
                     print(
                         f"ui_motion_audit: matrix {label} -> overflow=({dom['docOverflow']},{dom['bodyOverflow']}) "
