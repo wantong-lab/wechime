@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { Task } from '../api/types';
+import { MockCoreClient } from '../api/mock';
+import type { DailyDigestCounts, Task } from '../api/types';
 import {
   collectChatGroups,
   completionPercent,
@@ -8,6 +9,8 @@ import {
   DEFAULT_TASK_FILTER,
   filterAndSortTasks,
   filterTasks,
+  formatDailyDigestToast,
+  groupTasksByBucket,
   isOverdue,
   matchesQuickView,
   pickNextUrgentTask,
@@ -236,5 +239,230 @@ describe('stats & aggregates', () => {
     expect(fallback.completed_at).toBe(1797822000);
     expect(fallback.source_account).toBe('wxid_me');
     expect(fallback.deadline_date).toBe('2026-12-25');
+  });
+});
+
+describe('daily digest toast formatting', () => {
+  const counts = (overrides: Partial<DailyDigestCounts> = {}): DailyDigestCounts => ({
+    overdue: 0,
+    today: 0,
+    upcoming: 0,
+    later: 0,
+    doneToday: 0,
+    ...overrides,
+  });
+
+  it('reports an empty digest when no buckets have tasks', () => {
+    expect(formatDailyDigestToast(counts())).toBe('已复制全部待办简报 · 当前无待办');
+  });
+
+  it('keeps completed-today outside the active-todo total for done-only digests', () => {
+    expect(formatDailyDigestToast(counts({ doneToday: 2 }))).toBe('已复制全部待办简报 · 当前无待办 · 今日完成 2');
+  });
+
+  it('formats later-only and single-bucket active digests', () => {
+    expect(formatDailyDigestToast(counts({ later: 5, doneToday: 2 }))).toBe(
+      '已复制全部待办简报 · 待办 5（稍后 5） · 今日完成 2',
+    );
+    expect(formatDailyDigestToast(counts({ overdue: 3 }))).toBe('已复制全部待办简报 · 待办 3（过期 3）');
+    expect(formatDailyDigestToast(counts({ today: 2 }))).toBe('已复制全部待办简报 · 待办 2（今日 2）');
+    expect(formatDailyDigestToast(counts({ upcoming: 4 }))).toBe('已复制全部待办简报 · 待办 4（临期 4）');
+  });
+
+  it('conserves all five buckets and keeps 今日完成 outside the parentheses', () => {
+    const text = formatDailyDigestToast(counts({ overdue: 1, today: 2, upcoming: 3, later: 4, doneToday: 5 }));
+    expect(text).toBe('已复制全部待办简报 · 待办 10（过期 1 · 今日 2 · 临期 3 · 稍后 4） · 今日完成 5');
+    expect(text).toMatch(/待办 10（[^）]+） · 今日完成 5$/);
+  });
+
+  it('clamps negative, fractional, NaN and infinite buckets individually before summing', () => {
+    expect(
+      formatDailyDigestToast(
+        counts({ overdue: -3, today: Number.NaN, upcoming: 2.9, later: Number.POSITIVE_INFINITY, doneToday: -1 }),
+      ),
+    ).toBe('已复制全部待办简报 · 待办 2（临期 2）');
+    expect(formatDailyDigestToast(counts({ doneToday: Number.NaN }))).toBe('已复制全部待办简报 · 当前无待办');
+    expect(formatDailyDigestToast(counts({ overdue: 1, doneToday: -5 }))).toBe(
+      '已复制全部待办简报 · 待办 1（过期 1）',
+    );
+    expect(formatDailyDigestToast(counts({ later: Number.NaN, doneToday: Number.POSITIVE_INFINITY }))).toBe(
+      '已复制全部待办简报 · 当前无待办',
+    );
+  });
+});
+
+describe('groupTasksByBucket calendar-day alignment', () => {
+  const bucketsById = (tasks: readonly Task[], now: Date): Record<string, string[]> => {
+    const result: Record<string, string[]> = {};
+    for (const bucket of groupTasksByBucket(tasks, now)) {
+      result[bucket.key] = bucket.tasks.map((task) => task.id);
+    }
+    return result;
+  };
+
+  it('puts local Day+3 23:59 in upcoming and Day+4 00:00 in later', () => {
+    const now = new Date(2026, 11, 23, 10, 0, 0); // Wed Dec 23 10:00 local
+    const tasks: Task[] = [
+      makeTask({ id: 'day-plus-3-end', deadline: new Date(2026, 11, 26, 23, 59, 0).toISOString() }),
+      makeTask({ id: 'day-plus-4-start', deadline: new Date(2026, 11, 27, 0, 0, 0).toISOString() }),
+      makeTask({ id: 'day-plus-4-noon', deadline: new Date(2026, 11, 27, 12, 0, 0).toISOString() }),
+      makeTask({ id: 'day-plus-1-start', deadline: new Date(2026, 11, 24, 0, 0, 0).toISOString() }),
+    ];
+    const buckets = bucketsById(tasks, now);
+    expect(buckets.upcoming).toEqual(['day-plus-3-end', 'day-plus-1-start']);
+    expect(buckets.later).toEqual(['day-plus-4-start', 'day-plus-4-noon']);
+  });
+
+  it('uses local calendar arithmetic across DST spring-forward and fall-back boundaries', () => {
+    // US spring-forward 2026-03-08: a naive now+72h window would end mid-day Mar 9.
+    const springNow = new Date(2026, 2, 6, 12, 0, 0);
+    const spring = bucketsById(
+      [
+        makeTask({ id: 'spring-day-plus-3', deadline: new Date(2026, 2, 9, 23, 59, 0).toISOString() }),
+        makeTask({ id: 'spring-day-plus-4', deadline: new Date(2026, 2, 10, 0, 0, 0).toISOString() }),
+      ],
+      springNow,
+    );
+    expect(spring.upcoming).toEqual(['spring-day-plus-3']);
+    expect(spring.later).toEqual(['spring-day-plus-4']);
+
+    // US fall-back 2026-11-01: a naive now+72h window would end before Day+3 23:59.
+    const fallNow = new Date(2026, 9, 30, 12, 0, 0);
+    const fall = bucketsById(
+      [
+        makeTask({ id: 'fall-day-plus-3', deadline: new Date(2026, 10, 2, 23, 59, 0).toISOString() }),
+        makeTask({ id: 'fall-day-plus-4', deadline: new Date(2026, 10, 3, 0, 0, 0).toISOString() }),
+      ],
+      fallNow,
+    );
+    expect(fall.upcoming).toEqual(['fall-day-plus-3']);
+    expect(fall.later).toEqual(['fall-day-plus-4']);
+  });
+
+  it('keeps distant advance_pin reminders in upcoming', () => {
+    const now = new Date(2026, 11, 23, 10, 0, 0);
+    const tasks = [
+      makeTask({ id: 'advance-far', deadline: new Date(2026, 11, 30, 10, 0, 0).toISOString(), urgency: 'advance_pin' }),
+      makeTask({ id: 'later-far', deadline: new Date(2026, 11, 30, 10, 0, 0).toISOString() }),
+    ];
+    const buckets = bucketsById(tasks, now);
+    expect(buckets.upcoming).toEqual(['advance-far']);
+    expect(buckets.later).toEqual(['later-far']);
+  });
+});
+
+describe('MockCoreClient digest parity', () => {
+  it('preserves original completedAt on repeat completion and does not inflate doneToday', async () => {
+    const fixedNow = new Date(2026, 11, 23, 10, 0, 0);
+    const mock = new MockCoreClient({
+      now: fixedNow,
+      latencyMs: 0,
+      syncDurationMs: 0,
+      persist: false,
+      broadcast: false,
+    });
+    try {
+      const oldCompleted = new Date(2026, 11, 20, 9, 0, 0);
+      const restored = await mock.restoreTask({
+        title: '三天前已完成',
+        status: 'done',
+        created_at: Math.floor(new Date(2026, 11, 18, 9, 0, 0).getTime() / 1000),
+        completed_at: Math.floor(oldCompleted.getTime() / 1000),
+      });
+      expect(restored.completedAt).toBe(oldCompleted.toISOString());
+      expect((await mock.getDailyDigest()).counts.doneToday).toBe(0);
+
+      // Repeat completion via updateTask must keep the original completedAt.
+      const repeated = await mock.updateTask(restored.id, { status: 'done' });
+      expect(repeated.completedAt).toBe(oldCompleted.toISOString());
+      expect(repeated.updatedAt).toBe(fixedNow.toISOString());
+      expect((await mock.getDailyDigest()).counts.doneToday).toBe(0);
+
+      // Repeat completion via bulkTasks must also keep the original completedAt.
+      const bulk = await mock.bulkTasks([restored.id], 'done');
+      expect(bulk).toEqual({ ok: true, affected: 1, action: 'done', affectedIds: [restored.id] });
+      const afterBulk = (await mock.listTasks()).tasks.find((task) => task.id === restored.id);
+      expect(afterBulk?.completedAt).toBe(oldCompleted.toISOString());
+      expect((await mock.getDailyDigest()).counts.doneToday).toBe(0);
+
+      // A task genuinely completed today is counted exactly once.
+      const fresh = await mock.createTask({ title: '今天完成' });
+      const completedToday = await mock.updateTask(fresh.id, { status: 'done' });
+      expect(completedToday.completedAt).toBe(fixedNow.toISOString());
+      expect((await mock.getDailyDigest()).counts.doneToday).toBe(1);
+    } finally {
+      mock.dispose();
+    }
+  });
+
+  it('falls back to updatedAt in mock digest when legacy completedAt is null', async () => {
+    const fixedNow = new Date(2026, 11, 23, 10, 0, 0);
+    // Seed a persisted snapshot whose done task predates completedAt tracking.
+    localStorage.setItem(
+      'wx-todo-studio:mock:v2',
+      JSON.stringify({
+        version: 2,
+        tasks: [
+          {
+            id: 'legacy-done',
+            title: '旧版已完成任务',
+            detail: '',
+            status: 'done',
+            priority: 'normal',
+            platform: 'manual',
+            chatId: null,
+            chatName: null,
+            senderName: null,
+            deadline: null,
+            deadlineRaw: null,
+            leadDays: 0,
+            leadDeadline: null,
+            urgency: 'normal',
+            createdAt: '2026-12-20T01:00:00.000Z',
+            updatedAt: fixedNow.toISOString(),
+            completedAt: null,
+          },
+          {
+            id: 'old-done-edited',
+            title: '旧完成今日被编辑',
+            detail: '',
+            status: 'done',
+            priority: 'normal',
+            platform: 'manual',
+            chatId: null,
+            chatName: null,
+            senderName: null,
+            deadline: null,
+            deadlineRaw: null,
+            leadDays: 0,
+            leadDeadline: null,
+            urgency: 'normal',
+            createdAt: '2026-12-20T01:00:00.000Z',
+            updatedAt: fixedNow.toISOString(),
+            completedAt: '2026-12-21T09:00:00.000Z',
+          },
+        ],
+        config: {},
+        runs: [],
+        runSeq: 2,
+        lastSync: null,
+      }),
+    );
+    const mock = new MockCoreClient({
+      now: fixedNow,
+      latencyMs: 0,
+      syncDurationMs: 0,
+      persist: true,
+      broadcast: false,
+    });
+    try {
+      const digest = await mock.getDailyDigest();
+      expect(digest.counts.doneToday).toBe(1);
+      expect(digest.markdown).toContain('旧版已完成任务');
+      expect(digest.markdown).not.toContain('旧完成今日被编辑');
+    } finally {
+      mock.dispose();
+      localStorage.removeItem('wx-todo-studio:mock:v2');
+    }
   });
 });

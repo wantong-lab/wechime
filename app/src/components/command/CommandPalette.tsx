@@ -156,10 +156,10 @@ export function CommandPalette({ onClose }: CommandPaletteProps) {
       },
       {
         key: 'act:digest',
-        label: '复制今日待办简报',
-        hint: '复制今日待办简报到剪贴板',
+        label: '复制全部待办简报',
+        hint: '复制全部待办简报到剪贴板',
         icon: 'mail',
-        keywords: 'digest 简报 今日待办 复制 总结 daily markdown',
+        keywords: 'digest 简报 全部待办 今日待办 复制 总结 daily markdown',
         run: () => {
           onClose();
           void copyDailyDigest();
