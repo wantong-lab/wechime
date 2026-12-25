@@ -245,6 +245,82 @@ describe('QQ2007Sidebar slot', () => {
     expect(props.onSearch).toHaveBeenCalledWith('周报');
   });
 
+  it('uses stable chat keys for filtering while keeping the human label', () => {
+    const props = sidebarProps({
+      chatGroups: [
+        { key: 'id:acct:123%40chatroom', name: '项目交付群', count: 2, total: 3 },
+        { key: 'name:行政通知群', name: '行政通知群', count: 1, total: 1 },
+      ],
+    });
+    const { container } = render(<qq2007Theme.slots.Sidebar {...props} />);
+    const row = container.querySelector('[data-chat="项目交付群"]') as HTMLElement;
+    expect(row.getAttribute('data-chat-key')).toBe('id:acct:123%40chatroom');
+    expect(row.textContent).toContain('项目交付群');
+    fireEvent.click(row);
+    expect(props.onChat).toHaveBeenCalledWith('id:acct:123%40chatroom');
+  });
+
+  it('marks a chat active by key or legacy name and toggles it off', () => {
+    const onChat = vi.fn();
+    const chatGroups = [{ key: 'id:acct:123%40chatroom', name: '项目交付群', count: 1, total: 1 }];
+    const { rerender } = render(
+      <qq2007Theme.slots.Sidebar
+        {...sidebarProps({
+          filter: { quickView: 'all', platform: 'wechat', chat: 'id:acct:123%40chatroom', q: '' },
+          chatGroups,
+          onChat,
+        })}
+      />,
+    );
+    const row = document.querySelector('[data-chat="项目交付群"]') as HTMLElement;
+    expect(row.className).toContain('is-active');
+    fireEvent.click(row);
+    expect(onChat).toHaveBeenCalledWith(null);
+
+    rerender(
+      <qq2007Theme.slots.Sidebar
+        {...sidebarProps({
+          filter: { quickView: 'all', platform: 'wechat', chat: '项目交付群', q: '' },
+          chatGroups,
+          onChat,
+        })}
+      />,
+    );
+    expect((document.querySelector('[data-chat="项目交付群"]') as HTMLElement).className).toContain('is-active');
+  });
+
+  it('toggles the bottom scroll fade only while content overflows below', () => {
+    const { container } = render(<qq2007Theme.slots.Sidebar {...sidebarProps()} />);
+    const scroll = container.querySelector('.qq-sidebar__scroll') as HTMLElement;
+    let scrollTop = 0;
+    Object.defineProperty(scroll, 'scrollHeight', { configurable: true, value: 600 });
+    Object.defineProperty(scroll, 'clientHeight', { configurable: true, value: 400 });
+    Object.defineProperty(scroll, 'scrollTop', {
+      configurable: true,
+      get: () => scrollTop,
+      set: (value: number) => {
+        scrollTop = value;
+      },
+    });
+    expect(scroll.getAttribute('data-scroll-bottom-fade')).toBeNull();
+
+    fireEvent.scroll(scroll);
+    expect(scroll.getAttribute('data-scroll-bottom-fade')).toBe('true');
+
+    scrollTop = 200;
+    fireEvent.scroll(scroll);
+    expect(scroll.getAttribute('data-scroll-bottom-fade')).toBeNull();
+
+    scrollTop = 0;
+    fireEvent.scroll(scroll);
+    expect(scroll.getAttribute('data-scroll-bottom-fade')).toBe('true');
+
+    // Window resize recomputes overflow state as well.
+    scrollTop = 200;
+    fireEvent(window, new Event('resize'));
+    expect(scroll.getAttribute('data-scroll-bottom-fade')).toBeNull();
+  });
+
   it('collapses groups and the whole sidebar rail', () => {
     const props = sidebarProps();
     const { container } = render(<qq2007Theme.slots.Sidebar {...props} />);

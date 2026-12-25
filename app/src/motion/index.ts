@@ -8,3 +8,5 @@ export type { SlidingIndicatorOptions, SlidingIndicatorResult } from './useSlidi
 export { useValueBump } from './useValueBump';
 export { Collapsible } from './Collapsible';
 export type { CollapsibleProps } from './Collapsible';
+export { resolveEffectiveColorScheme, syncEffectiveColorScheme } from './colorScheme';
+export type { EffectiveColorScheme } from './colorScheme';

@@ -3,6 +3,12 @@ import { createRoot } from 'react-dom/client';
 import './styles/base.css';
 import { App } from './App';
 import { isTauriRuntime } from './api/client';
+import { syncEffectiveColorScheme } from './motion';
+
+const disposeColorScheme = syncEffectiveColorScheme();
+if (import.meta.hot) {
+  import.meta.hot.dispose(disposeColorScheme);
+}
 
 if (typeof document !== 'undefined') {
   document.documentElement.classList.toggle('is-browser-preview', !isTauriRuntime());

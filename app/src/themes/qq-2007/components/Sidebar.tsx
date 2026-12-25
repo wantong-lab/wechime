@@ -1,4 +1,4 @@
-import { useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import type { TaskPlatform } from '../../../api/types';
 import { Collapsible } from '../../../motion';
 import type { ChatGroupItem, SidebarProps } from '../../types';
@@ -56,19 +56,47 @@ export function QQ2007Sidebar({
 }: SidebarProps) {
   const [open, setOpen] = useState(true);
   const [showAllChats, setShowAllChats] = useState(false);
+  const [hasBottomOverflow, setHasBottomOverflow] = useState(false);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const primaryChats = chatGroups.slice(0, 4);
   const extraChats = chatGroups.slice(4);
 
+  useEffect(() => {
+    if (!open) return;
+    const el = scrollRef.current;
+    if (!el) return;
+    const update = (): void => {
+      const next = el.scrollHeight - el.scrollTop - el.clientHeight > 2;
+      setHasBottomOverflow((prev) => (prev === next ? prev : next));
+    };
+    update();
+    el.addEventListener('scroll', update, { passive: true });
+    window.addEventListener('resize', update);
+    let observer: ResizeObserver | null = null;
+    if (typeof ResizeObserver === 'function') {
+      observer = new ResizeObserver(() => update());
+      observer.observe(el);
+      for (const child of Array.from(el.children)) observer.observe(child);
+    }
+    return () => {
+      el.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      observer?.disconnect();
+    };
+  }, [open, chatGroups.length, showAllChats]);
+
   const renderChat = (chat: ChatGroupItem) => {
-    const active = filter.chat === chat.name && filter.platform === 'wechat';
+    const itemKey = chat.key ?? chat.name;
+    const active = (filter.chat === itemKey || filter.chat === chat.name) && filter.platform === 'wechat';
     return (
       <button
-        key={chat.name}
+        key={itemKey}
         type="button"
         className={`qq-group__row qq-group__row--chat${active ? ' is-active' : ''}`}
-        onClick={() => onChat(active ? null : chat.name)}
+        onClick={() => onChat(active ? null : itemKey)}
         title={`${chat.name} · 待办 ${chat.count} / 共 ${chat.total}`}
         data-chat={chat.name}
+        data-chat-key={itemKey}
       >
         <span className="qq-chat-dot" aria-hidden="true" />
         <span className="qq-group__label qq-group__label--truncate">{chat.name}</span>
@@ -115,7 +143,11 @@ export function QQ2007Sidebar({
         </button>
       </div>
 
-      <div className="qq-sidebar__scroll">
+      <div
+        className="qq-sidebar__scroll"
+        ref={scrollRef}
+        data-scroll-bottom-fade={hasBottomOverflow ? 'true' : undefined}
+      >
         <CollapsibleGroup title="快捷视图" icon="star" badge={String(quickViews.find((q) => q.id === 'all')?.count ?? 0)}>
           {quickViews.map((item) => {
             const active = activeView === 'tasks' && filter.quickView === item.id;

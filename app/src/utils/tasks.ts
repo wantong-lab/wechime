@@ -77,14 +77,42 @@ export function matchesQuickView(task: Task, quickView: QuickView, now: Date = n
   }
 }
 
+/**
+ * Stable chat filter key for a WeChat task: `id:<account>:<chatId>` when a
+ * chat id is present, otherwise legacy `name:<chatName>`.
+ */
+export function taskChatFilterKey(task: Task): string | null {
+  if (task.platform !== 'wechat') return null;
+  const chatId = task.chatId?.trim();
+  if (chatId) {
+    return `id:${encodeURIComponent((task.sourceAccount ?? '').trim())}:${encodeURIComponent(chatId)}`;
+  }
+  const chatName = task.chatName?.trim();
+  if (chatName) return `name:${chatName}`;
+  return null;
+}
+
 export function filterTasks(tasks: readonly Task[], filter: TaskFilter, now: Date = new Date()): Task[] {
   const query = filter.q.trim().toLowerCase();
   return tasks.filter((task) => {
     if (!matchesQuickView(task, filter.quickView, now)) return false;
     if (filter.platform !== 'all' && task.platform !== filter.platform) return false;
-    if (filter.chat && task.chatName !== filter.chat) return false;
+    if (filter.chat) {
+      if (filter.chat.startsWith('id:') || filter.chat.startsWith('name:')) {
+        if (taskChatFilterKey(task) !== filter.chat) return false;
+      } else if (task.chatName !== filter.chat && task.chatId !== filter.chat) {
+        return false;
+      }
+    }
     if (query) {
-      const haystack = [task.title, task.detail, task.chatName ?? '', task.senderName ?? '', task.deadlineRaw ?? '']
+      const haystack = [
+        task.title,
+        task.detail,
+        task.chatName ?? '',
+        task.chatId ?? '',
+        task.senderName ?? '',
+        task.deadlineRaw ?? '',
+      ]
         .join('\n')
         .toLowerCase();
       if (!haystack.includes(query)) return false;
@@ -167,18 +195,33 @@ export function completionPercent(stats: Pick<TaskStats, 'todo' | 'done'>): numb
   return Math.round((stats.done / total) * 100);
 }
 
-/** Collect chat/group source names with todo counts, sorted stably. */
-export function collectChatGroups(tasks: readonly Task[]): Array<{ name: string; count: number; total: number }> {
-  const map = new Map<string, { count: number; total: number }>();
+/** Collect chat/group source keys with todo counts, sorted stably. */
+export function collectChatGroups(
+  tasks: readonly Task[],
+): Array<{ key: string; name: string; count: number; total: number }> {
+  const map = new Map<string, { key: string; name: string; count: number; total: number; rank: number }>();
   for (const task of tasks) {
-    if (task.platform !== 'wechat' || !task.chatName) continue;
-    const entry = map.get(task.chatName) ?? { count: 0, total: 0 };
+    const key = taskChatFilterKey(task);
+    if (!key) continue;
+    const chatName = (task.chatName ?? '').trim();
+    const chatId = (task.chatId ?? '').trim();
+    const label = chatName || chatId;
+    if (!label) continue;
+    // Prefer a readable non-@chatroom chatName, then any chatName, then chatId.
+    const rank = chatName ? (chatName.endsWith('@chatroom') ? 1 : 2) : 0;
+    let entry = map.get(key);
+    if (!entry) {
+      entry = { key, name: label, count: 0, total: 0, rank };
+      map.set(key, entry);
+    } else if (rank > entry.rank) {
+      entry.name = label;
+      entry.rank = rank;
+    }
     entry.total += 1;
     if (task.status === 'todo') entry.count += 1;
-    map.set(task.chatName, entry);
   }
-  return [...map.entries()]
-    .map(([name, value]) => ({ name, ...value }))
+  return [...map.values()]
+    .map(({ key, name, count, total }) => ({ key, name, count, total }))
     .sort((a, b) => b.count - a.count || b.total - a.total || a.name.localeCompare(b.name, 'zh-Hans-CN'));
 }
 
@@ -372,7 +415,9 @@ export function taskToRestoreInput(task: Task): TaskRestoreInput {
   };
   if (task.detail) snapshot.detail = task.detail;
   if (task.deadlineRaw !== null) snapshot.deadline_raw = task.deadlineRaw;
-  if (task.chatName) snapshot.source_chat_name = task.chatName;
+  // Never write a synthesized display name back into the persisted source chat name.
+  const persistedChatName = task.rawChatName !== undefined ? task.rawChatName : task.chatName;
+  if (persistedChatName) snapshot.source_chat_name = persistedChatName;
   if (task.senderName) snapshot.source_sender = task.senderName;
   if (task.chatId) snapshot.source_talker = task.chatId;
   if (task.sourceAccount) snapshot.source_account = task.sourceAccount;

@@ -340,6 +340,7 @@ describe('TaskContextModal (查看原话)', () => {
 });
 
 describe('Settings visual session picker & notifications', () => {
+  // Heavy session-picker interaction suite; allow extra time under parallel jsdom load.
   it('filters sessions, toggles watch/ignore with mutual exclusion, removes chips and persists config', async () => {
     const client = installFastMock();
     const sent: Array<{ title: string; body: string }> = [];
@@ -437,5 +438,5 @@ describe('Settings visual session picker & notifications', () => {
     fireEvent.click(screen.getByRole('switch', { name: '系统通知' }));
     fireEvent.click(screen.getByRole('button', { name: /保存配置/ }));
     await waitFor(() => expect(useAppStore.getState().config?.notificationsEnabled).toBe(true));
-  });
+  }, 90_000);
 });

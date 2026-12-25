@@ -47,6 +47,7 @@ describe('normalizeTask', () => {
       platform: 'wechat',
       chatId: '123@chatroom',
       chatName: '项目交付群',
+      rawChatName: '项目交付群',
       senderName: '陈经理',
       deadline: '2026-12-25T10:00:00.000Z',
       deadlineRaw: '周五 18:00',
@@ -119,7 +120,37 @@ describe('normalizeTask', () => {
     const task = normalizeTask({ id: 'tsk_3', title: '旧格式', source: '实验室周会群', priority: 'medium' });
     expect(task.platform).toBe('wechat');
     expect(task.chatName).toBe('实验室周会群');
+    expect(task.rawChatName).toBe('实验室周会群');
     expect(task.priority).toBe('normal');
+  });
+
+  it('keeps the persisted raw chat name separate from a synthesized display name', () => {
+    const task = normalizeTask({
+      id: 'tsk_display',
+      title: '群聊待办',
+      platform: 'wechat',
+      chat_id: '123@chatroom',
+      source_talker_name: '123@chatroom',
+      source_talker_display_name: '项目交付群',
+    });
+    expect(task.chatName).toBe('项目交付群');
+    expect(task.rawChatName).toBe('123@chatroom');
+
+    const camel = normalizeTask({
+      id: 'tsk_display_camel',
+      title: '群聊待办',
+      platform: 'wechat',
+      chatId: '456@chatroom',
+      source_talker_name: '456@chatroom',
+      sourceTalkerDisplayName: '行政通知群',
+    });
+    expect(camel.chatName).toBe('行政通知群');
+    expect(camel.rawChatName).toBe('456@chatroom');
+
+    // Without a display name the raw name is used for both fields.
+    const rawOnly = normalizeTask({ id: 'tsk_raw', title: '原始群名', platform: 'wechat', chat_name: '实验室周会群' });
+    expect(rawOnly.chatName).toBe('实验室周会群');
+    expect(rawOnly.rawChatName).toBe('实验室周会群');
   });
 
   it('treats manual keyword sources as manual and defaults missing platform to manual', () => {
@@ -380,6 +411,23 @@ describe('normalizeWechatSessions', () => {
     });
     expect(normalizeWechatSessions({ available: false, sessions: [] })).toEqual({ available: false, sessions: [] });
     expect(normalizeWechatSessions(null)).toEqual({ available: true, sessions: [] });
+  });
+
+  it('marks synthesized session names only when the wire flag is true', () => {
+    const result = normalizeWechatSessions({
+      sessions: [
+        { talker: '123@chatroom', name: '综合通知群', is_group: true, name_synthesized: true },
+        { talker: '456@chatroom', name: '项目交付群', is_group: true, nameSynthesized: true },
+        { talker: '789@chatroom', name: '实验室周会群', is_group: true, name_synthesized: false },
+        { talker: '000@chatroom', name: '行政通知群', is_group: true },
+      ],
+    });
+    expect(result.sessions[0]).toMatchObject({ talker: '123@chatroom', name: '综合通知群', nameSynthesized: true });
+    expect(result.sessions[1]).toMatchObject({ talker: '456@chatroom', name: '项目交付群', nameSynthesized: true });
+    expect(result.sessions[2].nameSynthesized).toBeUndefined();
+    expect(result.sessions[3].nameSynthesized).toBeUndefined();
+    expect('nameSynthesized' in result.sessions[2]).toBe(false);
+    expect('nameSynthesized' in result.sessions[3]).toBe(false);
   });
 });
 

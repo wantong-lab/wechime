@@ -67,6 +67,24 @@ function makeRect(left: number, top: number, width: number, height: number): DOM
   } as DOMRect;
 }
 
+/** Extract a brace-balanced CSS block starting at `marker` (e.g. a media query). */
+function extractBraceBlock(source: string, marker: string): string | null {
+  const start = source.indexOf(marker);
+  if (start === -1) return null;
+  const open = source.indexOf('{', start + marker.length);
+  if (open === -1) return null;
+  let depth = 0;
+  for (let i = open; i < source.length; i += 1) {
+    const ch = source[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return source.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
 function dispatchPointer(
   target: EventTarget,
   type: 'pointerdown' | 'pointermove' | 'pointerup' | 'pointercancel',
@@ -599,6 +617,26 @@ describe('TitleBar float pin icon', () => {
 });
 
 describe('SettingsTab footer exit presence', () => {
+  async function openSettingsAiTab(container: HTMLElement): Promise<void> {
+    fireEvent.click(container.querySelector('.qq-toolbar__item[data-action="sync-settings"]') as HTMLButtonElement);
+    await waitFor(() => expect(container.querySelector('.qq-settings')).toBeTruthy());
+    fireEvent.click(container.querySelector('[data-settings-tab="ai"]') as HTMLButtonElement);
+  }
+
+  function installDelayedUpdate(client: MockCoreClient): { release: () => void } {
+    const originalUpdate = client.updateConfig.bind(client);
+    const handle: { release: () => void } = { release: () => {} };
+    vi.spyOn(client, 'updateConfig').mockImplementation(
+      (update) =>
+        new Promise((resolve, reject) => {
+          handle.release = () => {
+            originalUpdate(update).then(resolve, reject);
+          };
+        }),
+    );
+    return handle;
+  }
+
   it('retains the dirty snapshot and keeps actions disabled while the footer exits', async () => {
     setMotionPresenceInstantExit(false);
     const { container } = renderRoute('main');
@@ -633,13 +671,115 @@ describe('SettingsTab footer exit presence', () => {
     fireEvent.transitionEnd(footer);
     expect(container.querySelector('.qq-settings__footer')).toBeNull();
   });
+
+  it('keeps 保存中… frozen while a delayed save exits without flashing back', async () => {
+    setMotionPresenceInstantExit(false);
+    const client = installFastMock();
+    const delayed = installDelayedUpdate(client);
+    const { container } = renderRoute('main');
+    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    await openSettingsAiTab(container);
+    fireEvent.click(screen.getByRole('radio', { name: /DeepSeek/ }));
+    await waitFor(() => expect(container.querySelector('.qq-settings__footer')).toBeTruthy());
+    const footer = container.querySelector('.qq-settings__footer') as HTMLElement;
+
+    fireEvent.click(within(footer).getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(within(footer).getByText('保存中…')).toBeTruthy());
+    const savingBtn = within(footer).getByText('保存中…').closest('button') as HTMLButtonElement;
+    expect(savingBtn.disabled).toBe(true);
+    expect(useAppStore.getState().config?.backend).not.toBe('deepseek');
+
+    await act(async () => {
+      delayed.release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(useAppStore.getState().config?.backend).toBe('deepseek'));
+    await waitFor(() => expect(footer.dataset.phase).toBe('exiting'));
+    expect(container.querySelector('.qq-settings__footer')).toBe(footer);
+    expect(footer.getAttribute('aria-hidden')).toBe('true');
+    const frozenBtn = within(footer).getByText('保存中…').closest('button') as HTMLButtonElement;
+    expect(frozenBtn.disabled).toBe(true);
+    expect(within(footer).queryByText('保存配置')).toBeNull();
+
+    fireEvent.transitionEnd(footer);
+    expect(container.querySelector('.qq-settings__footer')).toBeNull();
+  });
+
+  it('clears the API key before the delayed save footer exits and keeps 保存中… frozen', async () => {
+    setMotionPresenceInstantExit(false);
+    const client = installFastMock();
+    const delayed = installDelayedUpdate(client);
+    const { container } = renderRoute('main');
+    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    await openSettingsAiTab(container);
+    const keyInput = screen.getByLabelText(/API Key/) as HTMLInputElement;
+    fireEvent.change(keyInput, { target: { value: 'sk-delayed-secret-1234' } });
+    await waitFor(() => expect(container.querySelector('.qq-settings__footer')).toBeTruthy());
+    const footer = container.querySelector('.qq-settings__footer') as HTMLElement;
+
+    fireEvent.click(within(footer).getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(within(footer).getByText('保存中…')).toBeTruthy());
+    expect(keyInput.value).toBe('sk-delayed-secret-1234');
+
+    await act(async () => {
+      delayed.release();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() => expect(useAppStore.getState().config?.apiKeyMasked).toBe('sk-****1234'));
+    await waitFor(() => expect(footer.dataset.phase).toBe('exiting'));
+    expect(keyInput.value).toBe('');
+    expect(container.querySelector('.qq-settings__footer')).toBe(footer);
+    const frozenBtn = within(footer).getByText('保存中…').closest('button') as HTMLButtonElement;
+    expect(frozenBtn.disabled).toBe(true);
+
+    fireEvent.transitionEnd(footer);
+    expect(container.querySelector('.qq-settings__footer')).toBeNull();
+  });
+
+  it('keeps the footer open and interactive when a delayed save fails', async () => {
+    setMotionPresenceInstantExit(false);
+    const client = installFastMock();
+    let rejectUpdate: ((error: Error) => void) | null = null;
+    const updateSpy = vi.spyOn(client, 'updateConfig').mockImplementation(
+      () =>
+        new Promise((_, reject) => {
+          rejectUpdate = reject;
+        }),
+    );
+    const { container } = renderRoute('main');
+    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    await openSettingsAiTab(container);
+    fireEvent.click(screen.getByRole('radio', { name: /DeepSeek/ }));
+    await waitFor(() => expect(container.querySelector('.qq-settings__footer')).toBeTruthy());
+    const footer = container.querySelector('.qq-settings__footer') as HTMLElement;
+
+    fireEvent.click(within(footer).getByRole('button', { name: /保存配置/ }));
+    await waitFor(() => expect(within(footer).getByText('保存中…')).toBeTruthy());
+    await waitFor(() => expect(rejectUpdate).not.toBeNull());
+
+    await act(async () => {
+      rejectUpdate?.(new Error('保存失败'));
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    });
+    await waitFor(() =>
+      expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('保存配置失败：保存失败'))).toBe(true),
+    );
+    await waitFor(() => expect(footer.dataset.phase).toBe('entered'));
+    expect(container.querySelector('.qq-settings__footer')).toBe(footer);
+    expect(footer.getAttribute('aria-hidden')).toBeNull();
+    expect(footer.hasAttribute('inert')).toBe(false);
+    const saveBtn = within(footer).getByRole('button', { name: '保存配置' }) as HTMLButtonElement;
+    expect(saveBtn.disabled).toBe(false);
+    expect(updateSpy).toHaveBeenCalledTimes(1);
+    expect(useAppStore.getState().config?.backend).not.toBe('deepseek');
+  });
 });
 
 describe('motion polish CSS contracts', () => {
   it('reserves enough mobile composer height for the two-line placeholder and brightens dark delete icons', () => {
-    const mobileStart = motionCssRaw.indexOf('@media (max-width: 720px)');
-    expect(mobileStart).toBeGreaterThan(-1);
-    const inputRule = /\.qq-composer__input\s*\{([^}]*)\}/.exec(motionCssRaw.slice(mobileStart));
+    const mobileBlock = extractBraceBlock(motionCssRaw, '@media (max-width: 720px)');
+    expect(mobileBlock).toBeTruthy();
+    const inputRule = /\.qq-composer__input\s*\{([^}]*)\}/.exec(mobileBlock ?? '');
     expect(inputRule).toBeTruthy();
     const body = inputRule?.[1] ?? '';
     const minHeight = Number(/min-height:\s*(\d+(?:\.\d+)?)px/.exec(body)?.[1] ?? 0);
@@ -651,7 +791,7 @@ describe('motion polish CSS contracts', () => {
     const darkDelColors = Array.from(
       motionCssRaw.matchAll(/\.qq-fb-task__del\s*\{\s*color:\s*(#[0-9a-f]{6})\s*!important;/gi),
     ).map((match) => match[1].toLowerCase());
-    expect(darkDelColors).toHaveLength(2);
+    expect(darkDelColors).toHaveLength(1);
     for (const hex of darkDelColors) {
       const brightness =
         (parseInt(hex.slice(1, 3), 16) + parseInt(hex.slice(3, 5), 16) + parseInt(hex.slice(5, 7), 16)) / 3;

@@ -96,16 +96,16 @@ beforeEach(() => {
 });
 
 describe('v1.8 version alignment', () => {
-  it('bumps app package, Tauri config and Cargo package to 1.8.1 while keeping the WeChime identity', () => {
+  it('bumps app package, Tauri config and Cargo package to 1.9.0 while keeping the WeChime identity', () => {
     const conf = tauriConf as Record<string, unknown>;
-    expect(pkg.version).toBe('1.8.1');
-    expect(conf.version).toBe('1.8.1');
+    expect(pkg.version).toBe('1.9.0');
+    expect(conf.version).toBe('1.9.0');
     expect(conf.productName).toBe('WeChime');
     expect(conf.identifier).toBe('com.wxtodostudio.desktop');
     expect(conf.mainBinaryName).toBeUndefined();
-    expect(cargoToml).toMatch(/^version = "1\.8\.1"$/m);
-    // Version fallback defaults align with the 1.8.1 release.
-    expect(normalizeHostStatus({}).appVersion).toBe('1.8.1');
+    expect(cargoToml).toMatch(/^version = "1\.9\.0"$/m);
+    // Version fallback defaults align with the 1.9.0 release.
+    expect(normalizeHostStatus({}).appVersion).toBe('1.9.0');
   });
 });
 
@@ -182,7 +182,7 @@ describe('v1.8 deferred-session & voice-skip wire normalization', () => {
     expect(
       normalizeHealth({
         ok: true,
-        version: '1.8.1',
+        version: '1.9.0',
         deferred_sessions: 3,
         last_run_sessions_deferred: 2,
       }),
@@ -529,7 +529,7 @@ describe('v1.8 polling & health reconciliation feedback', () => {
       healthCalls += 1;
       return {
         ok: true,
-        version: '1.8.1-mock',
+        version: '1.9.0-mock',
         wechatReady: true,
         accountWxid: 'wxid_dm****mock',
         decryptedDbs: 4,

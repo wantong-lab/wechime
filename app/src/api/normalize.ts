@@ -203,16 +203,8 @@ export function normalizeTask(rawInput: unknown): Task {
   const urgency: TaskUrgency | null =
     explicitUrgency ??
     (bool(raw.is_expired, false) ? 'expired' : bool(raw.is_in_advance_window, false) ? 'advance_pin' : null);
-
-  return {
-    id: str(pick(raw, 'id', 'task_id', 'taskId'), ''),
-    title: title || '（未命名待办）',
-    detail: str(pick(raw, 'detail', 'description', 'content', 'body'), ''),
-    status: normalizeStatus(raw.status),
-    priority: normalizePriority(raw.priority),
-    platform,
-    chatId: nullableStr(pick(raw, 'chat_id', 'chatId', 'source_talker', 'talker_id', 'talkerId', 'session_id', 'sessionId')),
-    chatName: nullableStr(
+  const rawChatName =
+    nullableStr(
       pick(
         raw,
         'chat_name',
@@ -227,7 +219,19 @@ export function normalizeTask(rawInput: unknown): Task {
         'chat',
         'source_name',
       ),
-    ) ?? legacySourceName,
+    ) ?? legacySourceName;
+  const displayChatName = nullableStr(pick(raw, 'source_talker_display_name', 'sourceTalkerDisplayName'));
+
+  return {
+    id: str(pick(raw, 'id', 'task_id', 'taskId'), ''),
+    title: title || '（未命名待办）',
+    detail: str(pick(raw, 'detail', 'description', 'content', 'body'), ''),
+    status: normalizeStatus(raw.status),
+    priority: normalizePriority(raw.priority),
+    platform,
+    chatId: nullableStr(pick(raw, 'chat_id', 'chatId', 'source_talker', 'talker_id', 'talkerId', 'session_id', 'sessionId')),
+    chatName: displayChatName ?? rawChatName,
+    rawChatName,
     senderName: nullableStr(pick(raw, 'sender_name', 'senderName', 'source_sender', 'sender', 'from_name')),
     deadline,
     deadlineRaw,
@@ -673,9 +677,11 @@ function normalizeSession(raw: Raw): WechatSession {
   let lastTimeIso = normalizeIso(pick(raw, 'last_time_iso', 'lastTimeIso'));
   if (!lastTimeIso && lastTime !== null) lastTimeIso = normalizeIso(lastTime);
   const explicitGroup = pick(raw, 'is_group', 'isGroup', 'group');
+  const nameSynthesized = bool(pick(raw, 'name_synthesized', 'nameSynthesized'), false);
   return {
     talker,
     name: str(pick(raw, 'name', 'nickname', 'display_name', 'displayName', 'chat_name', 'chatName', 'talker_name'), '').trim(),
+    ...(nameSynthesized ? { nameSynthesized: true } : {}),
     isGroup: explicitGroup === undefined ? talker.endsWith('@chatroom') : bool(explicitGroup, false),
     unread: Math.max(0, Math.round(num(pick(raw, 'unread', 'unread_count', 'unreadCount'), 0))),
     lastTime,
@@ -1048,7 +1054,7 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     socketPath: str(pick(raw, 'socketPath', 'socket_path'), ''),
     socketReachable: bool(pick(raw, 'socketReachable', 'socket_reachable'), false),
     sidecarState: str(pick(raw, 'sidecarState', 'sidecar_state'), 'unknown'),
-    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.8.1'),
+    appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.9.0'),
     coreVersion: nullableStr(pick(raw, 'coreVersion', 'core_version')),
     home: nullableStr(pick(raw, 'home')),
   };

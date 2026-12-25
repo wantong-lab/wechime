@@ -191,6 +191,18 @@ function parseRestoreTime(value: string | number | undefined, fallback: Date): D
   return fallback;
 }
 
+const DIGEST_HEX_KEY_RE = /\b(?:0x)?[0-9a-f]{64,96}\b/gi;
+const DIGEST_API_KEY_RE = /\bsk-[A-Za-z0-9_-]{4,}\b/g;
+const DIGEST_BEARER_RE = /\b(Bearer)[ \t]+[A-Za-z0-9._~+/=-]{6,}/gi;
+
+/** Mirror core `redact.Scrub` for digest metadata leaving the mock client. */
+function scrubDigestText(value: string): string {
+  return value
+    .replace(DIGEST_HEX_KEY_RE, '[REDACTED]')
+    .replace(DIGEST_API_KEY_RE, 'sk-[REDACTED]')
+    .replace(DIGEST_BEARER_RE, '$1 [REDACTED]');
+}
+
 function buildDigestMarkdown(tasks: readonly Task[], now: Date): { counts: DailyDigestCounts; markdown: string } {
   const buckets = groupTasksByBucket(tasks, now);
   const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket.tasks] as const));
@@ -212,29 +224,49 @@ function buildDigestMarkdown(tasks: readonly Task[], now: Date): { counts: Daily
     doneToday: doneToday.length,
   };
 
-  const section = (title: string, items: readonly Task[], checked = false): string[] => {
-    if (items.length === 0) return [];
-    const lines = [`## ${title}（${items.length}）`];
-    for (const task of items) {
-      const due = task.deadlineRaw || (task.deadline ? formatDeadline(task.deadline, now) : '无截止');
-      const priority = task.priority === 'high' ? '【高优】' : '';
-      lines.push(`- [${checked ? 'x' : ' '}] ${priority}${task.title}（${due}）`);
-    }
-    return [...lines, ''];
+  const activeTotal = counts.overdue + counts.today + counts.upcoming + counts.later;
+  const parts: string[] = [];
+  if (counts.overdue > 0) parts.push(`逾期 ${counts.overdue}`);
+  if (counts.today > 0) parts.push(`今日 ${counts.today}`);
+  if (counts.upcoming > 0) parts.push(`临期 ${counts.upcoming}`);
+  if (counts.later > 0) parts.push(`稍后 ${counts.later}`);
+  const summary =
+    activeTotal === 0
+      ? `> 待办 0 · 今日完成 ${counts.doneToday}`
+      : `> 待办 ${activeTotal}（${parts.join(' · ')}） · 今日完成 ${counts.doneToday}`;
+
+  const lines: string[] = [`# 待办摘要（${todayKey}）`, '', summary];
+  if (activeTotal === 0 && counts.doneToday === 0) {
+    lines.push('', '暂无待办事项');
+    return { counts, markdown: lines.join('\n') };
+  }
+
+  const taskLine = (task: Task): string => {
+    const cleanTitle = scrubDigestText(task.title.trim().replace(/\s+/g, ' ')) || '（无标题）';
+    const head = `${task.priority === 'high' ? '[高] ' : ''}${cleanTitle}`;
+    const meta: string[] = [];
+    const chat = task.chatName?.trim() || task.chatId?.trim() || '';
+    if (chat) meta.push(scrubDigestText(chat));
+    const due =
+      task.deadlineRaw?.trim() ||
+      task.deadlineDate?.trim() ||
+      (task.deadline ? formatDeadline(task.deadline, now) : '');
+    if (due) meta.push(`截止：${scrubDigestText(due)}`);
+    return `- ${head}${meta.length ? ` — ${meta.join(' · ')}` : ''}`;
   };
 
-  const lines: string[] = [
-    `# 今日待办简报 · ${todayKey}`,
-    '',
-    `> 过期 ${counts.overdue} · 今日 ${counts.today} · 临期 ${counts.upcoming} · 后续 ${counts.later} · 今日完成 ${counts.doneToday}`,
-    '',
-    ...section('已过期', overdue),
-    ...section('今日到期', today),
-    ...section('3 天内 / 提前提醒', upcoming),
-    ...section('后续与无截止', later),
-    ...section('今日已完成', doneToday, true),
+  const sections: Array<{ title: string; items: readonly Task[] }> = [
+    { title: '已逾期', items: overdue },
+    { title: '今天截止', items: today },
+    { title: '即将到期', items: upcoming },
+    { title: '稍后', items: later },
+    { title: '今日完成', items: doneToday },
   ];
-  if (lines.length <= 5) lines.push('今天没有待办事项，好好休息一下～', '');
+  for (const section of sections) {
+    if (section.items.length === 0) continue;
+    lines.push('', `## ${section.title}（${section.items.length}）`);
+    for (const task of section.items) lines.push(taskLine(task));
+  }
   return { counts, markdown: lines.join('\n') };
 }
 
@@ -1376,7 +1408,7 @@ export class MockCoreClient implements CoreClient {
     await this.simulate();
     return {
       ok: true,
-      version: '1.8.1-mock',
+      version: '1.9.0-mock',
       wechatReady: true,
       accountWxid: 'wxid_dm****mock',
       decryptedDbs: this.decryptedDbs,
@@ -1545,15 +1577,17 @@ export class MockCoreClient implements CoreClient {
     let addedKeyword: string | null = null;
     let configChanged = false;
     const nextConfig: CoreConfig = { ...this.config };
-    if (input.mute_chat && task.chatName) {
-      mutedChat = task.chatName;
-      const talker = talkerForChatName(task.chatName);
-      const ignoreKey = talker ?? task.chatName;
+    const dismissChatName = task.chatName?.trim() || '';
+    const dismissChatId = task.chatId?.trim() || '';
+    if (input.mute_chat && (dismissChatName || dismissChatId)) {
+      mutedChat = dismissChatName || dismissChatId;
+      const talker = talkerForChatName(dismissChatName) ?? (dismissChatName ? null : dismissChatId);
+      const ignoreKey = talker ?? (dismissChatName || dismissChatId);
       if (!nextConfig.ignoreSessions.includes(ignoreKey)) {
         nextConfig.ignoreSessions = cleanSessionList([...nextConfig.ignoreSessions, ignoreKey]);
         configChanged = true;
       }
-      const watchKeys = new Set([ignoreKey, task.chatName]);
+      const watchKeys = new Set([ignoreKey, dismissChatName, dismissChatId].filter(Boolean));
       const nextWatch = nextConfig.watchSessions.filter((entry) => !watchKeys.has(entry));
       if (nextWatch.length !== nextConfig.watchSessions.length) {
         nextConfig.watchSessions = nextWatch;

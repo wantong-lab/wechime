@@ -134,7 +134,7 @@ export function MainWindow() {
   const modelText = config?.model ?? '';
   const latencyLabel = llmTest?.latencyMs !== null && llmTest?.latencyMs !== undefined ? formatLatency(llmTest.latencyMs) : '未测试';
   const wechatReady = Boolean(wechat?.wechatReady ?? health?.wechatReady ?? false);
-  const version = hostStatus?.appVersion || '1.8.1';
+  const version = hostStatus?.appVersion || '1.9.0';
 
   // One visual settings entry; the action id also keeps legacy toolbar hooks reachable.
   const settingsActionId: ToolbarActionId = activeView === 'settings' ? 'ai-settings' : 'sync-settings';

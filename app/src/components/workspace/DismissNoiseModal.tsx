@@ -41,7 +41,8 @@ export function DismissNoiseModal({
   const [submitting, setSubmitting] = useState(false);
   const composingRef = useRef(false);
 
-  const chatName = task.chatName?.trim() || '未知群聊';
+  const chatName = task.chatName?.trim() || task.chatId?.trim() || '未知群聊';
+  const canMuteChat = Boolean(task.chatId || task.chatName);
 
   // Reset local form state whenever the target task changes or the dialog reopens.
   const [formTaskId, setFormTaskId] = useState(task.id);
@@ -125,7 +126,7 @@ export function DismissNoiseModal({
     setSubmitting(true);
     setError(null);
     const ok = await dismissTaskAsNoise(submitTaskId, {
-      muteChat: muteChat && Boolean(task.chatName),
+      muteChat: muteChat && canMuteChat,
       noiseKeyword: noiseKeyword.trim() || undefined,
     });
     if (sessionRef.current !== capturedSession) return;
@@ -184,11 +185,11 @@ export function DismissNoiseModal({
             </p>
           </div>
 
-          <label className={`qq-dismiss-check${task.chatName ? '' : ' is-disabled'}`}>
+          <label className={`qq-dismiss-check${canMuteChat ? '' : ' is-disabled'}`}>
             <input
               type="checkbox"
-              checked={muteChat && Boolean(task.chatName)}
-              disabled={!task.chatName || exiting}
+              checked={muteChat && canMuteChat}
+              disabled={!canMuteChat || exiting}
               onChange={(event) => setMuteChat(event.target.checked)}
             />
             <span>同时屏蔽会话「{chatName}」</span>
