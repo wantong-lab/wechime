@@ -537,20 +537,18 @@ func (s *Service) WarmContactCache(ctx context.Context, accountWxid string) bool
 	return s.warmContactCache(ctx, root)
 }
 
-// ResolveUnnamedRoomNamesNonBlocking synthesizes friendly display names for
-// unnamed @chatroom IDs strictly from an already-hot immutable contact
-// snapshot. It validates accountWxid as a single path segment (never scanning
-// discovered accounts) and never blocks on SQLite I/O: on a cold or stale cache
-// it schedules one coalesced background warm and returns an empty map
-// immediately. A missing/unreadable contact.db clears any stale entry and
-// returns nil without starting a warm.
-func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroomIDs []string) map[string]string {
-	out := map[string]string{}
+// hotContactSnapshotNonBlocking resolves deduplicated @chatroom IDs against a
+// hot immutable contact snapshot without blocking on SQLite I/O. A nil snapshot
+// with missing=false means invalid input or a cold/stale cache (for which one
+// coalesced background warm has been triggered). missing=true means contact.db
+// is absent/non-regular: any stale cache entry has been cleared and no warm was
+// started.
+func (s *Service) hotContactSnapshotNonBlocking(accountWxid string, chatroomIDs []string) (snap *contactCacheSnapshot, ids []string, self string, missing bool) {
 	root, ok := s.accountContactRoot(accountWxid)
 	if !ok {
-		return out
+		return nil, nil, "", false
 	}
-	ids := make([]string, 0, len(chatroomIDs))
+	ids = make([]string, 0, len(chatroomIDs))
 	seen := make(map[string]struct{}, len(chatroomIDs))
 	for _, raw := range chatroomIDs {
 		id := strings.TrimSpace(raw)
@@ -564,7 +562,7 @@ func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroo
 		ids = append(ids, id)
 	}
 	if len(ids) == 0 {
-		return out
+		return nil, nil, "", false
 	}
 
 	path := filepath.Join(root, "contact", "contact.db")
@@ -573,22 +571,74 @@ func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroo
 		s.contactCacheMu.Lock()
 		delete(s.contactCache, root)
 		s.contactCacheMu.Unlock()
-		return nil
+		return nil, ids, "", true
 	}
 	size := fi.Size()
 	mtimeNS := fi.ModTime().UnixNano()
 
 	s.contactCacheMu.RLock()
-	snap := s.contactCache[root]
+	snap = s.contactCache[root]
 	hot := snap != nil && snap.size == size && snap.mtimeNS == mtimeNS
 	s.contactCacheMu.RUnlock()
 	if !hot {
 		s.triggerContactWarm(root)
+		return nil, ids, "", false
+	}
+	return snap, ids, strings.TrimSpace(accountWxid), false
+}
+
+// ResolveUnnamedRoomNamesNonBlocking synthesizes friendly display names for
+// unnamed @chatroom IDs strictly from an already-hot immutable contact
+// snapshot. It validates accountWxid as a single path segment (never scanning
+// discovered accounts) and never blocks on SQLite I/O: on a cold or stale cache
+// it schedules one coalesced background warm and returns an empty map
+// immediately. A missing/unreadable contact.db clears any stale entry and
+// returns nil without starting a warm.
+func (s *Service) ResolveUnnamedRoomNamesNonBlocking(accountWxid string, chatroomIDs []string) map[string]string {
+	out := map[string]string{}
+	snap, ids, self, missing := s.hotContactSnapshotNonBlocking(accountWxid, chatroomIDs)
+	if missing {
+		return nil
+	}
+	if snap == nil {
 		return out
 	}
-
-	self := strings.TrimSpace(accountWxid)
 	for _, id := range ids {
+		if syn := synthesizeUnnamedRoomNameFromSnapshot(
+			snap.contacts, snap.strangers, snap.roomMembers, snap.roomMemberOrder, self, id,
+		); syn != "" {
+			out[id] = syn
+		}
+	}
+	return out
+}
+
+// ResolveRoomDisplayNamesNonBlocking resolves @chatroom display names strictly
+// from an already-hot immutable contact snapshot without blocking on SQLite
+// I/O. A real contact.db room name (remark, then nickname, then display) wins
+// over member synthesis; truly unnamed rooms fall back to the synthesized
+// member list. It shares the same account/path validation, stale-cache and
+// coalesced background warm semantics as ResolveUnnamedRoomNamesNonBlocking.
+func (s *Service) ResolveRoomDisplayNamesNonBlocking(accountWxid string, chatroomIDs []string) map[string]string {
+	out := map[string]string{}
+	snap, ids, self, missing := s.hotContactSnapshotNonBlocking(accountWxid, chatroomIDs)
+	if missing {
+		return nil
+	}
+	if snap == nil {
+		return out
+	}
+	for _, id := range ids {
+		if ce, ok := snap.contacts[id]; ok {
+			d := FirstNonEmpty(ce.remark, ce.nickname, ce.display)
+			if d != "" && d != id {
+				cleaned := strings.Join(strings.Fields(redact.Scrub(d)), " ")
+				if cleaned != "" && cleaned != id {
+					out[id] = cleaned
+					continue
+				}
+			}
+		}
 		if syn := synthesizeUnnamedRoomNameFromSnapshot(
 			snap.contacts, snap.strangers, snap.roomMembers, snap.roomMemberOrder, self, id,
 		); syn != "" {

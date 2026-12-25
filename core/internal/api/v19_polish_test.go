@@ -16,11 +16,13 @@ import (
 )
 
 const (
-	v19APIMemberA  = "wxid_v19_api_member_a"
-	v19APIMemberB  = "wxid_v19_api_member_b"
-	v19APIMemberC  = "wxid_v19_api_member_c"
-	v19APIMemberD  = "wxid_v19_api_member_d"
-	v19APIRoomName = "成员甲、成员乙、成员丙等"
+	v19APIMemberA      = "wxid_v19_api_member_a"
+	v19APIMemberB      = "wxid_v19_api_member_b"
+	v19APIMemberC      = "wxid_v19_api_member_c"
+	v19APIMemberD      = "wxid_v19_api_member_d"
+	v19APIRoomName     = "成员甲、成员乙、成员丙等"
+	v19RenamedRoom     = "room_renamed@chatroom"
+	v19RenamedRoomName = "示例已命名群"
 )
 
 func v19ProtoVarint(v uint64) []byte {
@@ -67,6 +69,7 @@ func v19APIEnv(t *testing.T) *testEnv {
 			{Username: v19APIMemberB, NickName: "成员乙"},
 			{Username: v19APIMemberC, Remark: "成员丙"},
 			{Username: v19APIMemberD, Remark: "成员丁"},
+			{Username: v19RenamedRoom, Remark: v19RenamedRoomName},
 		},
 		chatRooms: []testutil.ChatRoomRow{
 			{Username: testGroupA, Owner: "wxid_e2e_acct", ExtBuffer: v19ProtoRoomData(
@@ -237,6 +240,128 @@ func TestV19TaskProjectionListPatchRestoreDigestPersistence(t *testing.T) {
 		if row.SourceTalkerName != testGroupA || row.SourceTalkerDisplayName != "" {
 			t.Fatalf("digest mutated persisted task %s: %+v", id, row)
 		}
+	}
+}
+
+func TestV19TaskProjectionRenamedRoomFromContactDB(t *testing.T) {
+	env := v19APIEnv(t)
+	ctx := context.Background()
+	msgTime := env.now.Unix() - 600
+
+	renamedTask := createTaskDirect(t, env, store.Task{
+		Title: "已改名群任务", SourceType: "wechat", SourceAccount: env.acc.Wxid,
+		SourceTalker: v19RenamedRoom, SourceTalkerName: v19RenamedRoom,
+		SourceSeq: 1, SourceTime: msgTime,
+	})
+	emptyNameTask := createTaskDirect(t, env, store.Task{
+		Title: "已改名群空名任务", SourceType: "wechat", SourceAccount: env.acc.Wxid,
+		SourceTalker: v19RenamedRoom, SourceTalkerName: "",
+		SourceSeq: 1, SourceTime: msgTime,
+	})
+
+	// GET /v1/tasks projects the real contact.db name for both stale raw forms.
+	status, raw, body := env.request(http.MethodGet, "/v1/tasks", nil)
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("GET /v1/tasks: %d %s", status, raw)
+	}
+	byID := v19TasksByID(t, body)
+	for _, id := range []string{renamedTask.ID, emptyNameTask.ID} {
+		item := byID[id]
+		if item == nil || item["source_talker_display_name"] != v19RenamedRoomName {
+			t.Fatalf("list projection for %s = %v (%s)", id, item, raw)
+		}
+		if item["source_talker"] != v19RenamedRoom {
+			t.Fatalf("list raw talker changed for %s: %v", id, item["source_talker"])
+		}
+	}
+	if byID[renamedTask.ID]["source_talker_name"] != v19RenamedRoom {
+		t.Fatalf("list raw name changed: %v", byID[renamedTask.ID]["source_talker_name"])
+	}
+	if _, exists := byID[emptyNameTask.ID]["source_talker_name"]; exists {
+		t.Fatalf("empty raw name unexpectedly set: %v", byID[emptyNameTask.ID]["source_talker_name"])
+	}
+	assertPersisted := func(id, wantRaw string) {
+		t.Helper()
+		row, err := env.st.GetTask(ctx, id)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if row.SourceTalkerName != wantRaw || row.SourceTalkerDisplayName != "" {
+			t.Fatalf("persisted task %s mutated: %+v", id, row)
+		}
+	}
+	assertPersisted(renamedTask.ID, v19RenamedRoom)
+	assertPersisted(emptyNameTask.ID, "")
+
+	// PATCH response projects the real name; persisted row stays raw.
+	status, raw, body = env.request(http.MethodPatch, "/v1/tasks/"+renamedTask.ID, map[string]any{"title": "已改名群任务已更新"})
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("PATCH: %d %s", status, raw)
+	}
+	patched := body["task"].(map[string]any)
+	if patched["source_talker_display_name"] != v19RenamedRoomName || patched["source_talker_name"] != v19RenamedRoom {
+		t.Fatalf("PATCH projection = %v", patched)
+	}
+	assertPersisted(renamedTask.ID, v19RenamedRoom)
+
+	// Digest renders the real name and never leaks the raw room ID.
+	status, raw, body = env.request(http.MethodGet, "/v1/tasks/digest", nil)
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("digest: %d %s", status, raw)
+	}
+	md, _ := body["markdown"].(string)
+	if !strings.Contains(md, v19RenamedRoomName) {
+		t.Fatalf("digest missing renamed contact name:\n%s", md)
+	}
+	if strings.Contains(md, v19RenamedRoom) {
+		t.Fatalf("digest leaked raw renamed room id:\n%s", md)
+	}
+	assertPersisted(renamedTask.ID, v19RenamedRoom)
+	assertPersisted(emptyNameTask.ID, "")
+
+	// Unavailable context fallback projects the real name from the hot snapshot.
+	msgDir := filepath.Join(env.home.DecryptedDir, env.acc.Wxid, "message")
+	hiddenDir := msgDir + ".v19renamed"
+	if err := os.Rename(msgDir, hiddenDir); err != nil {
+		t.Fatalf("hide message dir: %v", err)
+	}
+	restored := false
+	restore := func() {
+		if !restored {
+			_ = os.Rename(hiddenDir, msgDir)
+			restored = true
+		}
+	}
+	t.Cleanup(restore)
+	status, raw, body = env.request(http.MethodGet, "/v1/tasks/"+renamedTask.ID+"/context", nil)
+	if status != http.StatusOK || body["available"] != false || body["reason"] != "wechat_not_decrypted" {
+		t.Fatalf("unavailable context: %d %s", status, raw)
+	}
+	if body["talker"] != v19RenamedRoom || body["talker_name"] != v19RenamedRoomName {
+		t.Fatalf("unavailable context projection = %s", raw)
+	}
+	restore()
+
+	// dismiss mute_chat still persists the raw talker ID, never the projected name.
+	status, raw, body = env.request(http.MethodPost, "/v1/tasks/"+renamedTask.ID+"/dismiss", map[string]any{"mute_chat": true})
+	if status != http.StatusOK || body["ok"] != true || body["muted_chat"] != v19RenamedRoom {
+		t.Fatalf("dismiss mute_chat: %d %s", status, raw)
+	}
+	cfg := env.cfgMgr.Current()
+	foundRaw := false
+	for _, entry := range cfg.IgnoreSessions {
+		if entry == v19RenamedRoom {
+			foundRaw = true
+		}
+		if strings.Contains(entry, v19RenamedRoomName) {
+			t.Fatalf("ignore_sessions contains projected name: %v", cfg.IgnoreSessions)
+		}
+	}
+	if !foundRaw {
+		t.Fatalf("ignore_sessions missing raw renamed talker: %v", cfg.IgnoreSessions)
+	}
+	if _, err := env.st.GetTask(ctx, renamedTask.ID); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("dismissed task still present: %v", err)
 	}
 }
 

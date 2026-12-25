@@ -51,9 +51,10 @@ func (s *Server) writeTaskContextUnavailable(w http.ResponseWriter, taskID, reas
 	})
 }
 
-// taskContextFallbackName keeps a real display name when present, and for an
-// unnamed @chatroom that would otherwise show its raw ID it projects the
-// friendly synthesized name from a hot contact snapshot when available.
+// taskContextFallbackName keeps a real display name when present, and for a
+// @chatroom that would otherwise show its raw ID it projects the real
+// contact.db group name or synthesized member list from a hot contact snapshot
+// when available.
 func (s *Server) taskContextFallbackName(explicitAccount, talker, current string) string {
 	talker = strings.TrimSpace(talker)
 	name := strings.TrimSpace(current)
@@ -70,7 +71,7 @@ func (s *Server) taskContextFallbackName(explicitAccount, talker, current string
 	if account == "" {
 		return name
 	}
-	if resolved := s.opts.WeChat.ResolveUnnamedRoomNamesNonBlocking(account, []string{talker}); resolved[talker] != "" {
+	if resolved := s.opts.WeChat.ResolveRoomDisplayNamesNonBlocking(account, []string{talker}); resolved[talker] != "" {
 		return resolved[talker]
 	}
 	return name
