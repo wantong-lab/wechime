@@ -532,7 +532,7 @@
       }
     ],
     "sessions_scanned": 5,
-    "sessions_deferred": 25,
+    "sessions_deferred": 0,
     "sessions_failed": 0,
     "llm_calls": 5,
     "watermarks_advanced": 5
