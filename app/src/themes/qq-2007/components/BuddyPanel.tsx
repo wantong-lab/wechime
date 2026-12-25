@@ -1,4 +1,5 @@
 import type { BuddyPanelProps, BuddyQuickAction } from '../../types';
+import { useValueBump } from '../../../motion';
 import { formatPercent } from '../../../utils/format';
 import { EmblemIcon, Glyph, Mascot, type GlyphName } from '../icons';
 
@@ -39,6 +40,11 @@ export const RetroBuddyPanel = function RetroBuddyPanel({
   onAction,
 }: BuddyPanelProps) {
   const backendLabel = BACKEND_LABEL[backend] ?? backend;
+  const completionLabel = formatPercent(completion);
+  const completionBump = useValueBump(completionLabel);
+  const todoBump = useValueBump(stats.todo);
+  const highBump = useValueBump(stats.high);
+  const doneBump = useValueBump(stats.done);
   return (
     <aside className="qq-buddy" aria-label="待办小蓝伙伴面板">
       <div className="qq-buddy__header">
@@ -124,16 +130,20 @@ export const RetroBuddyPanel = function RetroBuddyPanel({
           <div className="qq-gauge">
             <div className="qq-gauge__head">
               <span>待办完成度</span>
-              <span className="qq-gauge__value">{formatPercent(completion)}</span>
+              <span className={`qq-gauge__value${completionBump ? ' is-bumping' : ''}`}>{completionLabel}</span>
             </div>
             <div className="qq-progress" role="progressbar" aria-valuenow={completion} aria-valuemin={0} aria-valuemax={100} aria-label="待办完成度">
-              <span className="qq-progress__fill" style={{ width: `${Math.max(2, Math.min(100, completion))}%` }} />
+              <span
+                className="qq-progress__fill"
+                data-scale-fill="true"
+                style={{ transform: `scaleX(${Math.max(2, Math.min(100, completion)) / 100})` }}
+              />
               <span className="qq-progress__gloss" />
             </div>
-            <div className="qq-gauge__foot">
-              <span>待办 {stats.todo}</span>
-              <span>高优 {stats.high}</span>
-              <span>完成 {stats.done}</span>
+            <div className="qq-gauge__foot" style={{ fontVariantNumeric: 'tabular-nums' }}>
+              <span className={todoBump ? 'is-bumping' : undefined}>待办 {stats.todo}</span>
+              <span className={highBump ? 'is-bumping' : undefined}>高优 {stats.high}</span>
+              <span className={doneBump ? 'is-bumping' : undefined}>完成 {stats.done}</span>
             </div>
           </div>
         </section>

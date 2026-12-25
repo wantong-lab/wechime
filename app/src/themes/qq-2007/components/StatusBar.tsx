@@ -7,6 +7,7 @@ export const RetroStatusBar = QQ2007StatusBar;
 export function QQ2007StatusBar({ connected, mode, syncing, syncText, clock, version, themeLabel }: StatusBarProps) {
   const connClass = mode === 'mock' ? 'is-mock' : connected ? 'is-online' : 'is-offline';
   const connLabel = mode === 'mock' ? 'Mock 离线预览' : connected ? '本地服务已连接' : '本地服务未连接';
+  const pulsing = syncing || (mode === 'live' && !connected);
   return (
     <footer className="qq-statusbar" role="contentinfo">
       <div className="qq-statusbar__left">
@@ -19,7 +20,29 @@ export function QQ2007StatusBar({ connected, mode, syncing, syncText, clock, ver
         </span>
         <span className="qq-statusbar__sep" aria-hidden="true" />
         <span className={`qq-statusbar__item qq-statusbar__conn ${connClass}`} title={connLabel}>
-          <span className="qq-statusbar__dot" aria-hidden="true" />
+          <span
+            className={`qq-statusbar__dot${pulsing ? ' is-pulsing' : ''}${syncing ? ' is-syncing' : ''}`}
+            aria-hidden="true"
+            style={{
+              position: 'relative',
+              transition: 'transform var(--qq-dur-base) var(--qq-ease-spring), opacity var(--qq-dur-base) var(--qq-ease-spring)',
+            }}
+          >
+            {pulsing ? (
+              <span
+                className="qq-statusbar__dot-ring"
+                aria-hidden="true"
+                style={{
+                  position: 'absolute',
+                  inset: -1,
+                  borderRadius: '50%',
+                  border: '1.5px solid currentColor',
+                  animation: 'qq-pulse-ring 1.1s var(--qq-ease-spring-snappy) infinite',
+                  pointerEvents: 'none',
+                }}
+              />
+            ) : null}
+          </span>
           <span>{connLabel}</span>
         </span>
         <span className="qq-statusbar__sep" aria-hidden="true" />

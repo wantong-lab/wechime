@@ -39,7 +39,18 @@ export function QQ2007TitleBar({
             aria-pressed={pinned}
             onClick={onTogglePin}
           >
-            <Glyph name="pin" size={14} />
+            <span
+              className={`qq-pin-icon${pinned ? ' is-pinned' : ''}`}
+              data-motion-travel
+              style={{
+                display: 'inline-grid',
+                placeItems: 'center',
+                transform: pinned ? 'rotate(0deg)' : 'rotate(-32deg)',
+                transition: 'transform var(--qq-dur-base) var(--qq-ease-spring)',
+              }}
+            >
+              <Glyph name="pin" size={14} />
+            </span>
           </button>
           <button type="button" className="qq-float-btn" title="收起为边缘悬浮球" aria-label="收起为边缘悬浮球" onClick={onCollapse}>
             <Glyph name="collapse" size={14} />

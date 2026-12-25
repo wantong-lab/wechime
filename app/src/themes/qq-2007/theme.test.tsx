@@ -166,7 +166,7 @@ describe('QQ2007Toolbar slot', () => {
     const { container } = render(<qq2007Theme.slots.Toolbar {...props} />);
     expect(screen.getByText('同步中 42%')).toBeTruthy();
     expect(container.querySelector('.qq-toolbar__spinner')).toBeTruthy();
-    expect((container.querySelector('.qq-toolbar__progress-fill') as HTMLElement).style.width).toBe('42%');
+    expect((container.querySelector('.qq-toolbar__progress-fill') as HTMLElement).style.transform).toBe('scaleX(0.42)');
   });
 });
 
