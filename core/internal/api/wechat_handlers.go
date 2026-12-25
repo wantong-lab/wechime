@@ -153,12 +153,13 @@ func sortedStrings(in []string) []string {
 }
 
 type wechatSessionItem struct {
-	Talker      string `json:"talker"`
-	Name        string `json:"name"`
-	IsGroup     bool   `json:"is_group"`
-	Unread      int    `json:"unread"`
-	LastTime    int64  `json:"last_time"`
-	LastTimeISO string `json:"last_time_iso"`
+	Talker          string `json:"talker"`
+	Name            string `json:"name"`
+	NameSynthesized bool   `json:"name_synthesized,omitempty"`
+	IsGroup         bool   `json:"is_group"`
+	Unread          int    `json:"unread"`
+	LastTime        int64  `json:"last_time"`
+	LastTimeISO     string `json:"last_time_iso"`
 }
 
 type wechatSessionsResponse struct {
@@ -250,8 +251,15 @@ func (s *Server) handleWeChatSessions(w http.ResponseWriter, r *http.Request) {
 		if name == "" {
 			name = talker
 		}
+		nameSynthesized := false
+		if syn := strings.TrimSpace(sess.SynthesizedDisplayName); syn != "" {
+			name = syn
+			nameSynthesized = true
+		}
 		if query != "" {
+			rawName := strings.TrimSpace(sess.DisplayName)
 			if !strings.Contains(strings.ToLower(name), query) &&
+				!strings.Contains(strings.ToLower(rawName), query) &&
 				!strings.Contains(strings.ToLower(talker), query) {
 				continue
 			}
@@ -261,12 +269,13 @@ func (s *Server) handleWeChatSessions(w http.ResponseWriter, r *http.Request) {
 			iso = time.Unix(sess.LastTimestamp, 0).Format(time.RFC3339)
 		}
 		out = append(out, wechatSessionItem{
-			Talker:      talker,
-			Name:        name,
-			IsGroup:     sess.IsGroup,
-			Unread:      sess.UnreadCount,
-			LastTime:    sess.LastTimestamp,
-			LastTimeISO: iso,
+			Talker:          talker,
+			Name:            name,
+			NameSynthesized: nameSynthesized,
+			IsGroup:         sess.IsGroup,
+			Unread:          sess.UnreadCount,
+			LastTime:        sess.LastTimestamp,
+			LastTimeISO:     iso,
 		})
 		if len(out) >= limit {
 			break

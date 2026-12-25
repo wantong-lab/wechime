@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -25,7 +26,7 @@ import (
 	"wx-todo-studio/core/internal/wechat"
 )
 
-const version = "1.8.1"
+const version = "1.9.0"
 
 type managerConfigProvider struct {
 	m *config.Manager
@@ -107,6 +108,29 @@ func run() int {
 		State:         st,
 		Keys:          sec,
 	})
+	// Best-effort non-blocking contact cache warm so API read projections are
+	// hot shortly after startup without delaying socket listen.
+	var prewarmWG sync.WaitGroup
+	prewarmWG.Add(1)
+	defer prewarmWG.Wait()
+	prewarmCtx, cancelPrewarm := context.WithCancel(sigCtx)
+	defer cancelPrewarm()
+	go func() {
+		defer prewarmWG.Done()
+		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
+		if account == "" {
+			// Only this background goroutine resolves the primary account so
+			// API read paths never scan the filesystem.
+			acc, err := wechatSvc.ResolveAccount("")
+			if err != nil || acc == nil {
+				return
+			}
+			account = acc.Wxid
+		}
+		warmCtx, cancel := context.WithTimeout(prewarmCtx, 5*time.Second)
+		defer cancel()
+		_ = wechatSvc.WarmContactCache(warmCtx, account)
+	}()
 	hub := api.NewHub()
 	remSyncer := reminders.NewSyncer(st, reminders.OsascriptRunner{})
 	orch, err := pipeline.NewOrchestrator(pipeline.OrchestratorOptions{
@@ -188,6 +212,10 @@ func run() int {
 	}
 
 	cancelRun()
+	// Join the startup contact prewarm before tearing down services so shutdown
+	// leaves zero background goroutines running.
+	cancelPrewarm()
+	prewarmWG.Wait()
 	schedTimer := time.NewTimer(3 * time.Second)
 	select {
 	case <-schedDone:

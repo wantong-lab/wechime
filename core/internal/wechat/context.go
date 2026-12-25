@@ -105,6 +105,9 @@ func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSe
 	if ce, ok := contacts[talkerID]; ok && ce.display != "" {
 		talkerName = ce.display
 	}
+	if syn, ok := r.DisplayNameForTalker(ctx, talkerID, talkerName); ok {
+		talkerName = syn
+	}
 	res := &ContextResult{
 		Talker:     talkerID,
 		TalkerName: redact.Scrub(talkerName),

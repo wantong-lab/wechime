@@ -33,6 +33,7 @@ func (s *Server) handleTasksDigest(w http.ResponseWriter, r *http.Request) {
 		mapTaskError(w, err)
 		return
 	}
+	s.decorateTasksDisplayNames(tasks)
 	digest := buildTaskDigest(tasks, now)
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":           true,
@@ -72,7 +73,10 @@ func digestTaskLine(t store.Task) string {
 	head = append(head, title)
 
 	var meta []string
-	chat := strings.TrimSpace(t.SourceTalkerName)
+	chat := strings.TrimSpace(t.SourceTalkerDisplayName)
+	if chat == "" {
+		chat = strings.TrimSpace(t.SourceTalkerName)
+	}
 	if chat == "" {
 		chat = strings.TrimSpace(t.SourceTalker)
 	}
@@ -149,6 +153,30 @@ func buildTaskDigest(tasks []store.Task, now time.Time) taskDigest {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "# 待办摘要（%s）\n", today)
+	activeTotal := counts.Overdue + counts.Today + counts.Upcoming + counts.Later
+	parts := make([]string, 0, 4)
+	if counts.Overdue > 0 {
+		parts = append(parts, fmt.Sprintf("逾期 %d", counts.Overdue))
+	}
+	if counts.Today > 0 {
+		parts = append(parts, fmt.Sprintf("今日 %d", counts.Today))
+	}
+	if counts.Upcoming > 0 {
+		parts = append(parts, fmt.Sprintf("临期 %d", counts.Upcoming))
+	}
+	if counts.Later > 0 {
+		parts = append(parts, fmt.Sprintf("稍后 %d", counts.Later))
+	}
+	b.WriteByte('\n')
+	if activeTotal == 0 {
+		fmt.Fprintf(&b, "> 待办 0 · 今日完成 %d\n", counts.DoneToday)
+	} else {
+		fmt.Fprintf(&b, "> 待办 %d（%s） · 今日完成 %d\n", activeTotal, strings.Join(parts, " · "), counts.DoneToday)
+	}
+	if activeTotal == 0 && counts.DoneToday == 0 {
+		b.WriteString("\n暂无待办事项\n")
+		return taskDigest{Counts: counts, Markdown: b.String()}
+	}
 	sections := []struct {
 		title string
 		tasks []store.Task
@@ -160,11 +188,10 @@ func buildTaskDigest(tasks []store.Task, now time.Time) taskDigest {
 		{"今日完成", doneToday},
 	}
 	for _, sec := range sections {
-		fmt.Fprintf(&b, "\n## %s（%d）\n", sec.title, len(sec.tasks))
 		if len(sec.tasks) == 0 {
-			b.WriteString("（无）\n")
 			continue
 		}
+		fmt.Fprintf(&b, "\n## %s（%d）\n", sec.title, len(sec.tasks))
 		for _, t := range sec.tasks {
 			b.WriteString(digestTaskLine(t))
 			b.WriteByte('\n')
