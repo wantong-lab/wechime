@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -530,6 +531,7 @@ func TestTasksDigestAPI(t *testing.T) {
 	})
 	createTaskDirect(t, env, store.Task{
 		Title: "今日完成事项", Status: "done", SourceTalkerName: "项目群",
+		CompletedAt: now.Unix(),
 	})
 	old := now.AddDate(0, 0, -2)
 	if _, err := env.st.CreateTask(context.Background(), store.Task{
@@ -600,5 +602,218 @@ func TestTasksDigestAPI(t *testing.T) {
 	// Ensure config file / snapshots untouched by digest tests.
 	if _, err := os.Stat(env.home.SnapshotRoot); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestTasksDigestMoreThan200ActiveTasks(t *testing.T) {
+	env := newTestEnv(t, envOptions{noLLM: true})
+	const total = 201
+	for i := 0; i < total; i++ {
+		status := "todo"
+		if i == total-1 {
+			status = "doing"
+		}
+		createTaskDirect(t, env, store.Task{
+			Title:  fmt.Sprintf("批量待办 %03d", i+1),
+			Status: status,
+		})
+	}
+
+	status, raw, body := env.request(http.MethodGet, "/v1/tasks/digest", nil)
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("digest: %d %s", status, raw)
+	}
+	counts, ok := body["counts"].(map[string]any)
+	if !ok {
+		t.Fatalf("digest counts missing: %s", raw)
+	}
+	if counts["later"].(float64) != total {
+		t.Fatalf("later = %v, want %d (counts=%v)", counts["later"], total, counts)
+	}
+	for _, key := range []string{"overdue", "today", "upcoming", "done_today"} {
+		if counts[key].(float64) != 0 {
+			t.Fatalf("counts[%s] = %v, want 0 (counts=%v)", key, counts[key], counts)
+		}
+	}
+	md, _ := body["markdown"].(string)
+	if !strings.Contains(md, fmt.Sprintf("## 稍后（%d）", total)) {
+		t.Fatalf("markdown missing full later count %d:\n%s", total, md)
+	}
+}
+
+func TestTasksDigestDoneTodayConservation(t *testing.T) {
+	env := newTestEnv(t, envOptions{noLLM: true})
+	now := env.now
+	old := now.AddDate(0, 0, -2)
+
+	// Use a store with a clock aligned to the server clock so PATCH updates
+	// deterministically land on env.now's local date.
+	fixedStore, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "digest-fixed.db"), store.Options{
+		Now: func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("open fixed store: %v", err)
+	}
+	t.Cleanup(func() { _ = fixedStore.Close() })
+	env.srv.opts.Store = fixedStore
+
+	digest := func() (map[string]any, string) {
+		t.Helper()
+		status, raw, body := env.request(http.MethodGet, "/v1/tasks/digest", nil)
+		if status != http.StatusOK || body["ok"] != true {
+			t.Fatalf("digest: %d %s", status, raw)
+		}
+		counts, ok := body["counts"].(map[string]any)
+		if !ok {
+			t.Fatalf("digest counts missing: %s", raw)
+		}
+		md, _ := body["markdown"].(string)
+		return counts, md
+	}
+
+	edited, err := fixedStore.CreateTask(context.Background(), store.Task{
+		Title: "历史完成事项（今日编辑）", Status: "done", Priority: "normal", Platform: "macos",
+		SourceType: "manual", CreatedAt: old.Unix(), UpdatedAt: old.Unix(), CompletedAt: old.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	repeated, err := fixedStore.CreateTask(context.Background(), store.Task{
+		Title: "历史完成事项（再次完成）", Status: "done", Priority: "normal", Platform: "macos",
+		SourceType: "manual", CreatedAt: old.Unix(), UpdatedAt: old.Unix(), CompletedAt: old.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Editing an old completed task today must not move its completion date.
+	status, raw, body := env.request(http.MethodPatch, "/v1/tasks/"+edited.ID, map[string]any{
+		"title": "历史完成事项（今日编辑）修订",
+	})
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("edit old completed: %d %s", status, raw)
+	}
+	updatedTask := body["task"].(map[string]any)
+	if updatedTask["completed_at"].(float64) != float64(old.Unix()) {
+		t.Fatalf("edit changed completed_at = %v, want %d", updatedTask["completed_at"], old.Unix())
+	}
+	if updatedTask["updated_at"].(float64) != float64(now.Unix()) {
+		t.Fatalf("edit updated_at = %v, want %d", updatedTask["updated_at"], now.Unix())
+	}
+	counts, md := digest()
+	if counts["done_today"].(float64) != 0 || strings.Contains(md, "历史完成事项（今日编辑）修订") {
+		t.Fatalf("edited old completed task inflated done_today: counts=%v md=\n%s", counts, md)
+	}
+
+	// 2. Restoring a completed task with an old completed_at must keep that date.
+	status, raw, body = env.request(http.MethodPost, "/v1/tasks/restore", map[string]any{
+		"title": "恢复的历史完成事项", "status": "done", "created_at": old.Unix(), "completed_at": old.Unix(),
+	})
+	if status != http.StatusCreated || body["ok"] != true {
+		t.Fatalf("restore old completed: %d %s", status, raw)
+	}
+	restored := body["task"].(map[string]any)
+	if restored["completed_at"].(float64) != float64(old.Unix()) ||
+		restored["updated_at"].(float64) != float64(now.Unix()) {
+		t.Fatalf("restore timestamps = completed:%v updated:%v", restored["completed_at"], restored["updated_at"])
+	}
+	counts, md = digest()
+	if counts["done_today"].(float64) != 0 || strings.Contains(md, "恢复的历史完成事项") {
+		t.Fatalf("restored old completed task inflated done_today: counts=%v md=\n%s", counts, md)
+	}
+
+	// 3. Repeat completion of an old done task preserves original CompletedAt.
+	status, raw, body = env.request(http.MethodPatch, "/v1/tasks/"+repeated.ID, map[string]any{"status": "done"})
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("repeat complete: %d %s", status, raw)
+	}
+	repeatedTask := body["task"].(map[string]any)
+	if repeatedTask["completed_at"].(float64) != float64(old.Unix()) {
+		t.Fatalf("repeat completion changed completed_at = %v, want %d", repeatedTask["completed_at"], old.Unix())
+	}
+	counts, md = digest()
+	if counts["done_today"].(float64) != 0 || strings.Contains(md, "历史完成事项（再次完成）") {
+		t.Fatalf("repeat completion inflated done_today: counts=%v md=\n%s", counts, md)
+	}
+
+	// Bulk repeat completion preserves CompletedAt as well.
+	secondOld, err := fixedStore.CreateTask(context.Background(), store.Task{
+		Title: "历史完成事项（批量再次完成）", Status: "done", Priority: "normal", Platform: "macos",
+		SourceType: "manual", CreatedAt: old.Unix(), UpdatedAt: old.Unix(), CompletedAt: old.Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	status, raw, body = env.request(http.MethodPost, "/v1/tasks/bulk", map[string]any{
+		"ids": []string{secondOld.ID}, "action": "done",
+	})
+	if status != http.StatusOK || body["ok"] != true {
+		t.Fatalf("bulk repeat complete: %d %s", status, raw)
+	}
+	afterBulk, err := fixedStore.GetTask(context.Background(), secondOld.ID)
+	if err != nil || afterBulk.CompletedAt != old.Unix() || afterBulk.UpdatedAt != now.Unix() {
+		t.Fatalf("bulk repeat completion timestamps = %+v err=%v", afterBulk, err)
+	}
+	counts, md = digest()
+	if counts["done_today"].(float64) != 0 || strings.Contains(md, "历史完成事项（批量再次完成）") {
+		t.Fatalf("bulk repeat completion inflated done_today: counts=%v md=\n%s", counts, md)
+	}
+
+	// Positive control: a task actually completed today is counted exactly once.
+	if _, err := fixedStore.CreateTask(context.Background(), store.Task{
+		Title: "今日真正完成事项", Status: "done", Priority: "normal", Platform: "macos",
+		SourceType: "manual", CreatedAt: now.Unix(), UpdatedAt: now.Unix(), CompletedAt: now.Unix(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	counts, md = digest()
+	if counts["done_today"].(float64) != 1 || !strings.Contains(md, "## 今日完成（1）") ||
+		!strings.Contains(md, "今日真正完成事项") {
+		t.Fatalf("today completed task not counted: counts=%v md=\n%s", counts, md)
+	}
+	for _, stale := range []string{
+		"历史完成事项（今日编辑）修订",
+		"恢复的历史完成事项",
+		"历史完成事项（再次完成）",
+		"历史完成事项（批量再次完成）",
+	} {
+		if strings.Contains(md, stale) {
+			t.Fatalf("digest listed stale completed task %q in done_today:\n%s", stale, md)
+		}
+	}
+}
+
+func TestBuildTaskDigestLegacyZeroCompletedAtFallback(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, loc)
+	old := now.AddDate(0, 0, -2)
+	tasks := []store.Task{
+		{
+			ID: "legacy-zero-completed", Title: "旧数据今日完成", Status: "done", Priority: "normal",
+			Platform: "macos", SourceType: "manual",
+			CreatedAt: now.Unix(), UpdatedAt: now.Unix(), CompletedAt: 0,
+		},
+		{
+			ID: "old-completed-edited-today", Title: "旧完成今日被编辑", Status: "done", Priority: "normal",
+			Platform: "macos", SourceType: "manual",
+			CreatedAt: old.Unix(), UpdatedAt: now.Unix(), CompletedAt: old.Unix(),
+		},
+		{
+			ID: "old-completed-stale", Title: "旧完成未编辑", Status: "done", Priority: "normal",
+			Platform: "macos", SourceType: "manual",
+			CreatedAt: old.Unix(), UpdatedAt: old.Unix(), CompletedAt: old.Unix(),
+		},
+	}
+	digest := buildTaskDigest(tasks, now)
+	if digest.Counts.DoneToday != 1 {
+		t.Fatalf("done_today = %d, want 1", digest.Counts.DoneToday)
+	}
+	if !strings.Contains(digest.Markdown, "## 今日完成（1）") || !strings.Contains(digest.Markdown, "旧数据今日完成") {
+		t.Fatalf("legacy zero-CompletedAt task missing from done_today:\n%s", digest.Markdown)
+	}
+	for _, stale := range []string{"旧完成今日被编辑", "旧完成未编辑"} {
+		if strings.Contains(digest.Markdown, stale) {
+			t.Fatalf("stale done task %q leaked into done_today:\n%s", stale, digest.Markdown)
+		}
 	}
 }

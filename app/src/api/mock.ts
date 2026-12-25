@@ -195,9 +195,11 @@ function buildDigestMarkdown(tasks: readonly Task[], now: Date): { counts: Daily
   const buckets = groupTasksByBucket(tasks, now);
   const byKey = new Map(buckets.map((bucket) => [bucket.key, bucket.tasks] as const));
   const todayKey = localDateKey(now);
-  const doneToday = tasks.filter(
-    (task) => task.status === 'done' && task.completedAt !== null && localDateKey(new Date(task.completedAt)) === todayKey,
-  );
+  const doneToday = tasks.filter((task) => {
+    if (task.status !== 'done') return false;
+    const doneRef = task.completedAt || task.updatedAt;
+    return doneRef !== null && localDateKey(new Date(doneRef)) === todayKey;
+  });
   const overdue = byKey.get('overdue') ?? [];
   const today = byKey.get('today') ?? [];
   const upcoming = byKey.get('upcoming') ?? [];
@@ -1447,7 +1449,11 @@ export class MockCoreClient implements CoreClient {
     if (patch.priority !== undefined) next.priority = patch.priority;
     if (patch.status !== undefined) {
       next.status = patch.status;
-      next.completedAt = patch.status === 'done' ? iso(now) : null;
+      if (patch.status === 'done') {
+        next.completedAt = current.status === 'done' && current.completedAt ? current.completedAt : iso(now);
+      } else {
+        next.completedAt = null;
+      }
     }
     if (patch.deadline_raw !== undefined) {
       const fields = deadlineFields(patch.deadline_raw, next.title, now);
@@ -1511,10 +1517,12 @@ export class MockCoreClient implements CoreClient {
       this.tasks = this.tasks.map((task) => {
         if (!target.has(task.id)) return task;
         affectedIds.push(task.id);
+        const completedAt =
+          action === 'done' ? (task.status === 'done' && task.completedAt ? task.completedAt : iso(now)) : null;
         return {
           ...task,
           status: action,
-          completedAt: action === 'done' ? iso(now) : null,
+          completedAt,
           updatedAt: iso(now),
         };
       });

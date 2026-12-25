@@ -110,7 +110,13 @@ func buildTaskDigest(tasks []store.Task, now time.Time) taskDigest {
 		pipeline.EnrichTask(&t, now)
 		status := strings.ToLower(strings.TrimSpace(t.Status))
 		if status == "done" {
-			if timestampFallsOnDate(t.CompletedAt, today, loc) || timestampFallsOnDate(t.UpdatedAt, today, loc) {
+			// CompletedAt is authoritative; UpdatedAt is only a legacy fallback
+			// for rows persisted before CompletedAt was recorded.
+			doneRef := t.CompletedAt
+			if doneRef <= 0 {
+				doneRef = t.UpdatedAt
+			}
+			if timestampFallsOnDate(doneRef, today, loc) {
 				doneToday = append(doneToday, t)
 			}
 			continue

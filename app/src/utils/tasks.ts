@@ -1,4 +1,5 @@
 import type {
+  DailyDigestCounts,
   QuickView,
   SortMode,
   Task,
@@ -200,8 +201,6 @@ export function countUrgent(tasks: readonly Task[], now: Date = new Date()): { e
   return { expired, advance };
 }
 
-const DAY_MS = 86_400_000;
-
 function pad2(value: number): string {
   return String(value).padStart(2, '0');
 }
@@ -260,10 +259,9 @@ const BUCKET_ORDER: Array<{ key: TaskBucketKey; label: string }> = [
  * Dismissed tasks are ignored; completed tasks land in the trailing `done` bucket.
  */
 export function groupTasksByBucket(tasks: readonly Task[], now: Date = new Date()): TaskBucket[] {
-  const nowMs = now.getTime();
   const startOfToday = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   const startOfTomorrow = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1).getTime();
-  const threeDaysOut = nowMs + 3 * DAY_MS;
+  const startOfDayPlus4 = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 4).getTime();
 
   const buckets: Record<TaskBucketKey, Task[]> = {
     overdue: [],
@@ -291,7 +289,7 @@ export function groupTasksByBucket(tasks: readonly Task[], now: Date = new Date(
     }
     if (
       resolveUrgency(task, now) === 'advance_pin' ||
-      (deadlineMs !== null && deadlineMs >= startOfTomorrow && deadlineMs <= threeDaysOut)
+      (deadlineMs !== null && deadlineMs >= startOfTomorrow && deadlineMs < startOfDayPlus4)
     ) {
       buckets.upcoming.push(task);
       continue;
@@ -300,6 +298,35 @@ export function groupTasksByBucket(tasks: readonly Task[], now: Date = new Date(
   }
 
   return BUCKET_ORDER.map(({ key, label }) => ({ key, label, tasks: buckets[key] })).filter((bucket) => bucket.tasks.length > 0);
+}
+
+/**
+ * Format the daily-digest copy toast so every bucket stays conserved:
+ * active buckets sum to `待办 N`, while `今日完成 M` always sits outside the
+ * parentheses so it can never be misread as a subset of active tasks.
+ */
+export function formatDailyDigestToast(counts: DailyDigestCounts): string {
+  const clamp = (value: number): number => (Number.isFinite(value) && value > 0 ? Math.floor(value) : 0);
+  const overdue = clamp(counts.overdue);
+  const today = clamp(counts.today);
+  const upcoming = clamp(counts.upcoming);
+  const later = clamp(counts.later);
+  const doneToday = clamp(counts.doneToday);
+  const activeTotal = overdue + today + upcoming + later;
+
+  const parts: string[] = [];
+  if (overdue > 0) parts.push(`过期 ${overdue}`);
+  if (today > 0) parts.push(`今日 ${today}`);
+  if (upcoming > 0) parts.push(`临期 ${upcoming}`);
+  if (later > 0) parts.push(`稍后 ${later}`);
+
+  if (activeTotal === 0) {
+    return doneToday > 0
+      ? `已复制全部待办简报 · 当前无待办 · 今日完成 ${doneToday}`
+      : '已复制全部待办简报 · 当前无待办';
+  }
+  const active = `已复制全部待办简报 · 待办 ${activeTotal}（${parts.join(' · ')}）`;
+  return doneToday > 0 ? `${active} · 今日完成 ${doneToday}` : active;
 }
 
 /** Convert an epoch seconds/millis value or ISO timestamp to integer Unix seconds. */
