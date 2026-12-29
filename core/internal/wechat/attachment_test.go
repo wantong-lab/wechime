@@ -298,7 +298,7 @@ func TestExtractXLSXText(t *testing.T) {
 
 func TestExtractPDFTextPureGoUTF16AndErrors(t *testing.T) {
 	dir := t.TempDir()
-	// ASCII PDF via dslipak primary extractor.
+	// ASCII PDF via the bounded pure-Go extractor.
 	asciiPath := filepath.Join(dir, "ascii.pdf")
 	writeFile(t, asciiPath, buildTestPDF(t, []byte("BT /F1 12 Tf 72 720 Td (Hello PDF) Tj ET"), false, false))
 	got, err := ExtractAttachmentText(asciiPath, 0)

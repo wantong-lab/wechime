@@ -226,6 +226,11 @@ type OrchestratorOptions struct {
 	MaxMessagesPerSession int
 	// SessionWorkers bounds concurrent per-session processing (default 3).
 	SessionWorkers int
+	// RunTimeout bounds one complete sync run (default 10m when <= 0).
+	RunTimeout time.Duration
+	// SessionTimeout bounds one session scan. When <= 0 it is derived from the
+	// configured LLM timeout (4m..6m).
+	SessionTimeout time.Duration
 	// Reminders optionally mirrors newly created tasks to Apple Reminders in a
 	// best-effort background pass when cfg.RemindersEnabled is true.
 	Reminders reminders.SyncEngine
@@ -245,6 +250,8 @@ type Orchestrator struct {
 	noise          *NoiseFilter
 	maxPerSess     int
 	sessionWorkers int
+	runTimeout     time.Duration
+	sessionTimeout time.Duration
 	reminders      reminders.SyncEngine
 
 	mu           sync.Mutex
@@ -310,10 +317,52 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 		noise:          noise,
 		maxPerSess:     maxPerSess,
 		sessionWorkers: sessionWorkers,
+		runTimeout:     opts.RunTimeout,
+		sessionTimeout: opts.SessionTimeout,
 		reminders:      opts.Reminders,
 		rootCtx:        rootCtx,
 		rootCancel:     rootCancel,
 	}, nil
+}
+
+const (
+	defaultSyncRunTimeout = 10 * time.Minute
+	syncSetupTimeout      = 10 * time.Second
+	syncFinishTimeout     = 5 * time.Second
+)
+
+func (o *Orchestrator) effectiveRunTimeout() time.Duration {
+	if o.runTimeout > 0 {
+		return o.runTimeout
+	}
+	return defaultSyncRunTimeout
+}
+
+// effectiveSessionTimeout returns the configured per-session timeout, or the
+// dynamic default max(4m, min(6m, LLMTimeoutSec*2+60)) when unset. The
+// context.WithTimeout derived from runCtx additionally caps it by the
+// remaining run timeout.
+func (o *Orchestrator) effectiveSessionTimeout(cfg config.Config) time.Duration {
+	if o.sessionTimeout > 0 {
+		return o.sessionTimeout
+	}
+	secs := int64(cfg.LLMTimeoutSec)*2 + 60
+	var d time.Duration
+	if secs >= 360 {
+		d = 6 * time.Minute
+	} else {
+		d = time.Duration(secs) * time.Second
+		if d < 4*time.Minute {
+			d = 4 * time.Minute
+		}
+	}
+	return d
+}
+
+func (o *Orchestrator) isClosed() bool {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return o.closed
 }
 
 // DefaultExtractorFactory builds the unified HTTP LLM client from config.
@@ -398,16 +447,59 @@ func validateRequest(req *SyncRequest) error {
 
 // captureRuntime snapshots the non-secret config and LLM API key together so
 // one sync run never pairs a new config with a stale key or vice versa.
-func (o *Orchestrator) captureRuntime() (config.Config, string, error) {
+func (o *Orchestrator) captureRuntime(ctx context.Context) (config.Config, string, error) {
 	cfg := o.config.Current()
 	if o.secrets == nil {
 		return cfg, "", nil
 	}
-	key, err := o.secrets.GetLLMAPIKey(context.Background())
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	key, err := o.secrets.GetLLMAPIKey(ctx)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return cfg, "", fmt.Errorf("load LLM API key failed: %w", cerr)
+		}
 		return cfg, "", errors.New("load LLM API key failed")
 	}
 	return cfg, key, nil
+}
+
+// wrapSyncSetupError preserves errors.Is for context.DeadlineExceeded,
+// context.Canceled and ErrShuttingDown when setup fails before a run row exists.
+func (o *Orchestrator) wrapSyncSetupError(setupCtx, runCtx context.Context, err error) error {
+	if o.rootCtx.Err() != nil || o.isClosed() {
+		cause := runCtx.Err()
+		if cause == nil {
+			cause = context.Canceled
+		}
+		if err != nil && !errors.Is(err, cause) {
+			return fmt.Errorf("%w: %w: %v", ErrShuttingDown, cause, err)
+		}
+		return fmt.Errorf("%w: %w", ErrShuttingDown, cause)
+	}
+	if cerr := setupCtx.Err(); cerr != nil {
+		if err != nil && errors.Is(err, cerr) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("sync setup failed: %w: %v", cerr, err)
+		}
+		return fmt.Errorf("sync setup failed: %w", cerr)
+	}
+	if cerr := runCtx.Err(); cerr != nil {
+		if err != nil && errors.Is(err, cerr) {
+			return err
+		}
+		if err != nil {
+			return fmt.Errorf("sync setup failed: %w: %v", cerr, err)
+		}
+		return fmt.Errorf("sync setup failed: %w", cerr)
+	}
+	if err != nil {
+		return err
+	}
+	return errors.New("sync setup failed")
 }
 
 // StartSync acquires the single-flight lock, records a running sync_run and
@@ -417,16 +509,35 @@ func (o *Orchestrator) StartSync(req SyncRequest) (*store.SyncRun, error) {
 		return nil, err
 	}
 	o.mu.Lock()
-	defer o.mu.Unlock()
 	if o.closed {
+		o.mu.Unlock()
 		return nil, ErrShuttingDown
 	}
 	if o.running {
-		return nil, &SyncInProgressError{RunID: o.runningRunID}
+		rid := o.runningRunID
+		o.mu.Unlock()
+		return nil, &SyncInProgressError{RunID: rid}
 	}
-	cfg, apiKey, keyErr := o.captureRuntime()
+	o.running = true
+	o.runningRunID = ""
+	o.wg.Add(1)
+	o.mu.Unlock()
+
+	runCtx, cancel := context.WithTimeout(context.Background(), o.effectiveRunTimeout())
+	stopRoot := context.AfterFunc(o.rootCtx, cancel)
+	setupCtx, setupCancel := context.WithTimeout(runCtx, syncSetupTimeout)
+	cfg, apiKey, keyErr := o.captureRuntime(setupCtx)
+	if serr := setupCtx.Err(); serr != nil {
+		werr := o.wrapSyncSetupError(setupCtx, runCtx, serr)
+		setupCancel()
+		stopRoot()
+		cancel()
+		o.clearRunning()
+		o.wg.Done()
+		return nil, werr
+	}
 	started := o.now()
-	run, err := o.store.CreateSyncRun(context.Background(), store.SyncRun{
+	run, err := o.store.CreateSyncRun(setupCtx, store.SyncRun{
 		Mode:          req.Mode,
 		Trigger:       req.Trigger,
 		Status:        "running",
@@ -434,15 +545,24 @@ func (o *Orchestrator) StartSync(req SyncRequest) (*store.SyncRun, error) {
 		StartedAt:     started.Unix(),
 	})
 	if err != nil {
-		return nil, err
+		werr := o.wrapSyncSetupError(setupCtx, runCtx, err)
+		setupCancel()
+		stopRoot()
+		cancel()
+		o.clearRunning()
+		o.wg.Done()
+		return nil, werr
 	}
-	o.running = true
+	setupCancel()
+	o.mu.Lock()
 	o.runningRunID = run.ID
-	o.wg.Add(1)
+	o.mu.Unlock()
 	go func() {
 		defer o.wg.Done()
 		defer o.clearRunning()
-		_, _ = o.execute(o.rootCtx, req, run, cfg, apiKey, keyErr)
+		defer stopRoot()
+		defer cancel()
+		_, _ = o.execute(runCtx, req, run, cfg, apiKey, keyErr)
 	}()
 	return &run, nil
 }
@@ -459,6 +579,9 @@ func (o *Orchestrator) RunSync(ctx context.Context, req SyncRequest) (*SyncResul
 	if err := validateRequest(&req); err != nil {
 		return nil, err
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	o.mu.Lock()
 	if o.closed {
 		o.mu.Unlock()
@@ -469,9 +592,27 @@ func (o *Orchestrator) RunSync(ctx context.Context, req SyncRequest) (*SyncResul
 		o.mu.Unlock()
 		return nil, &SyncInProgressError{RunID: rid}
 	}
-	cfg, apiKey, keyErr := o.captureRuntime()
+	o.running = true
+	o.runningRunID = ""
+	o.wg.Add(1)
+	o.mu.Unlock()
+	defer o.wg.Done()
+	defer o.clearRunning()
+
+	runCtx, cancel := context.WithTimeout(ctx, o.effectiveRunTimeout())
+	defer cancel()
+	stopRoot := context.AfterFunc(o.rootCtx, cancel)
+	defer stopRoot()
+
+	setupCtx, setupCancel := context.WithTimeout(runCtx, syncSetupTimeout)
+	cfg, apiKey, keyErr := o.captureRuntime(setupCtx)
+	if serr := setupCtx.Err(); serr != nil {
+		werr := o.wrapSyncSetupError(setupCtx, runCtx, serr)
+		setupCancel()
+		return nil, werr
+	}
 	started := o.now()
-	run, err := o.store.CreateSyncRun(ctx, store.SyncRun{
+	run, err := o.store.CreateSyncRun(setupCtx, store.SyncRun{
 		Mode:          req.Mode,
 		Trigger:       req.Trigger,
 		Status:        "running",
@@ -479,20 +620,14 @@ func (o *Orchestrator) RunSync(ctx context.Context, req SyncRequest) (*SyncResul
 		StartedAt:     started.Unix(),
 	})
 	if err != nil {
-		o.mu.Unlock()
-		return nil, err
+		werr := o.wrapSyncSetupError(setupCtx, runCtx, err)
+		setupCancel()
+		return nil, werr
 	}
-	o.running = true
+	setupCancel()
+	o.mu.Lock()
 	o.runningRunID = run.ID
-	o.wg.Add(1)
 	o.mu.Unlock()
-	defer o.clearRunning()
-	defer o.wg.Done()
-
-	runCtx, cancel := context.WithCancel(ctx)
-	stop := context.AfterFunc(o.rootCtx, cancel)
-	defer stop()
-	defer cancel()
 	return o.execute(runCtx, req, run, cfg, apiKey, keyErr)
 }
 
@@ -557,7 +692,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		res.DurationMS = elapsed.Milliseconds()
 		if fatal != nil {
 			res.Status = "failed"
-			msg := sanitizeSyncError(fatal)
+			msg := syncAbortMessage(fatal)
 			res.Errors = append(res.Errors, msg)
 			run.Error = msg
 		} else if res.SessionsFailed > 0 {
@@ -602,8 +737,12 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		run.SessionsDeferred = res.SessionsDeferred
 		run.SkippedVoiceMessages = res.SkippedVoiceMessages
 		run.Summary = res.Summary
-		if err := o.store.FinishSyncRun(context.Background(), run); err != nil {
-			o.logger.Error("finish sync run failed", "run_id", run.ID, "error", sanitizeSyncError(err))
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), syncFinishTimeout)
+		ferr := o.store.FinishSyncRun(finishCtx, run)
+		finishCancel()
+		if ferr != nil {
+			o.logger.Error("finish sync run failed", "run_id", run.ID, "error", sanitizeSyncError(ferr))
+			return
 		}
 		completedEvent := map[string]any{
 			"run_id":                 res.RunID,
@@ -637,6 +776,13 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			finish(retErr)
 		}
 	}()
+
+	explicitNow := !req.Now.IsZero()
+	if err := ctx.Err(); err != nil {
+		retErr = err
+		finish(err)
+		return res, err
+	}
 
 	// progress accepts pre-snapshotted counters so it never reads res fields
 	// concurrently with worker updates.
@@ -899,8 +1045,10 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		}
 		abortCanceled := func() (*SyncResult, error) {
 			cerr := ctx.Err()
+			if cerr == nil {
+				cerr = context.Canceled
+			}
 			retErr = cerr
-			res.Errors = append(res.Errors, "sync canceled")
 			finish(cerr)
 			return res, cerr
 		}
@@ -1019,6 +1167,41 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 			})
 		}
 	}
+	// Persist the earliest first-sync floor for every selected watermark-less
+	// session BEFORE workers start. If this run aborts mid-flight (RunTimeout,
+	// parent cancel, shutdown), unfinished first-sync sessions keep their floor
+	// across later lookback windows.
+	if req.Mode != "rescan" && len(plannedJobs) > 0 {
+		floors := make(map[string]int64)
+		for _, job := range plannedJobs {
+			talkerKey := strings.TrimSpace(job.sess.Username)
+			if talkerKey == "" {
+				continue
+			}
+			if job.wm != nil && (job.wm.LastTS > 0 || job.wm.LastSeq > 0) {
+				continue
+			}
+			floor := floorTS
+			if job.pendingFloor > 0 && (floor <= 0 || job.pendingFloor < floor) {
+				floor = job.pendingFloor
+			}
+			if floor > 0 {
+				floors[talkerKey] = floor
+			}
+		}
+		if len(floors) > 0 {
+			if perr := o.store.PreservePendingFloors(ctx, acc.Wxid, floors, now); perr != nil {
+				if ctx.Err() != nil {
+					retErr = ctx.Err()
+					finish(retErr)
+					return res, retErr
+				}
+				retErr = fmt.Errorf("preserve pending floors: %w", perr)
+				finish(retErr)
+				return res, retErr
+			}
+		}
+	}
 	totalSessions = len(plannedJobs)
 
 	jobs := make(chan sessionJob)
@@ -1028,15 +1211,20 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		go func() {
 			defer wg.Done()
 			for job := range jobs {
+				if ctx.Err() != nil {
+					break
+				}
 				talkerKey := strings.TrimSpace(job.sess.Username)
 				scopeKey := dedupScopeKey{account: strings.TrimSpace(acc.Wxid), talker: talkerKey}
 				sessionOpenTasks := append([]llm.OpenTaskRef(nil), openTasksByScope[scopeKey]...)
+				sessCtx, sessCancel := context.WithTimeout(ctx, o.effectiveSessionTimeout(cfg))
 				out := o.processSession(
-					ctx, acc.Wxid, acc.AccountDir, job.sess, req.Mode, floorTS, now, cfg,
+					sessCtx, ctx, acc.Wxid, acc.AccountDir, job.sess, req.Mode, floorTS, now, explicitNow, cfg,
 					accountTasks, existingCandidates, sessionOpenTasks,
 					getExtractor, o.maxPerSess, &imageBudget,
 					job.wm, job.pendingFloor, job.gatedByChecker, profile,
 				)
+				sessCancel()
 				resMu.Lock()
 				res.SessionsScanned++
 				if out.withNew {
@@ -1085,9 +1273,6 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 
 	if err := ctx.Err(); err != nil {
 		retErr = err
-		if res.Errors == nil || len(res.Errors) == 0 {
-			res.Errors = append(res.Errors, "sync canceled")
-		}
 		finish(err)
 		return res, err
 	}
@@ -1259,13 +1444,15 @@ func positionAfter(ts, seq, wmTS, wmSeq int64) bool {
 }
 
 func (o *Orchestrator) processSession(
-	ctx context.Context,
+	sessCtx context.Context,
+	runCtx context.Context,
 	account string,
 	accountDir string,
 	sess wechat.Session,
 	mode string,
 	floorTS int64,
 	now time.Time,
+	explicitNow bool,
 	cfg config.Config,
 	accountTasks []store.Task,
 	existing map[dedupScopeKey][]DedupCandidate,
@@ -1293,14 +1480,19 @@ func (o *Orchestrator) processSession(
 
 	// Persist bounded success/failure coverage state for incremental scans only
 	// (rescan stays isolated from incremental session_sync_state).
+	// Priority order: rescan isolation, already committed, global run abort
+	// (never fail/clear pending floors), real failure, then OK for scanned.
 	defer func() {
 		if mode == "rescan" {
 			return
 		}
+		if out.committed {
+			return
+		}
+		if runCtx.Err() != nil || out.errCode == errCodeCancelled {
+			return
+		}
 		if out.failed {
-			if out.errCode == errCodeCancelled || ctx.Err() != nil {
-				return
-			}
 			code := out.errCode
 			if code == "" {
 				code = errCodeInternal
@@ -1313,22 +1505,40 @@ func (o *Orchestrator) processSession(
 					failFloor = pendingFloor
 				}
 			}
-			if _, ferr := o.store.FailSessionSync(context.Background(), account, talker, code, now, failFloor); ferr != nil {
+			failAt := now
+			if !explicitNow {
+				failAt = o.now()
+			}
+			failCtx, failCancel := context.WithTimeout(context.Background(), syncFinishTimeout)
+			_, ferr := o.store.FailSessionSync(failCtx, account, talker, code, failAt, failFloor)
+			failCancel()
+			if ferr != nil {
 				o.logger.Warn("record session failure failed", "error", sanitizeSyncError(ferr))
 			}
 			return
 		}
-		if out.committed {
-			return
-		}
-		if out.scanned {
+		if out.scanned && sessCtx.Err() == nil {
 			// Selected session had no fresh messages / was pre-skipped: mark OK
 			// without touching the watermark.
-			if _, cerr := o.store.CommitSessionSync(context.Background(), account, talker, 0, 0, now, 0); cerr != nil {
+			commitCtx, commitCancel := context.WithTimeout(context.Background(), syncFinishTimeout)
+			_, cerr := o.store.CommitSessionSync(commitCtx, account, talker, 0, 0, now, 0)
+			commitCancel()
+			if cerr != nil {
 				o.logger.Warn("mark session scanned failed", "error", sanitizeSyncError(cerr))
 			}
 		}
 	}()
+
+	abortSession := func() {
+		out.failed = true
+		if runCtx.Err() != nil {
+			out.errCode = errCodeCancelled
+			out.errMsg = "sync canceled"
+		} else {
+			out.errCode = errCodeTimeout
+			out.errMsg = "session timed out"
+		}
+	}
 
 	// Watermark pre-skip: in incremental mode a session whose newest known
 	// message is strictly older than its saved watermark cannot have fresh
@@ -1360,8 +1570,12 @@ func (o *Orchestrator) processSession(
 		}
 	}
 
-	msgs, err := o.wechat.GetMessages(ctx, account, talker, q)
+	msgs, err := o.wechat.GetMessages(sessCtx, account, talker, q)
 	if err != nil {
+		if sessCtx.Err() != nil {
+			abortSession()
+			return out
+		}
 		out.failed = true
 		out.errCode = errCodeRead
 		out.errMsg = "read messages failed"
@@ -1420,7 +1634,7 @@ func (o *Orchestrator) processSession(
 			} else {
 				probe.AfterSeq = wm.LastSeq
 			}
-			if prev, perr := o.wechat.GetMessages(ctx, account, talker, probe); perr == nil {
+			if prev, perr := o.wechat.GetMessages(sessCtx, account, talker, probe); perr == nil {
 				if len(prev) == 0 {
 					// No unprocessed message exists after the watermark.
 					advanceAllowed = true
@@ -1436,9 +1650,17 @@ func (o *Orchestrator) processSession(
 		if !advanceAllowed {
 			return true
 		}
+		if sessCtx.Err() != nil {
+			abortSession()
+			return false
+		}
 		if mode == "rescan" {
-			changed, aerr := o.store.AdvanceWatermark(ctx, account, talker, seq, ts)
+			changed, aerr := o.store.AdvanceWatermark(sessCtx, account, talker, seq, ts)
 			if aerr != nil {
+				if sessCtx.Err() != nil {
+					abortSession()
+					return false
+				}
 				out.failed = true
 				out.errCode = errCodeStore
 				out.errMsg = "advance watermark failed"
@@ -1450,8 +1672,12 @@ func (o *Orchestrator) processSession(
 			out.committed = true
 			return true
 		}
-		changed, aerr := o.store.CommitSessionSync(ctx, account, talker, seq, ts, now, voiceSkipped)
+		changed, aerr := o.store.CommitSessionSync(sessCtx, account, talker, seq, ts, now, voiceSkipped)
 		if aerr != nil {
+			if sessCtx.Err() != nil {
+				abortSession()
+				return false
+			}
 			out.failed = true
 			out.errCode = errCodeStore
 			out.errMsg = "advance watermark failed"
@@ -1474,7 +1700,7 @@ func (o *Orchestrator) processSession(
 	var selfNames []string
 	if isGroup {
 		if provider, ok := o.wechat.(SelfAliasProvider); ok {
-			selfNames = provider.SelfAliases(ctx, account, talker)
+			selfNames = provider.SelfAliases(sessCtx, account, talker)
 		}
 		selfNames = wechat.MergeSelfAliasesForMatching(cfg.SelfAliases, selfNames)
 	}
@@ -1555,7 +1781,7 @@ func (o *Orchestrator) processSession(
 				out.deduped++
 				continue
 			}
-			created, err := o.store.CreateTask(ctx, task)
+			created, err := o.store.CreateTask(sessCtx, task)
 			if err != nil {
 				if errors.Is(err, store.ErrDuplicateTask) {
 					out.deduped++
@@ -1595,8 +1821,12 @@ func (o *Orchestrator) processSession(
 		// The mention-only gate above and group relevance/isolated mention gates
 		// inside collectNativeImages run BEFORE any image read.
 		var ok bool
-		nativeImages, ok = o.collectNativeImages(ctx, account, talker, fresh, isGroup, selfNames, imageBudget, &out)
+		nativeImages, ok = o.collectNativeImages(sessCtx, account, talker, fresh, isGroup, selfNames, imageBudget, &out)
 		if !ok {
+			if out.errCode == errCodeCancelled && runCtx.Err() == nil {
+				out.errCode = errCodeTimeout
+				out.errMsg = "session timed out"
+			}
 			return out
 		}
 	}
@@ -1613,22 +1843,18 @@ func (o *Orchestrator) processSession(
 				if isGroup && !groupImageSelfRelevant(fresh, idx, m, selfNames) {
 					continue
 				}
-				if ctx.Err() != nil {
-					out.failed = true
-					out.errCode = errCodeCancelled
-					out.errMsg = "sync canceled"
+				if sessCtx.Err() != nil {
+					abortSession()
 					return out
 				}
 				if imageBudget != nil && imageBudget.Load() <= 0 {
 					out.imagesSkipped++
 					continue
 				}
-				img, rerr := reader.ReadDecryptedImage(ctx, account, m.ImageID, talker, m.Time)
+				img, rerr := reader.ReadDecryptedImage(sessCtx, account, m.ImageID, talker, m.Time)
 				if rerr != nil {
-					if ctx.Err() != nil {
-						out.failed = true
-						out.errCode = errCodeCancelled
-						out.errMsg = "sync canceled"
+					if sessCtx.Err() != nil {
+						abortSession()
 						return out
 					}
 					// Missing/undecryptable/oversized images skip cleanly.
@@ -1670,7 +1896,7 @@ func (o *Orchestrator) processSession(
 					timeISO = time.Unix(m.Time, 0).Format(time.RFC3339)
 				}
 				out.llmCalls++
-				summaryRaw, serr := summarizer.SummarizeImage(ctx, llm.ImageSummaryRequest{
+				summaryRaw, serr := summarizer.SummarizeImage(sessCtx, llm.ImageSummaryRequest{
 					SessionName:     sessionName,
 					SenderName:      senderName,
 					TimeISO:         timeISO,
@@ -1686,10 +1912,8 @@ func (o *Orchestrator) processSession(
 					HasOtherMention: m.HasOtherMention,
 				})
 				if serr != nil {
-					if ctx.Err() != nil {
-						out.failed = true
-						out.errCode = errCodeCancelled
-						out.errMsg = "sync canceled"
+					if sessCtx.Err() != nil {
+						abortSession()
 						return out
 					}
 					// Model timeout/network/parse errors fail the session and
@@ -1783,6 +2007,10 @@ func (o *Orchestrator) processSession(
 			if used >= maxAttachmentsPerSession {
 				break
 			}
+			if sessCtx.Err() != nil {
+				abortSession()
+				return out
+			}
 			m := &kept[i].msg
 			if m.Type != 49 || m.AppMsgType != 6 || m.Attachment == nil {
 				continue
@@ -1792,13 +2020,25 @@ func (o *Orchestrator) processSession(
 				continue
 			}
 			used++
+			if sessCtx.Err() != nil {
+				abortSession()
+				return out
+			}
 			// Match recorded FileSize to prevent cross-group same-filename mixups.
 			path, lerr := wechat.LocateAttachmentFileWithSize(accountDir, fileName, m.Time, m.Attachment.FileSize)
+			if sessCtx.Err() != nil {
+				abortSession()
+				return out
+			}
 			if lerr != nil {
 				o.logger.Debug("attachment locate skipped", "error", sanitizeSyncError(lerr))
 				continue
 			}
-			snippet, eerr := wechat.ExtractAttachmentTextContext(ctx, path, attachmentDigestMaxRunes)
+			snippet, eerr := wechat.ExtractAttachmentTextContext(sessCtx, path, attachmentDigestMaxRunes)
+			if sessCtx.Err() != nil {
+				abortSession()
+				return out
+			}
 			if eerr != nil {
 				o.logger.Debug("attachment extract skipped", "error", sanitizeSyncError(eerr))
 				continue
@@ -1809,6 +2049,10 @@ func (o *Orchestrator) processSession(
 			}
 			safeName := redact.Scrub(fileName)
 			m.Content = strings.TrimSpace(m.Content) + " [附件正文摘要（" + safeName + "）：" + snippet + "]"
+		}
+		if sessCtx.Err() != nil {
+			abortSession()
+			return out
 		}
 	}
 
@@ -1844,16 +2088,15 @@ func (o *Orchestrator) processSession(
 	if mode != "rescan" && wm != nil && wm.LastTS > 0 && len(fresh) > 0 && profile.PreWatermarkLines > 0 {
 		if reader, ok := o.wechat.(PreWatermarkReader); ok {
 			minTS := wm.LastTS - 72*3600
-			pre, perr := reader.GetMessagesBeforeWatermark(ctx, account, talker, wm.LastTS, wm.LastSeq, minTS, profile.PreWatermarkLines)
+			pre, perr := reader.GetMessagesBeforeWatermark(sessCtx, account, talker, wm.LastTS, wm.LastSeq, minTS, profile.PreWatermarkLines)
 			if perr != nil {
-				out.failed = true
-				if ctx.Err() != nil {
-					out.errCode = errCodeCancelled
-					out.errMsg = "sync canceled"
-				} else {
-					out.errCode = errCodeRead
-					out.errMsg = "load pre-watermark context failed"
+				if sessCtx.Err() != nil {
+					abortSession()
+					return out
 				}
+				out.failed = true
+				out.errCode = errCodeRead
+				out.errMsg = "load pre-watermark context failed"
 				return out
 			}
 			preWatermark = pre
@@ -1880,6 +2123,10 @@ func (o *Orchestrator) processSession(
 	openTitles, doneTitles := scopedPromptTitles(accountTasks, account, talker, now, 30, 25)
 
 	for _, batch := range batches {
+		if sessCtx.Err() != nil {
+			abortSession()
+			return out
+		}
 		digest, metas := BuildDigestEntries(sessionName, isGroup, batch.Entries, digestOpts)
 		if digest == "" {
 			continue
@@ -1923,7 +2170,7 @@ func (o *Orchestrator) processSession(
 				allowedUpdateIDs[id] = struct{}{}
 			}
 		}
-		resp, err := extractWithUpdates(ctx, ex, llm.ExtractRequest{
+		resp, err := extractWithUpdates(sessCtx, ex, llm.ExtractRequest{
 			Digest:             digest,
 			ExistingOpenTitles: openTitles,
 			DoneTitles:         doneTitles,
@@ -1941,6 +2188,10 @@ func (o *Orchestrator) processSession(
 			Images:             batchImages,
 		})
 		if err != nil {
+			if sessCtx.Err() != nil {
+				abortSession()
+				return out
+			}
 			// Critical: LLM failure means DO NOT advance this session's watermark.
 			// ErrVisionUnsupported fails ONLY this session (never retries
 			// text-only) with a user-actionable hint so sibling text sessions
@@ -1988,10 +2239,14 @@ func (o *Orchestrator) processSession(
 			}
 		}
 		if len(resp.Updates) > 0 {
-			if !o.applyTaskUpdates(ctx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, imageGate) {
+			if !o.applyTaskUpdates(sessCtx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, imageGate) {
 				return out
 			}
 		}
+	}
+	if sessCtx.Err() != nil {
+		abortSession()
+		return out
 	}
 
 	// Every digest batch's LLM extraction and persistence succeeded for this
@@ -2911,6 +3166,18 @@ func normalizeSuggestionPriority(p string) string {
 		return "low"
 	default:
 		return "normal"
+	}
+}
+
+// syncAbortMessage maps run-level context aborts to bounded, user-safe text.
+func syncAbortMessage(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "sync timed out"
+	case errors.Is(err, context.Canceled):
+		return "sync canceled"
+	default:
+		return sanitizeSyncError(err)
 	}
 }
 
