@@ -132,10 +132,10 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 		if len(args) < 6 {
 			return "", errors.New("missing create args")
 		}
-		f.lists[args[0]] = true
 		if f.createResp != "" {
 			return f.createResp, nil
 		}
+		f.lists[args[0]] = true
 		f.seq++
 		id := fmt.Sprintf("x-apple-reminder://%d", f.seq)
 		due, _ := strconv.ParseInt(args[3], 10, 64)
@@ -819,6 +819,7 @@ func TestReminderScriptsStaticContracts(t *testing.T) {
 	if repeatDepth != 0 || tryDepth != 0 {
 		t.Fatalf("ensureListScript unbalanced blocks: repeat=%d try=%d", repeatDepth, tryDepth)
 	}
+	assertTryBlocksRethrowPermissionErrors(t, "ensureListScript", ensure)
 
 	create := createReminderScript
 	if !strings.Contains(create, "if matchCount is 0 then") ||
@@ -884,6 +885,49 @@ func TestReminderScriptsStaticContracts(t *testing.T) {
 		if tryDepth != 0 {
 			t.Fatalf("%s unbalanced try blocks: %d", name, tryDepth)
 		}
+		assertTryBlocksRethrowPermissionErrors(t, name, script)
+	}
+}
+
+// assertTryBlocksRethrowPermissionErrors requires every try block in script
+// (except the allowed due-date-clear try) to re-throw automation errors -1743
+// and -1712 instead of silently swallowing them into a fallback or MISSING.
+func assertTryBlocksRethrowPermissionErrors(t *testing.T, name, script string) {
+	t.Helper()
+	lines := strings.Split(script, "\n")
+	var stack []int
+	checked := 0
+	for i, raw := range lines {
+		switch strings.TrimSpace(raw) {
+		case "try":
+			stack = append(stack, i)
+		case "end try":
+			if len(stack) == 0 {
+				t.Fatalf("%s has unmatched end try at line %d", name, i+1)
+			}
+			start := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			block := strings.Join(lines[start:i+1], "\n")
+			if strings.Contains(block, "set due date of targetReminder to missing value") {
+				continue
+			}
+			checked++
+			for _, want := range []string{
+				"on error errMsg number errNum",
+				"if errNum is -1743 or errNum is -1712 then",
+				"error errMsg number errNum",
+			} {
+				if !strings.Contains(block, want) {
+					t.Fatalf("%s try block starting at line %d missing %q:\n%s", name, start+1, want, block)
+				}
+			}
+		}
+	}
+	if len(stack) != 0 {
+		t.Fatalf("%s has %d unterminated try block(s)", name, len(stack))
+	}
+	if checked == 0 {
+		t.Fatalf("%s has no rethrowing try blocks", name)
 	}
 }
 

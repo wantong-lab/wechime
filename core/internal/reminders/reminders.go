@@ -91,6 +91,10 @@ const (
 					end considering
 				end repeat
 			end if
+		on error errMsg number errNum
+			if errNum is -1743 or errNum is -1712 then
+				error errMsg number errNum
+			end if
 		end try
 
 		-- Priority 2: container of default list, only if it is a real account.
@@ -108,6 +112,10 @@ const (
 							end if
 						end considering
 					end repeat
+				end if
+			on error errMsg number errNum
+				if errNum is -1743 or errNum is -1712 then
+					error errMsg number errNum
 				end if
 			end try
 		end if
