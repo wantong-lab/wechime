@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -92,6 +93,7 @@ type fakeRunner struct {
 	updateErr    error
 	completeErr  error
 	ensureResp   string
+	createResp   string
 	updateResp   string
 	completeResp string
 }
@@ -130,6 +132,10 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 		if len(args) < 6 {
 			return "", errors.New("missing create args")
 		}
+		f.lists[args[0]] = true
+		if f.createResp != "" {
+			return f.createResp, nil
+		}
 		f.seq++
 		id := fmt.Sprintf("x-apple-reminder://%d", f.seq)
 		due, _ := strconv.ParseInt(args[3], 10, 64)
@@ -137,7 +143,6 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 			id: id, list: args[0], name: args[1], body: args[2],
 			dueUnix: due, priority: args[5],
 		}
-		f.lists[args[0]] = true
 		return id, nil
 	case updateReminderScript:
 		if f.updateErr != nil {
@@ -149,12 +154,14 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 		if f.updateResp != "" {
 			return f.updateResp, nil
 		}
+		if !f.lists[args[0]] {
+			return "MISSING", nil
+		}
 		rem, ok := f.reminders[args[1]]
-		if !ok {
+		if !ok || rem.list != args[0] {
 			return "MISSING", nil
 		}
 		due, _ := strconv.ParseInt(args[4], 10, 64)
-		rem.list = args[0]
 		rem.name = args[2]
 		rem.body = args[3]
 		rem.dueUnix = due
@@ -171,8 +178,11 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 		if f.completeResp != "" {
 			return f.completeResp, nil
 		}
+		if !f.lists[args[0]] {
+			return "MISSING", nil
+		}
 		rem, ok := f.reminders[args[1]]
-		if !ok {
+		if !ok || rem.list != args[0] {
 			return "MISSING", nil
 		}
 		rem.completed = true
@@ -700,5 +710,361 @@ func TestSyncInvalidResponsesAndStoreLinks(t *testing.T) {
 	}
 	if err := st.DeleteReminderLink(ctx, ""); !errors.Is(err, store.ErrInvalidInput) {
 		t.Fatalf("empty delete error = %v", err)
+	}
+}
+
+func TestReminderScriptsCompileWithOsacompile(t *testing.T) {
+	if runtime.GOOS != "darwin" {
+		t.Skip("osacompile is macOS-only")
+	}
+	const osacompileBinary = "/usr/bin/osacompile"
+	if _, err := os.Stat(osacompileBinary); err != nil {
+		t.Skip("osacompile unavailable")
+	}
+	scripts := map[string]string{
+		"ensure-list":       ensureListScript,
+		"create-reminder":   createReminderScript,
+		"update-reminder":   updateReminderScript,
+		"complete-reminder": completeReminderScript,
+	}
+	for name, script := range scripts {
+		name, script := name, script
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			srcPath := filepath.Join(dir, name+".applescript")
+			outPath := filepath.Join(dir, name+".scpt")
+			if err := os.WriteFile(srcPath, []byte(script+"\n"), 0o600); err != nil {
+				t.Fatalf("write script: %v", err)
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			out, err := exec.CommandContext(ctx, osacompileBinary, "-o", outPath, srcPath).CombinedOutput()
+			if ctx.Err() != nil {
+				t.Fatalf("osacompile timed out: %v (%s)", ctx.Err(), strings.TrimSpace(string(out)))
+			}
+			if err != nil {
+				t.Fatalf("osacompile failed: %v\n%s", err, strings.TrimSpace(string(out)))
+			}
+			info, err := os.Stat(outPath)
+			if err != nil || info.Size() == 0 {
+				t.Fatalf("compiled script missing or empty: %v", err)
+			}
+		})
+	}
+}
+
+func TestReminderScriptsStaticContracts(t *testing.T) {
+	scripts := map[string]string{
+		"ensureListScript":       ensureListScript,
+		"createReminderScript":   createReminderScript,
+		"updateReminderScript":   updateReminderScript,
+		"completeReminderScript": completeReminderScript,
+	}
+	for name, script := range scripts {
+		trimmed := strings.TrimSpace(script)
+		if !strings.HasPrefix(trimmed, "on run argv") || !strings.HasSuffix(trimmed, "end run") {
+			t.Fatalf("%s is not a fixed on run argv program", name)
+		}
+		if strings.Contains(strings.ToLower(script), "do shell script") {
+			t.Fatalf("%s contains do shell script", name)
+		}
+		for _, want := range []string{
+			"set matchedLists to (every list whose name is listName)",
+			"set matchCount to count of matchedLists",
+			"if matchCount > 1 then",
+			`error "ambiguous reminders list name" number -1728`,
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s missing static contract %q", name, want)
+			}
+		}
+	}
+
+	ensure := ensureListScript
+	for _, want := range []string{
+		"contents of",
+		"set allAccounts to every account",
+		"default account",
+		"container of default list",
+		`"iCloud"`,
+		"count of lists",
+		"item 1 of allAccounts",
+		"if (count of allAccounts) is 0 then",
+		"tell targetAccount to make new list with properties {name:listName}",
+	} {
+		if !strings.Contains(ensure, want) {
+			t.Fatalf("ensureListScript missing %q", want)
+		}
+	}
+	if got := strings.Count(ensure, "make new list"); got != 2 {
+		t.Fatalf("ensureListScript make new list count = %d, want 2", got)
+	}
+	repeatDepth, tryDepth := 0, 0
+	for _, line := range strings.Split(ensure, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "repeat") && line != "end repeat":
+			repeatDepth++
+		case line == "end repeat":
+			repeatDepth--
+		case line == "try":
+			tryDepth++
+		case line == "end try":
+			tryDepth--
+		}
+		if strings.Contains(line, "make new list") && (repeatDepth > 0 || tryDepth > 0) {
+			t.Fatalf("ensureListScript retries or swallows list creation inside control block: %q", line)
+		}
+	}
+	if repeatDepth != 0 || tryDepth != 0 {
+		t.Fatalf("ensureListScript unbalanced blocks: repeat=%d try=%d", repeatDepth, tryDepth)
+	}
+
+	create := createReminderScript
+	if !strings.Contains(create, "if matchCount is 0 then") ||
+		!strings.Contains(create, `error "reminders list not found" number -1728`) {
+		t.Fatalf("createReminderScript must throw when list is missing")
+	}
+	if strings.Contains(create, `"MISSING"`) {
+		t.Fatalf("createReminderScript must never return MISSING")
+	}
+	if !strings.Contains(create, "set theList to item 1 of matchedLists") {
+		t.Fatalf("createReminderScript does not target the resolved list object")
+	}
+
+	for name, script := range map[string]string{
+		"updateReminderScript":   updateReminderScript,
+		"completeReminderScript": completeReminderScript,
+	} {
+		for _, want := range []string{
+			"if matchCount is 0 then",
+			`return "MISSING"`,
+			"set theList to item 1 of matchedLists",
+			"set candidate to reminder id targetID of theList",
+			"-1743",
+			"-1712",
+			"error errMsg number errNum",
+			"considering case",
+			"(id of candidate as text) is targetID",
+			"every reminder of theList whose id is targetID",
+			"set allIDs to id of every reminder of theList",
+			"set cand to contents of c",
+		} {
+			if !strings.Contains(script, want) {
+				t.Fatalf("%s missing contract %q", name, want)
+			}
+		}
+		// Mutations must live outside the lookup try blocks so write errors
+		// (-1743, -1712, read-only accounts) propagate instead of being
+		// converted into MISSING.
+		tryDepth := 0
+		for _, line := range strings.Split(script, "\n") {
+			line = strings.TrimSpace(line)
+			switch line {
+			case "try":
+				tryDepth++
+			case "end try":
+				tryDepth--
+			}
+			if strings.Contains(line, "set due date of targetReminder to ((current date)") &&
+				tryDepth != 0 {
+				t.Fatalf("%s wraps due date write in try: %q", name, line)
+			}
+			for _, mutation := range []string{
+				"set name of targetReminder",
+				"set body of targetReminder",
+				"set priority of targetReminder",
+				"set completed of targetReminder",
+			} {
+				if strings.Contains(line, mutation) && tryDepth != 0 {
+					t.Fatalf("%s swallows mutation error for %q", name, mutation)
+				}
+			}
+		}
+		if tryDepth != 0 {
+			t.Fatalf("%s unbalanced try blocks: %d", name, tryDepth)
+		}
+	}
+}
+
+func TestCreateReminderRejectsSentinelIDs(t *testing.T) {
+	for _, sentinel := range []string{"MISSING", "OK", "UPDATED", "COMPLETED", "  MISSING  "} {
+		if validReminderID(sentinel) {
+			t.Fatalf("validReminderID(%q) = true, want false", sentinel)
+		}
+	}
+	if !validReminderID("x-apple-reminder://valid-id-1") {
+		t.Fatal("valid reminder id rejected")
+	}
+
+	runner := newFakeRunner()
+	syn := NewSyncer(nil, runner)
+	ctx := context.Background()
+	for _, sentinel := range []string{"MISSING", "OK", "UPDATED", "COMPLETED"} {
+		runner.createResp = sentinel
+		id, err := syn.createReminder(ctx, "列表", "标题", "", 0, 1798020000, "normal")
+		if err == nil {
+			t.Fatalf("createReminder accepted sentinel %q as reminder id %q", sentinel, id)
+		}
+		if id != "" {
+			t.Fatalf("createReminder returned id %q for sentinel %q", id, sentinel)
+		}
+	}
+}
+
+func TestSyncDeletedOldListAndListRenameRecovery(t *testing.T) {
+	st := openReminderStore(t)
+	runner := newFakeRunner()
+	syn := NewSyncer(st, runner)
+	fixedNow := time.Unix(1798020000, 0)
+	syn.Now = func() time.Time { return fixedNow }
+	ctx := context.Background()
+
+	tasks := []store.Task{
+		{ID: "task-active", Title: "活跃任务", Detail: "详情", Status: "todo", Priority: "normal", DeadlineAt: fixedNow.Unix() + 3600},
+		{ID: "task-done", Title: "已完成任务", Status: "todo", Priority: "normal"},
+	}
+	report, err := syncReminderTasks(ctx, t, syn, "旧列表", tasks)
+	if err != nil {
+		t.Fatalf("initial Sync: %v", err)
+	}
+	if report.Created != 2 || report.Updated != 0 || report.Completed != 0 {
+		t.Fatalf("initial report = %+v", report)
+	}
+	oldActiveLink := linkFor(t, st, "task-active")
+	oldDoneLink := linkFor(t, st, "task-done")
+	if oldActiveLink.ListName != "旧列表" || oldDoneLink.ListName != "旧列表" {
+		t.Fatalf("initial links = %+v / %+v", oldActiveLink, oldDoneLink)
+	}
+
+	// User deletes 旧列表 in Reminders.app and config moves to 新列表;
+	// task-done is completed locally while task-active remains active.
+	runner.mu.Lock()
+	delete(runner.lists, "旧列表")
+	for id, rem := range runner.reminders {
+		if rem.list == "旧列表" {
+			delete(runner.reminders, id)
+		}
+	}
+	runner.seq++ // guarantee recreated reminder id differs from the old one
+	runner.mu.Unlock()
+
+	nextTasks := []store.Task{
+		{ID: "task-active", Title: tasks[0].Title, Detail: tasks[0].Detail, Status: "todo", Priority: "normal", DeadlineAt: tasks[0].DeadlineAt},
+		{ID: "task-done", Title: tasks[1].Title, Status: "done", Priority: "normal"},
+	}
+	report, err = syncReminderTasks(ctx, t, syn, "新列表", nextTasks)
+	if err != nil {
+		t.Fatalf("recovery Sync: %v", err)
+	}
+	if report.Created != 1 || report.Updated != 0 || report.Completed != 1 || report.Skipped != 0 {
+		t.Fatalf("recovery report = %+v", report)
+	}
+	activeLink := linkFor(t, st, "task-active")
+	if activeLink.ListName != "新列表" || activeLink.ReminderID == oldActiveLink.ReminderID || activeLink.LastStatus != "todo" {
+		t.Fatalf("active link not migrated: old=%+v new=%+v", oldActiveLink, activeLink)
+	}
+	if rem := runner.reminders[activeLink.ReminderID]; rem == nil || rem.list != "新列表" || rem.name != tasks[0].Title {
+		t.Fatalf("recreated reminder in new list = %+v", rem)
+	}
+	doneLink := linkFor(t, st, "task-done")
+	if doneLink.LastStatus != "done" || doneLink.ReminderID != oldDoneLink.ReminderID || doneLink.ListName != "旧列表" {
+		t.Fatalf("done link = %+v, want done status preserving old link", doneLink)
+	}
+	completes := runner.callsWith(completeReminderScript)
+	if len(completes) != 1 || completes[0].args[0] != "旧列表" || completes[0].args[1] != oldDoneLink.ReminderID {
+		t.Fatalf("complete calls = %+v", completes)
+	}
+
+	// Second sync is idempotent: active task skipped, no repeated completion.
+	report, err = syncReminderTasks(ctx, t, syn, "新列表", nextTasks)
+	if err != nil {
+		t.Fatalf("second Sync: %v", err)
+	}
+	if report.Created != 0 || report.Updated != 0 || report.Completed != 0 || report.Skipped != 1 {
+		t.Fatalf("second report = %+v", report)
+	}
+	if got := len(runner.callsWith(completeReminderScript)); got != 1 {
+		t.Fatalf("complete calls after second sync = %d, want 1", got)
+	}
+}
+
+func TestSyncRecreatedListUnchangedSkipAndReopen(t *testing.T) {
+	st := openReminderStore(t)
+	runner := newFakeRunner()
+	syn := NewSyncer(st, runner)
+	fixedNow := time.Unix(1798020000, 0)
+	syn.Now = func() time.Time { return fixedNow }
+	ctx := context.Background()
+
+	tasks := []store.Task{{
+		ID: "task-reopen", Title: "保持同步", Detail: "说明", Status: "todo",
+		Priority: "normal", DeadlineAt: fixedNow.Unix() + 7200,
+	}}
+	report, err := syncReminderTasks(ctx, t, syn, "列表A", tasks)
+	if err != nil {
+		t.Fatalf("first Sync: %v", err)
+	}
+	if report.Created != 1 {
+		t.Fatalf("first report = %+v", report)
+	}
+	firstLink := linkFor(t, st, "task-reopen")
+
+	// Reminder was deleted and recreated on the same list name (new id).
+	runner.mu.Lock()
+	delete(runner.reminders, firstLink.ReminderID)
+	runner.seq++
+	recreatedID := fmt.Sprintf("x-apple-reminder://recreated-%d", runner.seq)
+	runner.reminders[recreatedID] = &fakeReminder{
+		id: recreatedID, list: "列表A", name: "保持同步", body: "说明",
+		dueUnix: fixedNow.Unix() + 7200, priority: "5", completed: false,
+	}
+	runner.mu.Unlock()
+
+	// Unchanged linked task skips without calling update or create.
+	report, err = syncReminderTasks(ctx, t, syn, "列表A", tasks)
+	if err != nil {
+		t.Fatalf("unchanged Sync: %v", err)
+	}
+	if report.Skipped != 1 || report.Created != 0 || report.Updated != 0 || report.Completed != 0 {
+		t.Fatalf("unchanged report = %+v", report)
+	}
+	if len(runner.callsWith(updateReminderScript)) != 0 || len(runner.callsWith(createReminderScript)) != 1 {
+		t.Fatalf("unchanged sync triggered writes: update=%d create=%d",
+			len(runner.callsWith(updateReminderScript)), len(runner.callsWith(createReminderScript)))
+	}
+	if got := linkFor(t, st, "task-reopen"); got != firstLink {
+		t.Fatalf("unchanged link = %+v, want %+v", got, firstLink)
+	}
+
+	// Mark done: linked reminder is gone -> MISSING transitions link to done.
+	doneTasks := []store.Task{tasks[0]}
+	doneTasks[0].Status = "done"
+	report, err = syncReminderTasks(ctx, t, syn, "列表A", doneTasks)
+	if err != nil {
+		t.Fatalf("done Sync: %v", err)
+	}
+	if report.Completed != 1 {
+		t.Fatalf("done report = %+v", report)
+	}
+	if got := linkFor(t, st, "task-reopen"); got.LastStatus != "done" {
+		t.Fatalf("done link = %+v", got)
+	}
+
+	// Reopen: linked reminder is missing -> recreate cleanly with todo status.
+	report, err = syncReminderTasks(ctx, t, syn, "列表A", tasks)
+	if err != nil {
+		t.Fatalf("reopen Sync: %v", err)
+	}
+	if report.Updated != 1 || report.Created != 0 || report.Completed != 0 {
+		t.Fatalf("reopen report = %+v", report)
+	}
+	reopenedLink := linkFor(t, st, "task-reopen")
+	if reopenedLink.LastStatus != "todo" || reopenedLink.ReminderID == firstLink.ReminderID || reopenedLink.ListName != "列表A" {
+		t.Fatalf("reopened link = %+v", reopenedLink)
+	}
+	if rem := runner.reminders[reopenedLink.ReminderID]; rem == nil || rem.list != "列表A" ||
+		rem.name != "保持同步" || rem.completed {
+		t.Fatalf("reopen reminder = %+v", rem)
 	}
 }

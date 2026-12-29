@@ -53,9 +53,94 @@ const (
 	ensureListScript = `on run argv
 	set listName to item 1 of argv
 	tell application "Reminders"
-		if not (exists list listName) then
-			make new list with properties {name:listName}
+		set matchedLists to (every list whose name is listName)
+		set matchCount to count of matchedLists
+		if matchCount > 1 then
+			error "ambiguous reminders list name" number -1728
 		end if
+		if matchCount is 1 then
+			return "OK"
+		end if
+
+		set allAccounts to every account
+		if (count of allAccounts) is 0 then
+			make new list with properties {name:listName}
+			return "OK"
+		end if
+
+		set allAccountIDs to {}
+		repeat with acct in allAccounts
+			set a to contents of acct
+			set end of allAccountIDs to (id of a as text)
+		end repeat
+
+		set targetAccount to missing value
+
+		-- Priority 1: default account, verified against real accounts.
+		try
+			set dAcct to default account
+			if dAcct is not missing value then
+				set dID to (id of dAcct as text)
+				repeat with i from 1 to count of allAccountIDs
+					considering case
+						if (item i of allAccountIDs) is dID then
+							set a to item i of allAccounts
+							set targetAccount to contents of a
+							exit repeat
+						end if
+					end considering
+				end repeat
+			end if
+		end try
+
+		-- Priority 2: container of default list, only if it is a real account.
+		if targetAccount is missing value then
+			try
+				set c to container of default list
+				if c is not missing value then
+					set cID to (id of c as text)
+					repeat with i from 1 to count of allAccountIDs
+						considering case
+							if (item i of allAccountIDs) is cID then
+								set a to item i of allAccounts
+								set targetAccount to contents of a
+								exit repeat
+							end if
+						end considering
+					end repeat
+				end if
+			end try
+		end if
+
+		-- Priority 3: first real account named iCloud (case-insensitive).
+		if targetAccount is missing value then
+			repeat with acct in allAccounts
+				set a to contents of acct
+				if (name of a as text) is "iCloud" then
+					set targetAccount to a
+					exit repeat
+				end if
+			end repeat
+		end if
+
+		-- Priority 4: first real account with at least one list.
+		if targetAccount is missing value then
+			repeat with acct in allAccounts
+				set a to contents of acct
+				if (count of lists of a) > 0 then
+					set targetAccount to a
+					exit repeat
+				end if
+			end repeat
+		end if
+
+		-- Priority 5: first real account.
+		if targetAccount is missing value then
+			set a to contents of item 1 of allAccounts
+			set targetAccount to a
+		end if
+
+		tell targetAccount to make new list with properties {name:listName}
 	end tell
 	return "OK"
 end run`
@@ -68,7 +153,15 @@ end run`
 	set nowUnix to (item 5 of argv) as integer
 	set prio to (item 6 of argv) as integer
 	tell application "Reminders"
-		set theList to list listName
+		set matchedLists to (every list whose name is listName)
+		set matchCount to count of matchedLists
+		if matchCount > 1 then
+			error "ambiguous reminders list name" number -1728
+		end if
+		if matchCount is 0 then
+			error "reminders list not found" number -1728
+		end if
+		set theList to item 1 of matchedLists
 		set theReminder to make new reminder at end of theList with properties {name:reminderName, body:reminderBody, priority:prio}
 		if dueUnix > 0 then
 			set due date of theReminder to ((current date) + (dueUnix - nowUnix))
@@ -86,40 +179,196 @@ end run`
 	set nowUnix to (item 6 of argv) as integer
 	set prio to (item 7 of argv) as integer
 	tell application "Reminders"
-		set theList to list listName
-		repeat with r in (every reminder of theList)
-			if (id of r as text) is targetID then
-				set name of r to reminderName
-				set body of r to reminderBody
-				set priority of r to prio
-				set completed of r to false
-				if dueUnix > 0 then
-					set due date of r to ((current date) + (dueUnix - nowUnix))
-				else
-					try
-						set due date of r to missing value
-					end try
+		set matchedLists to (every list whose name is listName)
+		set matchCount to count of matchedLists
+		if matchCount > 1 then
+			error "ambiguous reminders list name" number -1728
+		end if
+		if matchCount is 0 then
+			return "MISSING"
+		end if
+		set theList to item 1 of matchedLists
+
+		set targetReminder to missing value
+		set lookupFallback to false
+		try
+			set candidate to reminder id targetID of theList
+			considering case
+				if (id of candidate as text) is targetID then
+					set targetReminder to candidate
 				end if
-				return "UPDATED"
+			end considering
+		on error errMsg number errNum
+			if errNum is -1743 or errNum is -1712 then
+				error errMsg number errNum
+			else if errNum is -1728 then
+				set targetReminder to missing value
+			else
+				set lookupFallback to true
 			end if
-		end repeat
+		end try
+
+		if targetReminder is missing value and lookupFallback then
+			set candidates to missing value
+			try
+				set candidates to (every reminder of theList whose id is targetID)
+			on error errMsg number errNum
+				if errNum is -1743 or errNum is -1712 then
+					error errMsg number errNum
+				end if
+			end try
+			if candidates is not missing value then
+				set exactMatches to {}
+				repeat with c in candidates
+					set cand to contents of c
+					considering case
+						if (id of cand as text) is targetID then
+							set end of exactMatches to cand
+						end if
+					end considering
+				end repeat
+				set exactCount to count of exactMatches
+				if exactCount > 1 then
+					error "ambiguous reminder id" number -1728
+				else if exactCount is 1 then
+					set targetReminder to item 1 of exactMatches
+				end if
+			else
+				set allIDs to id of every reminder of theList
+				set matchedIndices to {}
+				repeat with i from 1 to count of allIDs
+					set rawID to contents of item i of allIDs
+					considering case
+						if (rawID as text) is targetID then
+							set end of matchedIndices to i
+						end if
+					end considering
+				end repeat
+				set matchedCount to count of matchedIndices
+				if matchedCount > 1 then
+					error "ambiguous reminder id" number -1728
+				else if matchedCount is 1 then
+					set candidateRef to reminder (item 1 of matchedIndices) of theList
+					set candidate to contents of candidateRef
+					considering case
+						if (id of candidate as text) is targetID then
+							set targetReminder to candidate
+						end if
+					end considering
+				end if
+			end if
+		end if
+
+		if targetReminder is missing value then
+			return "MISSING"
+		end if
+
+		set name of targetReminder to reminderName
+		set body of targetReminder to reminderBody
+		set priority of targetReminder to prio
+		set completed of targetReminder to false
+		if dueUnix > 0 then
+			set due date of targetReminder to ((current date) + (dueUnix - nowUnix))
+		else
+			try
+				set due date of targetReminder to missing value
+			end try
+		end if
+		return "UPDATED"
 	end tell
-	return "MISSING"
 end run`
 
 	completeReminderScript = `on run argv
 	set listName to item 1 of argv
 	set targetID to item 2 of argv
 	tell application "Reminders"
-		set theList to list listName
-		repeat with r in (every reminder of theList)
-			if (id of r as text) is targetID then
-				set completed of r to true
-				return "COMPLETED"
+		set matchedLists to (every list whose name is listName)
+		set matchCount to count of matchedLists
+		if matchCount > 1 then
+			error "ambiguous reminders list name" number -1728
+		end if
+		if matchCount is 0 then
+			return "MISSING"
+		end if
+		set theList to item 1 of matchedLists
+
+		set targetReminder to missing value
+		set lookupFallback to false
+		try
+			set candidate to reminder id targetID of theList
+			considering case
+				if (id of candidate as text) is targetID then
+					set targetReminder to candidate
+				end if
+			end considering
+		on error errMsg number errNum
+			if errNum is -1743 or errNum is -1712 then
+				error errMsg number errNum
+			else if errNum is -1728 then
+				set targetReminder to missing value
+			else
+				set lookupFallback to true
 			end if
-		end repeat
+		end try
+
+		if targetReminder is missing value and lookupFallback then
+			set candidates to missing value
+			try
+				set candidates to (every reminder of theList whose id is targetID)
+			on error errMsg number errNum
+				if errNum is -1743 or errNum is -1712 then
+					error errMsg number errNum
+				end if
+			end try
+			if candidates is not missing value then
+				set exactMatches to {}
+				repeat with c in candidates
+					set cand to contents of c
+					considering case
+						if (id of cand as text) is targetID then
+							set end of exactMatches to cand
+						end if
+					end considering
+				end repeat
+				set exactCount to count of exactMatches
+				if exactCount > 1 then
+					error "ambiguous reminder id" number -1728
+				else if exactCount is 1 then
+					set targetReminder to item 1 of exactMatches
+				end if
+			else
+				set allIDs to id of every reminder of theList
+				set matchedIndices to {}
+				repeat with i from 1 to count of allIDs
+					set rawID to contents of item i of allIDs
+					considering case
+						if (rawID as text) is targetID then
+							set end of matchedIndices to i
+						end if
+					end considering
+				end repeat
+				set matchedCount to count of matchedIndices
+				if matchedCount > 1 then
+					error "ambiguous reminder id" number -1728
+				else if matchedCount is 1 then
+					set candidateRef to reminder (item 1 of matchedIndices) of theList
+					set candidate to contents of candidateRef
+					considering case
+						if (id of candidate as text) is targetID then
+							set targetReminder to candidate
+						end if
+					end considering
+				end if
+			end if
+		end if
+
+		if targetReminder is missing value then
+			return "MISSING"
+		end if
+
+		set completed of targetReminder to true
+		return "COMPLETED"
 	end tell
-	return "MISSING"
 end run`
 )
 
@@ -561,6 +810,10 @@ func (s *Syncer) completeReminder(ctx context.Context, list, reminderID string) 
 func validReminderID(id string) bool {
 	id = strings.TrimSpace(id)
 	if id == "" || utf8.RuneCountInString(id) > maxReminderIDRunes {
+		return false
+	}
+	switch id {
+	case "MISSING", "OK", "UPDATED", "COMPLETED":
 		return false
 	}
 	for _, r := range id {
