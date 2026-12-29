@@ -342,6 +342,61 @@ func (s *Store) FailSessionSync(ctx context.Context, account, talker, errorCode 
 	return out, err
 }
 
+// PreservePendingFloors records the earliest first-sync floor for selected
+// watermark-less sessions before worker dispatch so a mid-run timeout or
+// shutdown cannot lose the earliest lookback floor across future runs. It only
+// lowers pending_floor_ts (min(existing, floor)) and preserves existing
+// last_status, deferred_since, failure counts, next_retry_at, error codes and
+// skipped voice accounting.
+func (s *Store) PreservePendingFloors(ctx context.Context, account string, floors []SessionDeferral, at time.Time) error {
+	if len(floors) == 0 {
+		return nil
+	}
+	if err := s.ensureOpen(); err != nil {
+		return err
+	}
+	account = strings.TrimSpace(account)
+	if account == "" {
+		return fmt.Errorf("%w: account is required", ErrInvalidInput)
+	}
+	nowUnix := s.now().Unix()
+	if !at.IsZero() {
+		nowUnix = at.Unix()
+	}
+	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, ent := range floors {
+			talker := strings.TrimSpace(ent.Talker)
+			floor := ent.PendingFloorTS
+			if talker == "" || floor <= 0 {
+				continue
+			}
+			old, err := readSessionStateTx(ctx, tx, account, talker)
+			if err != nil {
+				return fmt.Errorf("store: load session sync state: %w", err)
+			}
+			if old == nil {
+				if _, ierr := tx.ExecContext(ctx,
+					`INSERT INTO session_sync_state (`+sessionSyncStateColumns+`) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+					account, talker, 0, SessionStatusOK, 0, floor, 0, 0, SessionErrNone, 0, nowUnix,
+				); ierr != nil {
+					return fmt.Errorf("store: insert pending floor state: %w", ierr)
+				}
+				continue
+			}
+			if old.PendingFloorTS > 0 && old.PendingFloorTS <= floor {
+				continue
+			}
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE session_sync_state SET pending_floor_ts=?, updated_at=? WHERE account=? AND talker=?`,
+				floor, nowUnix, account, talker,
+			); uerr != nil {
+				return fmt.Errorf("store: update pending floor state: %w", uerr)
+			}
+		}
+		return nil
+	})
+}
+
 // MarkSessionsDeferred records active sessions left unscanned by max_sessions.
 // It preserves each row's earliest deferred_since, earliest pending_floor_ts,
 // watermarks and failure/voice accounting.
