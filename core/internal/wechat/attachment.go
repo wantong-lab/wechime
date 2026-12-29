@@ -31,6 +31,7 @@ const (
 	maxZipExpandedBytes       = maxZipEntryBytes // shared decoded byte budget per attachment
 	maxXMLSteps               = 1_000_000
 	maxCellXMLBytes           = 64 * 1024
+	maxSharedIndexBytes       = 32
 	maxSharedStringBytes      = 64 * 1024
 	maxRowCells               = 4096
 	maxPDFTextBytes           = 1024 * 1024
@@ -640,6 +641,20 @@ func parseWorksheetRows(ctx context.Context, xmlData []byte, shared []string, ma
 			}
 		case xml.CharData:
 			if inValue || inInlineText {
+				if cellType == "s" {
+					// Shared-string cells contain only a numeric index in <v>;
+					// never truncate the raw digits with the output rune budget,
+					// or the last cell would resolve the wrong shared string.
+					if chunk := t; cell.Len() < maxSharedIndexBytes {
+						if room := maxSharedIndexBytes - cell.Len(); len(chunk) > room {
+							chunk = chunk[:room]
+						}
+						if len(chunk) > 0 {
+							cell.Write(chunk)
+						}
+					}
+					break
+				}
 				rem := limitRunes - totalRunes - rowRunes
 				if rem < 0 {
 					rem = 0

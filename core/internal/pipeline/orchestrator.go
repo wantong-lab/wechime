@@ -1172,7 +1172,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 	// parent cancel, shutdown), unfinished first-sync sessions keep their floor
 	// across later lookback windows.
 	if req.Mode != "rescan" && len(plannedJobs) > 0 {
-		floors := make(map[string]int64)
+		var floors []store.SessionDeferral
 		for _, job := range plannedJobs {
 			talkerKey := strings.TrimSpace(job.sess.Username)
 			if talkerKey == "" {
@@ -1186,7 +1186,7 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 				floor = job.pendingFloor
 			}
 			if floor > 0 {
-				floors[talkerKey] = floor
+				floors = append(floors, store.SessionDeferral{Talker: talkerKey, PendingFloorTS: floor})
 			}
 		}
 		if len(floors) > 0 {
@@ -1783,6 +1783,10 @@ func (o *Orchestrator) processSession(
 			}
 			created, err := o.store.CreateTask(sessCtx, task)
 			if err != nil {
+				if sessCtx.Err() != nil {
+					abortSession()
+					return false
+				}
 				if errors.Is(err, store.ErrDuplicateTask) {
 					out.deduped++
 					continue
@@ -2240,6 +2244,9 @@ func (o *Orchestrator) processSession(
 		}
 		if len(resp.Updates) > 0 {
 			if !o.applyTaskUpdates(sessCtx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, imageGate) {
+				if sessCtx.Err() != nil {
+					abortSession()
+				}
 				return out
 			}
 		}
@@ -3113,6 +3120,9 @@ func (o *Orchestrator) applyTaskUpdates(
 		if err != nil {
 			if errors.Is(err, errSkipTaskUpdate) || errors.Is(err, store.ErrNotFound) || errors.Is(err, store.ErrDuplicateTask) {
 				continue
+			}
+			if ctx.Err() != nil {
+				return false
 			}
 			out.failed = true
 			out.errCode = errCodeStore

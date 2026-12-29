@@ -436,6 +436,75 @@ endcmap`
 	}
 }
 
+func TestExtractPDFFindRootIgnoresNonCatalogRawRootAndKeepsPageIsolation(t *testing.T) {
+	// Real trailer /Root points to a valid 1-page Catalog. A later object 99
+	// (non-Catalog) embeds the raw text "/Root 99 0 R", and a later page-9-like
+	// stream holds obsolete text. Root resolution must keep the catalog root
+	// and strict page-tree isolation must never fall back to linear scanning.
+	data := joinPDF(
+		pdfObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+		pdfObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+		pdfObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+		pdfStreamObject(t, 4, "", []byte("BT /F1 12 Tf (PAGEONE) Tj ET"), false),
+		pdfObject(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+		"trailer\n<< /Root 1 0 R >>\n",
+		pdfObject(99, "<< /Type /NotCatalog /Marker (/Root 99 0 R) >>"),
+		pdfStreamObject(t, 100, "", []byte("BT /F1 12 Tf (OBSOLETEPAGE9) Tj ET"), false),
+	)
+	got, err := assertExtractBounded(t, "root-later-decoy.pdf", data, 200*time.Millisecond)
+	if err != nil {
+		t.Fatalf("catalog-root extraction: %v", err)
+	}
+	if !strings.Contains(got, "PAGEONE") {
+		t.Fatalf("valid page 1 missing: %q", got)
+	}
+	if strings.Contains(got, "OBSOLETEPAGE9") || strings.Contains(got, "OBSOLETE") {
+		t.Fatalf("later non-catalog /Root caused obsolete stream leak: %q", got)
+	}
+
+	// Raw /Root fallback still works when Steps 1-2 find no trailer/root dict.
+	noTrailer := joinPDF(
+		pdfObject(1, "<< /Type /Catalog /Pages 2 0 R >>"),
+		pdfObject(2, "<< /Type /Pages /Kids [3 0 R] /Count 1 >>"),
+		pdfObject(3, "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>"),
+		pdfStreamObject(t, 4, "", []byte("BT /F1 12 Tf (RAWFALLBACK) Tj ET"), false),
+		pdfObject(5, "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>"),
+		"% /Root 1 0 R\n",
+	)
+	got, err = assertExtractBounded(t, "raw-root-fallback.pdf", noTrailer, 200*time.Millisecond)
+	if err != nil || !strings.Contains(got, "RAWFALLBACK") {
+		t.Fatalf("raw /Root fallback extraction = %q %v", got, err)
+	}
+}
+
+func TestParseWorksheetRowsSharedIndexNotTruncatedByRuneBudget(t *testing.T) {
+	shared := make([]string, 11)
+	shared[0] = "AAAA"
+	shared[1] = "WRONGSTRING"
+	shared[10] = "TARGETSTRING"
+	sheetXML := `<?xml version="1.0" encoding="UTF-8"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetData>` +
+		`<row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>10</v></c></row>` +
+		`</sheetData></worksheet>`
+	rows, err := parseWorksheetRows(context.Background(), []byte(sheetXML), shared, 6)
+	if err != nil {
+		t.Fatalf("parseWorksheetRows: %v", err)
+	}
+	if len(rows) != 1 {
+		t.Fatalf("rows = %#v, want 1", rows)
+	}
+	// Remaining budget after "AAAA\t" is 1 rune; the index "10" must resolve to
+	// shared[10] ("TARGETSTRING") and then truncate to "T", never shared[1].
+	if rows[0] != "AAAA\tT" {
+		t.Fatalf("row = %q, want %q (wrong shared-string index resolved)", rows[0], "AAAA\tT")
+	}
+	if strings.Contains(rows[0], "WRONG") {
+		t.Fatalf("shared index 10 was truncated to wrong index: %q", rows[0])
+	}
+	if runes := utf8.RuneCountInString(rows[0]); runes > 6 {
+		t.Fatalf("row runes = %d, want <= 6", runes)
+	}
+}
+
 func TestExtractPDFParentDeadlineInterruptsParse(t *testing.T) {
 	large := []byte("BT " + strings.Repeat("(", 7_000_000))
 	data := buildRawPagePDF(t, [][]byte{large}, false)

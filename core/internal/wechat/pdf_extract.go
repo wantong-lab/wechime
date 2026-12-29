@@ -202,6 +202,12 @@ func (p *pdfParser) parseName() (pdfName, error) {
 		if isPDFDelimiter(c) || isPDFWhitespace(c) {
 			break
 		}
+		iter++
+		if iter&0x7f == 0 {
+			if err := p.doc.tick(); err != nil {
+				return "", err
+			}
+		}
 		if c == '#' && p.pos+2 < p.limit {
 			hi, ok1 := hexNibble(p.data[p.pos+1])
 			lo, ok2 := hexNibble(p.data[p.pos+2])
@@ -217,12 +223,6 @@ func (p *pdfParser) parseName() (pdfName, error) {
 			b.WriteByte(c)
 		}
 		p.pos++
-		iter++
-		if iter&0x7f == 0 {
-			if err := p.doc.tick(); err != nil {
-				return "", err
-			}
-		}
 	}
 	return pdfName(b.String()), nil
 }
@@ -855,6 +855,13 @@ func (d *pdfDoc) findRootRef() (pdfRef, bool, error) {
 		if _, exists := d.objects[ref.num]; !exists {
 			return
 		}
+		catalog := d.resolveDict(ref)
+		if catalog == nil {
+			return
+		}
+		if _, hasPages := catalog["Pages"]; !hasPages {
+			return
+		}
 		if pos > bestPos {
 			best = ref
 			bestPos = pos
@@ -920,43 +927,45 @@ func (d *pdfDoc) findRootRef() (pdfRef, bool, error) {
 			}
 		}
 	}
-	// 3. Raw last /Root N G R fallback.
-	pos := 0
-	for pos < len(d.data) {
-		if err := d.tick(); err != nil {
-			if pdfIsCtxErr(err) {
-				return pdfRef{}, false, err
+	// 3. Raw last /Root N G R fallback only when Steps 1-2 found no valid root.
+	if bestPos < 0 {
+		pos := 0
+		for pos < len(d.data) {
+			if err := d.tick(); err != nil {
+				if pdfIsCtxErr(err) {
+					return pdfRef{}, false, err
+				}
+				break
 			}
-			break
-		}
-		idx := bytes.Index(d.data[pos:], []byte("/Root"))
-		if idx < 0 {
-			break
-		}
-		rpos := pos + idx
-		pos = rpos + len("/Root")
-		if pos < len(d.data) && !isPDFWhitespace(d.data[pos]) && !isPDFDelimiter(d.data[pos]) {
-			continue
-		}
-		p := &pdfParser{doc: d, data: d.data, pos: pos, limit: len(d.data)}
-		if err := p.skipWS(); err != nil {
-			if pdfIsCtxErr(err) {
-				return pdfRef{}, false, err
+			idx := bytes.Index(d.data[pos:], []byte("/Root"))
+			if idx < 0 {
+				break
 			}
-			continue
-		}
-		if p.pos >= p.limit || !(d.data[p.pos] == '+' || d.data[p.pos] == '-' || (d.data[p.pos] >= '0' && d.data[p.pos] <= '9')) {
-			continue
-		}
-		val, err := p.parseNumberOrRef()
-		if err != nil {
-			if pdfIsCtxErr(err) {
-				return pdfRef{}, false, err
+			rpos := pos + idx
+			pos = rpos + len("/Root")
+			if pos < len(d.data) && !isPDFWhitespace(d.data[pos]) && !isPDFDelimiter(d.data[pos]) {
+				continue
 			}
-			continue
-		}
-		if ref, ok := val.(pdfRef); ok {
-			consider(ref, rpos)
+			p := &pdfParser{doc: d, data: d.data, pos: pos, limit: len(d.data)}
+			if err := p.skipWS(); err != nil {
+				if pdfIsCtxErr(err) {
+					return pdfRef{}, false, err
+				}
+				continue
+			}
+			if p.pos >= p.limit || !(d.data[p.pos] == '+' || d.data[p.pos] == '-' || (d.data[p.pos] >= '0' && d.data[p.pos] <= '9')) {
+				continue
+			}
+			val, err := p.parseNumberOrRef()
+			if err != nil {
+				if pdfIsCtxErr(err) {
+					return pdfRef{}, false, err
+				}
+				continue
+			}
+			if ref, ok := val.(pdfRef); ok {
+				consider(ref, rpos)
+			}
 		}
 	}
 	if bestPos < 0 {

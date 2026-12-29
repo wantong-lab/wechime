@@ -56,6 +56,19 @@ func (e *v19FuncExtractor) callCount() int {
 	return e.calls
 }
 
+type v19UpdateExtractor struct {
+	fn func(ctx context.Context, req llm.ExtractRequest) (llm.ExtractResponse, error)
+}
+
+func (e *v19UpdateExtractor) ExtractTasks(ctx context.Context, req llm.ExtractRequest) ([]llm.TaskSuggestion, error) {
+	resp, err := e.ExtractTasksWithUpdates(ctx, req)
+	return resp.Tasks, err
+}
+
+func (e *v19UpdateExtractor) ExtractTasksWithUpdates(ctx context.Context, req llm.ExtractRequest) (llm.ExtractResponse, error) {
+	return e.fn(ctx, req)
+}
+
 type v19Sink struct {
 	mu        sync.Mutex
 	completed []map[string]any
@@ -117,6 +130,110 @@ func newV19Orchestrator(t *testing.T, st *store.Store, backend WeChatBackend, ex
 	}
 	t.Cleanup(func() { _ = orch.Close() })
 	return orch
+}
+
+func TestV19StoreWriteTimeoutsClassifiedAsTimeoutNotStore(t *testing.T) {
+	loc := time.FixedZone("CST", 8*3600)
+	now := time.Date(2026, 12, 23, 10, 0, 0, 0, loc)
+	base := now.Add(-10 * time.Minute).Unix()
+	cfg := config.Default()
+	cfg.LookbackHours = 3
+
+	t.Run("create_task_session_timeout", func(t *testing.T) {
+		backend := newFakeBackend(
+			[]wechat.Session{{Username: "talkerA", DisplayName: "A联系人", LastTimestamp: base}},
+			map[string][]wechat.Message{"talkerA": {{Seq: 1, Time: base, Content: "请明天提交超时创建任务"}}},
+		)
+		ext := &v19UpdateExtractor{fn: func(ctx context.Context, req llm.ExtractRequest) (llm.ExtractResponse, error) {
+			<-ctx.Done()
+			return llm.ExtractResponse{Tasks: []llm.TaskSuggestion{{Title: "提交超时创建任务", Ownership: "self", Anchor: 1}}}, nil
+		}}
+		st := newV19Store(t)
+		orch := newV19Orchestrator(t, st, backend, ext, cfg, func() time.Time { return now }, &v19Sink{}, 2*time.Second, 30*time.Millisecond)
+		res, err := orch.RunSync(context.Background(), SyncRequest{Mode: "incremental", Now: now})
+		if err != nil {
+			t.Fatalf("RunSync: %v", err)
+		}
+		if res.SessionsFailed != 1 || res.TasksCreated != 0 {
+			t.Fatalf("result = %+v", res)
+		}
+		state, _ := st.GetSessionSyncState(context.Background(), "acct1", "talkerA")
+		if state == nil || state.LastStatus != store.SessionStatusFailed || state.LastErrorCode != store.SessionErrTimeout {
+			t.Fatalf("create timeout state = %+v, want timeout (not store_error)", state)
+		}
+		if state.LastErrorCode == store.SessionErrStore {
+			t.Fatalf("create timeout classified as store_error")
+		}
+		if tasks, _, _ := st.ListTasks(context.Background(), store.TaskFilter{}); len(tasks) != 0 {
+			t.Fatalf("tasks = %+v, want none", tasks)
+		}
+	})
+
+	t.Run("update_task_session_timeout", func(t *testing.T) {
+		backend := newFakeBackend(
+			[]wechat.Session{{Username: "talkerA", DisplayName: "A联系人", LastTimestamp: base}},
+			map[string][]wechat.Message{"talkerA": {{Seq: 1, Time: base, Content: "请明天提交超时更新任务报告"}}},
+		)
+		st := newV19Store(t)
+		ctx := context.Background()
+		seeded, err := st.CreateTask(ctx, store.Task{
+			Title: "已有任务", Detail: "旧内容", Status: "todo", Priority: "normal",
+			SourceType: "wechat", SourceAccount: "acct1", SourceTalker: "talkerA", SourceTalkerName: "A联系人",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ext := &v19UpdateExtractor{fn: func(ctx context.Context, req llm.ExtractRequest) (llm.ExtractResponse, error) {
+			<-ctx.Done()
+			return llm.ExtractResponse{Updates: []llm.TaskUpdate{{TaskID: seeded.ID, AppendDetail: "补充更新内容", Anchor: 1}}}, nil
+		}}
+		orch := newV19Orchestrator(t, st, backend, ext, cfg, func() time.Time { return now }, &v19Sink{}, 2*time.Second, 30*time.Millisecond)
+		res, err := orch.RunSync(ctx, SyncRequest{Mode: "incremental", Now: now})
+		if err != nil {
+			t.Fatalf("RunSync: %v", err)
+		}
+		if res.SessionsFailed != 1 {
+			t.Fatalf("result = %+v", res)
+		}
+		state, _ := st.GetSessionSyncState(ctx, "acct1", "talkerA")
+		if state == nil || state.LastStatus != store.SessionStatusFailed || state.LastErrorCode != store.SessionErrTimeout {
+			t.Fatalf("update timeout state = %+v, want timeout (not store_error)", state)
+		}
+		if state.LastErrorCode == store.SessionErrStore {
+			t.Fatalf("update timeout classified as store_error")
+		}
+		got, err := st.GetTask(ctx, seeded.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.Detail != "旧内容" {
+			t.Fatalf("task detail changed on timed-out update: %q", got.Detail)
+		}
+	})
+
+	t.Run("create_task_run_timeout_cancelled", func(t *testing.T) {
+		backend := newFakeBackend(
+			[]wechat.Session{{Username: "talkerA", DisplayName: "A联系人", LastTimestamp: base}},
+			map[string][]wechat.Message{"talkerA": {{Seq: 1, Time: base, Content: "请明天提交取消分类任务"}}},
+		)
+		ext := &v19UpdateExtractor{fn: func(ctx context.Context, req llm.ExtractRequest) (llm.ExtractResponse, error) {
+			<-ctx.Done()
+			return llm.ExtractResponse{Tasks: []llm.TaskSuggestion{{Title: "提交取消分类任务", Ownership: "self", Anchor: 1}}}, nil
+		}}
+		st := newV19Store(t)
+		orch := newV19Orchestrator(t, st, backend, ext, cfg, func() time.Time { return now }, &v19Sink{}, 30*time.Millisecond, 2*time.Second)
+		res, err := orch.RunSync(context.Background(), SyncRequest{Mode: "incremental", Now: now})
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("RunSync err = %v, want DeadlineExceeded", err)
+		}
+		if res == nil || res.TasksCreated != 0 {
+			t.Fatalf("res = %+v", res)
+		}
+		state, _ := st.GetSessionSyncState(context.Background(), "acct1", "talkerA")
+		if state != nil && state.LastErrorCode == store.SessionErrStore {
+			t.Fatalf("run-timeout store write classified as store_error: %+v", state)
+		}
+	})
 }
 
 func TestV19EffectiveTimeoutDefaults(t *testing.T) {

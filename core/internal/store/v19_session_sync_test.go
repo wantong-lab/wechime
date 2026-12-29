@@ -32,7 +32,7 @@ func TestV19PreservePendingFloorsLowersFloorAndPreservesFields(t *testing.T) {
 	}
 
 	// Preserve only lowers the floor and keeps status/backoff/voice accounting.
-	if err := st.PreservePendingFloors(ctx, "acct", map[string]int64{"talker": 400}, now.Add(2*time.Minute)); err != nil {
+	if err := st.PreservePendingFloors(ctx, "acct", []SessionDeferral{{Talker: "talker", PendingFloorTS: 400}}, now.Add(2*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	after, err := st.GetSessionSyncState(ctx, "acct", "talker")
@@ -58,7 +58,7 @@ func TestV19PreservePendingFloorsLowersFloorAndPreservesFields(t *testing.T) {
 	}
 
 	// New watermark-less session gets a bounded OK row carrying the floor.
-	if err := st.PreservePendingFloors(ctx, "acct", map[string]int64{"new_talker": 1234}, now.Add(4*time.Minute)); err != nil {
+	if err := st.PreservePendingFloors(ctx, "acct", []SessionDeferral{{Talker: "new_talker", PendingFloorTS: 1234}}, now.Add(4*time.Minute)); err != nil {
 		t.Fatal(err)
 	}
 	created, err := st.GetSessionSyncState(ctx, "acct", "new_talker")

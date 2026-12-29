@@ -348,17 +348,8 @@ func (s *Store) FailSessionSync(ctx context.Context, account, talker, errorCode 
 // lowers pending_floor_ts (min(existing, floor)) and preserves existing
 // last_status, deferred_since, failure counts, next_retry_at, error codes and
 // skipped voice accounting.
-func (s *Store) PreservePendingFloors(ctx context.Context, account string, floors any, at time.Time) error {
-	var entries []SessionDeferral
-	switch f := floors.(type) {
-	case map[string]int64:
-		for talker, floor := range f {
-			entries = append(entries, SessionDeferral{Talker: talker, PendingFloorTS: floor})
-		}
-	case []SessionDeferral:
-		entries = f
-	}
-	if len(entries) == 0 {
+func (s *Store) PreservePendingFloors(ctx context.Context, account string, floors []SessionDeferral, at time.Time) error {
+	if len(floors) == 0 {
 		return nil
 	}
 	if err := s.ensureOpen(); err != nil {
@@ -373,7 +364,7 @@ func (s *Store) PreservePendingFloors(ctx context.Context, account string, floor
 		nowUnix = at.Unix()
 	}
 	return s.withWriteTx(ctx, func(tx *sql.Tx) error {
-		for _, ent := range entries {
+		for _, ent := range floors {
 			talker := strings.TrimSpace(ent.Talker)
 			floor := ent.PendingFloorTS
 			if talker == "" || floor <= 0 {
