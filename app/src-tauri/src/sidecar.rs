@@ -255,6 +255,102 @@ fn is_executable(path: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// True when `path` resolves (following symlinks) to a regular file the current
+/// user may execute. Uses POSIX `access(X_OK)` so owner/group/other bits and
+/// ACLs are evaluated exactly as the OS would at exec time.
+pub fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::raw::{c_char, c_int};
+        use std::os::unix::ffi::OsStrExt;
+
+        extern "C" {
+            fn access(path: *const c_char, amode: c_int) -> c_int;
+        }
+        const X_OK: c_int = 1;
+
+        let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: `c_path` is a valid NUL-terminated C string and `access` does
+        // not retain the pointer or mutate state.
+        unsafe { access(c_path.as_ptr(), X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn has_forbidden_path_chars(value: &str) -> bool {
+    value
+        .chars()
+        .any(|ch| matches!(ch, '\u{0000}'..='\u{001f}' | '\u{007f}' | '\u{2028}' | '\u{2029}'))
+}
+
+fn lexical_clean(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    let mut rooted = false;
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => out.push(prefix.as_os_str()),
+            Component::RootDir => {
+                out.push(component.as_os_str());
+                rooted = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() && !rooted {
+                    out.push("..");
+                }
+            }
+            Component::Normal(part) => out.push(part),
+        }
+    }
+    out
+}
+
+/// Lossless absolute UTF-8 path with `.`/`..` resolved lexically (symlinks are
+/// deliberately NOT resolved so bundle paths stay stable across upgrades).
+/// Rejects non-UTF-8 paths and control/line-separator characters.
+pub fn to_stable_utf8_abs(path: &Path) -> Option<String> {
+    let absolute = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir().ok()?.join(path)
+    };
+    let cleaned = lexical_clean(&absolute);
+    let text = cleaned.to_str()?;
+    if text.is_empty() || has_forbidden_path_chars(text) {
+        return None;
+    }
+    Some(text.to_string())
+}
+
+fn target_triple() -> &'static str {
+    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "aarch64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "x86_64-apple-darwin"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86")) {
+        "i686-apple-darwin"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "x86_64-unknown-linux-gnu"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "aarch64-unknown-linux-gnu"
+    } else {
+        "unknown"
+    }
+}
+
 pub fn socket_is_reachable(socket: &Path) -> bool {
     std::os::unix::net::UnixStream::connect(socket).is_ok()
 }
@@ -305,11 +401,124 @@ pub fn find_core_binary() -> Option<PathBuf> {
     None
 }
 
+/// Ordered candidate paths for the bundled standalone MCP server binary.
+///
+/// Repo-checkout fallbacks are compiled in only for debug builds (`cargo test`
+/// / `pnpm tauri dev`) so release bundles never reach outside the `.app`.
+pub fn candidate_mcp_binaries() -> Vec<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            // Bundled sidecar next to the main executable.
+            candidates.push(dir.join("wx-todo-mcp"));
+            if let Some(contents) = dir.parent() {
+                candidates.push(contents.join("MacOS").join("wx-todo-mcp"));
+                candidates.push(contents.join("Resources").join("wx-todo-mcp"));
+            }
+            if cfg!(debug_assertions) {
+                // Repo checkout: walk ancestors looking for mcp-server/bin/wx-todo-mcp.
+                let mut cursor = dir;
+                for _ in 0..6 {
+                    candidates.push(cursor.join("mcp-server").join("bin").join("wx-todo-mcp"));
+                    match cursor.parent() {
+                        Some(parent) if parent != cursor => cursor = parent,
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    if cfg!(debug_assertions) {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        candidates.push(
+            manifest_dir
+                .join("..")
+                .join("..")
+                .join("mcp-server")
+                .join("bin")
+                .join("wx-todo-mcp"),
+        );
+        candidates.push(
+            manifest_dir
+                .join("binaries")
+                .join(format!("wx-todo-mcp-{}", target_triple())),
+        );
+        candidates.push(manifest_dir.join("binaries").join("wx-todo-mcp"));
+    }
+    candidates
+}
+
+/// Serializes env-mutating tests across `sidecar` and `uds` test modules.
+#[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn validated_mcp_binary(path: &Path) -> Option<String> {
+    if !is_executable_file(path) {
+        return None;
+    }
+    to_stable_utf8_abs(path)
+}
+
+/// Resolve the lossless absolute path of `wx-todo-mcp` for the Settings AI
+/// setup prompt. An explicit `WX_TODO_MCP_BIN` is authoritative: if it is set
+/// but invalid, this returns `None` instead of silently falling back.
+pub fn find_mcp_binary() -> Option<String> {
+    if let Some(raw) = std::env::var_os("WX_TODO_MCP_BIN") {
+        let path = PathBuf::from(&raw);
+        let blank = raw.to_str().is_some_and(|value| value.trim().is_empty());
+        if !blank {
+            return validated_mcp_binary(&path);
+        }
+    }
+    for candidate in candidate_mcp_binaries() {
+        if let Some(resolved) = validated_mcp_binary(&candidate) {
+            return Some(resolved);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::{OsStr, OsString};
+    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::UnixListener;
+    use std::sync::MutexGuard;
+
+    fn lock_mcp_env() -> MutexGuard<'static, ()> {
+        TEST_ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct EnvGuard {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl EnvGuard {
+        fn set(name: &'static str, value: impl AsRef<OsStr>) -> Self {
+            let previous = std::env::var_os(name);
+            std::env::set_var(name, value);
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    fn write_executable(path: &Path) {
+        std::fs::write(path, b"#!/bin/sh\nexit 0\n").unwrap();
+        let mut perms = std::fs::metadata(path).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(path, perms).unwrap();
+    }
 
     #[test]
     fn detects_reachable_socket() {
@@ -353,6 +562,111 @@ mod tests {
         assert!(!candidates.is_empty());
         assert!(candidates.iter().any(|p| p.ends_with("core-daemon")));
         assert!(candidates.iter().any(|p| p.to_string_lossy().contains("core/bin/core-daemon")));
+        let mcp_candidates = candidate_mcp_binaries();
+        assert!(!mcp_candidates.is_empty());
+        assert!(mcp_candidates.iter().any(|p| p.ends_with("wx-todo-mcp")));
+        assert!(mcp_candidates
+            .iter()
+            .any(|p| p.to_string_lossy().contains("mcp-server/bin/wx-todo-mcp")));
+        assert!(mcp_candidates
+            .iter()
+            .any(|p| p.to_string_lossy().contains("binaries/wx-todo-mcp")));
+    }
+
+    #[test]
+    fn explicit_mcp_bin_is_authoritative_and_never_falls_back() {
+        let _lock = lock_mcp_env();
+        let dir = tempfile::tempdir().unwrap();
+        let valid = dir.path().join("wx-todo-mcp");
+        write_executable(&valid);
+
+        // A decoy sidecar beside the test executable proves an invalid explicit
+        // path returns None instead of silently falling back to candidates.
+        let exe_dir = std::env::current_exe().unwrap().parent().unwrap().to_path_buf();
+        let decoy = exe_dir.join("wx-todo-mcp");
+        let created_decoy = if !decoy.exists() {
+            write_executable(&decoy);
+            true
+        } else {
+            false
+        };
+        let _decoy_cleanup = DecoyGuard { path: decoy.clone(), remove: created_decoy };
+
+        let _env = EnvGuard::set("WX_TODO_MCP_BIN", &valid);
+        assert_eq!(find_mcp_binary().as_deref(), valid.to_str());
+
+        let non_exec = dir.path().join("not-exec");
+        std::fs::write(&non_exec, b"plain file").unwrap();
+        std::env::set_var("WX_TODO_MCP_BIN", &non_exec);
+        assert_eq!(find_mcp_binary(), None, "non-executable explicit path must not fall back");
+
+        std::env::set_var("WX_TODO_MCP_BIN", dir.path());
+        assert_eq!(find_mcp_binary(), None, "directory explicit path must not fall back");
+
+        std::env::set_var("WX_TODO_MCP_BIN", dir.path().join("missing"));
+        assert_eq!(find_mcp_binary(), None, "missing explicit path must not fall back");
+    }
+
+    struct DecoyGuard {
+        path: PathBuf,
+        remove: bool,
+    }
+
+    impl Drop for DecoyGuard {
+        fn drop(&mut self) {
+            if self.remove {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_mcp_bin_keeps_symlink_path_and_cleans_lexically() {
+        let _lock = lock_mcp_env();
+        let dir = tempfile::tempdir().unwrap();
+        let real_dir = dir.path().join("real");
+        let link_dir = dir.path().join("link");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::create_dir_all(&link_dir).unwrap();
+        let real_bin = real_dir.join("wx-todo-mcp");
+        write_executable(&real_bin);
+        let link_bin = link_dir.join("wx-todo-mcp");
+        std::os::unix::fs::symlink(&real_bin, &link_bin).unwrap();
+
+        let _env = EnvGuard::set("WX_TODO_MCP_BIN", &link_bin);
+        assert_eq!(
+            find_mcp_binary().as_deref(),
+            link_bin.to_str(),
+            "symlink path must be preserved (not canonicalized) for bundle stability"
+        );
+
+        // Lexical cleaning does not resolve symlinks and collapses ./ and /..
+        let nested = dir.path().join("a").join(".").join("sub").join("..").join("wx-todo-mcp");
+        let expected = dir.path().join("a").join("wx-todo-mcp");
+        assert_eq!(to_stable_utf8_abs(&nested).as_deref(), expected.to_str());
+        assert_eq!(
+            to_stable_utf8_abs(Path::new("/../tmp/./x")).as_deref(),
+            Some("/tmp/x")
+        );
+    }
+
+    #[test]
+    fn stable_utf8_abs_rejects_non_utf8_and_control_chars() {
+        assert_eq!(to_stable_utf8_abs(Path::new("/tmp/\u{2028}x")), None);
+        assert_eq!(to_stable_utf8_abs(Path::new("/tmp/a\nb")), None);
+        assert_eq!(to_stable_utf8_abs(Path::new("/tmp/a\u{7f}b")), None);
+        let non_utf8 = OsString::from_vec(b"/tmp/bad-\xff-path".to_vec());
+        assert_eq!(to_stable_utf8_abs(Path::new(&non_utf8)), None);
+
+        let _lock = lock_mcp_env();
+        let dir = tempfile::tempdir().unwrap();
+        let mut raw = dir.path().as_os_str().to_os_string().into_vec();
+        raw.extend_from_slice(b"/wx-todo-mcp-\xff");
+        let bad_path = PathBuf::from(OsString::from_vec(raw));
+        // APFS refuses to create non-UTF-8 filenames, so validate the env path
+        // itself: find_mcp_binary must reject it without falling back.
+        let _env = EnvGuard::set("WX_TODO_MCP_BIN", &bad_path);
+        assert_eq!(find_mcp_binary(), None, "non-UTF-8 explicit path must be rejected");
     }
 
     fn exited_child() -> Child {

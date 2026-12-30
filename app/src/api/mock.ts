@@ -23,6 +23,7 @@ import type {
   ContextQuote,
   CoreConfig,
   CoreEvent,
+  CoreHostStatus,
   CoreEventType,
   CreateTaskInput,
   DailyDigest,
@@ -67,6 +68,7 @@ import { formatDeadline } from '../utils/format';
 const STORAGE_KEY = 'wx-todo-studio:mock:v2';
 const BROADCAST_CHANNEL = 'wx-todo-studio:mock-events';
 const DAY_MS = 86_400_000;
+export const MOCK_MCP_BINARY_PATH = '/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp';
 const MOCK_IMAGE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 /** Tiny valid 160×96 PNG (QQ-style chat screenshot preview) for offline image preview. */
 const MOCK_IMAGE_BASE64 =
@@ -1402,6 +1404,21 @@ export class MockCoreClient implements CoreClient {
 
   private async simulate(): Promise<void> {
     await this.wait(this.latencyMs);
+  }
+
+  async coreStatus(): Promise<CoreHostStatus> {
+    await this.simulate();
+    return {
+      socketPath: '/mock/core.sock',
+      socketReachable: true,
+      sidecarState: 'mock',
+      appVersion: '1.9.0',
+      coreVersion: null,
+      home: null,
+      mcpBinaryPath: MOCK_MCP_BINARY_PATH,
+      mcpBinaryAvailable: true,
+      mcpSocketArg: null,
+    };
   }
 
   async health(): Promise<HealthResponse> {

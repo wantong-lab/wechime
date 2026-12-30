@@ -25,6 +25,11 @@ pub struct CoreHostStatus {
     pub home: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sidecar_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_binary_path: Option<String>,
+    pub mcp_binary_available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mcp_socket_arg: Option<String>,
 }
 
 /// Generic HTTP-over-UDS proxy: the only way the frontend reaches the Go core.
@@ -75,6 +80,9 @@ pub async fn core_status(sidecar: State<'_, SidecarState>) -> Result<CoreHostSta
     };
     let sidecar_state = sidecar.label(reachable);
     let sidecar_error = sidecar.last_error();
+    let mcp_binary_path = crate::sidecar::find_mcp_binary();
+    let mcp_binary_available = mcp_binary_path.is_some();
+    let mcp_socket_arg = uds::mcp_socket_arg();
     Ok(CoreHostStatus {
         socket_path: socket.to_string_lossy().into_owned(),
         socket_reachable: reachable,
@@ -83,6 +91,9 @@ pub async fn core_status(sidecar: State<'_, SidecarState>) -> Result<CoreHostSta
         core_version,
         home: Some(home.to_string_lossy().into_owned()),
         sidecar_error,
+        mcp_binary_path,
+        mcp_binary_available,
+        mcp_socket_arg,
     })
 }
 
@@ -137,6 +148,41 @@ mod tests {
             .await
             .expect_err("header injection must be rejected");
         assert!(err.starts_with("CORE_BAD_REQUEST"), "got: {err}");
+    }
+
+    #[test]
+    fn host_status_serializes_mcp_fields_in_camel_case() {
+        let status = CoreHostStatus {
+            socket_path: "/tmp/core.sock".into(),
+            socket_reachable: true,
+            sidecar_state: "running".into(),
+            app_version: "1.9.0".into(),
+            core_version: Some("1.9.0".into()),
+            home: Some("/tmp/home".into()),
+            sidecar_error: None,
+            mcp_binary_path: Some("/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp".into()),
+            mcp_binary_available: true,
+            mcp_socket_arg: Some("/tmp/home/core.sock".into()),
+        };
+        let value = serde_json::to_value(&status).unwrap();
+        assert_eq!(
+            value["mcpBinaryPath"],
+            json!("/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp")
+        );
+        assert_eq!(value["mcpBinaryAvailable"], json!(true));
+        assert_eq!(value["mcpSocketArg"], json!("/tmp/home/core.sock"));
+        assert!(value.get("mcp_binary_path").is_none());
+
+        let none_status = CoreHostStatus {
+            mcp_binary_path: None,
+            mcp_binary_available: false,
+            mcp_socket_arg: None,
+            ..status
+        };
+        let none_value = serde_json::to_value(&none_status).unwrap();
+        assert!(none_value.get("mcpBinaryPath").is_none());
+        assert!(none_value.get("mcpSocketArg").is_none());
+        assert_eq!(none_value["mcpBinaryAvailable"], json!(false));
     }
 
     #[tokio::test]

@@ -786,6 +786,17 @@ export const useAppStore = create<AppStore>()((set, get) => {
         set({ connected: true });
       }
     } else {
+      // Mock mode reads its deterministic status from the active mock client
+      // and never touches the live Tauri host status command.
+      const client = getActiveProvider().client;
+      if (client.kind === 'mock') {
+        try {
+          const status = await client.coreStatus();
+          set({ hostStatus: status });
+        } catch {
+          // Host status is best-effort in mock preview mode.
+        }
+      }
       set({ connected: true, connectionError: null });
     }
 

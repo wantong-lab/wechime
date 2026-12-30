@@ -24,6 +24,15 @@ describe('MockCoreClient CRUD', () => {
     expect(health.wechatReady).toBe(true);
     expect(health.accountWxid).toContain('*');
 
+    const status = await mock.coreStatus();
+    expect(status).toMatchObject({
+      socketReachable: true,
+      mcpBinaryPath: '/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp',
+      mcpBinaryAvailable: true,
+      mcpSocketArg: null,
+    });
+    expect(await mock.coreStatus()).toEqual(status);
+
     const { tasks, stats } = await mock.listTasks();
     expect(tasks).toHaveLength(10);
     expect(stats).toEqual({ todo: 8, high: 3, done: 2, total: 10 });

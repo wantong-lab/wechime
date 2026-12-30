@@ -157,7 +157,7 @@ mod tests {
         assert!(conf.get("mainBinaryName").map_or(true, Value::is_null));
         assert_eq!(
             conf["bundle"]["externalBin"],
-            serde_json::json!(["binaries/core-daemon"])
+            serde_json::json!(["binaries/core-daemon", "binaries/wx-todo-mcp"])
         );
         assert!(
             conf["bundle"]["longDescription"]

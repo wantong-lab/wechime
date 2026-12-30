@@ -12,6 +12,9 @@ Chromium at 2x DPI, and fails non-zero on any regression across:
    sliding indicator, bucket collapse/expand, delete -> undo timer -> Ctrl+Z).
 4. Reduced-motion context (0 console errors, 0 overflow, 0 clipping).
 5. Light + Dark x 6 viewports matrix with dark luminance guard + key PNGs.
+6. Settings → System AI MCP setup card (collapsed + expanded prompt preview
+   with a long injected path) in light + dark across 1160×740, 980×640 and
+   390×844 with zero overflow/clipping and zero console errors.
 
 Strict mode (default) requires every element and check. `--pre-merge` is ONLY
 for Worker #3's isolated branch check and explicitly skips three Worker #2
@@ -29,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shutil
 import socket
 import statistics
@@ -1095,6 +1099,238 @@ def run_matrix(browser, base_url: str, out_dir: Path, report: dict, failures: li
 
 
 # ---------------------------------------------------------------------------
+# 6. Settings → System AI MCP setup card (light + dark x 3 viewports)
+# ---------------------------------------------------------------------------
+
+SETTINGS_MCP_VIEWPORTS = [
+    ("1160x740", 1160, 740),
+    ("980x640", 980, 640),
+    ("390x844", 390, 844),
+]
+
+LONG_MCP_PATH = (
+    "/Applications/WeChime.app/Contents/MacOS/very-long-bundled-sidecar-directory-name/"
+    "wx-todo-mcp-extra-long-binary-name-for-truncation-audit"
+)
+
+MCP_CARD_LAYOUT_JS = """(payload) => {
+  const { path } = payload;
+  const card = document.querySelector('[data-testid="mcp-setup-card"]');
+  if (!card) return { found: false };
+  const pathEl = card.querySelector('.qq-mcp-path');
+  if (!pathEl) return { found: true, pathFound: false };
+  pathEl.textContent = path;
+  pathEl.setAttribute('title', path);
+  const cardRect = card.getBoundingClientRect();
+  const pathRect = pathEl.getBoundingClientRect();
+  const cs = getComputedStyle(pathEl);
+  const scroll = document.querySelector('.qq-settings__scroll');
+  const details = card.querySelector('.qq-mcp-details');
+  const preview = card.querySelector('.qq-mcp-preview');
+  const buttons = Array.from(card.querySelectorAll('.qq-mcp-actions button')).map((btn) => {
+    const r = btn.getBoundingClientRect();
+    const bcs = getComputedStyle(btn);
+    return {
+      text: (btn.innerText || '').trim(),
+      left: Math.round(r.left),
+      right: Math.round(r.right),
+      width: Math.round(r.width),
+      clipped: btn.scrollWidth > btn.clientWidth + 2 && bcs.overflowX !== 'visible',
+    };
+  });
+  return {
+    found: true,
+    pathFound: true,
+    pathText: pathEl.textContent || '',
+    cardLeft: Math.round(cardRect.left),
+    cardRight: Math.round(cardRect.right),
+    cardWidth: Math.round(cardRect.width),
+    pathLeft: Math.round(pathRect.left),
+    pathRight: Math.round(pathRect.right),
+    pathClientWidth: pathEl.clientWidth,
+    pathScrollWidth: pathEl.scrollWidth,
+    pathTruncated: pathEl.scrollWidth > pathEl.clientWidth + 1,
+    pathWhiteSpace: cs.whiteSpace,
+    pathOverflowX: cs.overflowX,
+    pathTextOverflow: cs.textOverflow,
+    detailsOpen: Boolean(details && details.open),
+    previewFound: Boolean(preview),
+    previewScrollWidth: preview ? preview.scrollWidth : 0,
+    previewClientWidth: preview ? preview.clientWidth : 0,
+    previewBackground: preview ? getComputedStyle(preview).backgroundColor : '',
+    buttons,
+    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+    settingsOverflow: scroll ? scroll.scrollWidth - scroll.clientWidth : 0,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    effectiveScheme: document.documentElement.getAttribute('data-effective-scheme') || '',
+  };
+}"""
+
+
+def _rgb_avg(css_color: str) -> float | None:
+    match = re.search(r"rgba?\((\d+),\s*(\d+),\s*(\d+)", css_color or "")
+    if not match:
+        return None
+    return (int(match.group(1)) + int(match.group(2)) + int(match.group(3))) / 3.0
+
+
+def _check_settings_mcp_layout(layout: dict, label: str, scheme: str, failures: list[str]) -> None:
+    if not layout.get("found"):
+        failures.append(f"{label}: MCP setup card missing")
+        return
+    if not layout.get("pathFound"):
+        failures.append(f"{label}: MCP program path element missing")
+        return
+    if layout.get("effectiveScheme") != scheme:
+        failures.append(f"{label}: effective scheme {layout.get('effectiveScheme')!r} != {scheme!r}")
+    if layout["docOverflow"] > 0 or layout["bodyOverflow"] > 0:
+        failures.append(f"{label}: overflow doc={layout['docOverflow']} body={layout['bodyOverflow']}")
+    if layout["settingsOverflow"] > 1:
+        failures.append(f"{label}: settings scroll overflow={layout['settingsOverflow']}")
+    if layout["cardLeft"] < -2 or layout["cardRight"] > layout["viewport"]["w"] + 2:
+        failures.append(
+            f"{label}: card outside viewport ({layout['cardLeft']}..{layout['cardRight']} in {layout['viewport']['w']})"
+        )
+    if not layout["pathTruncated"]:
+        failures.append(
+            f"{label}: long MCP path was not truncated "
+            f"(scroll={layout['pathScrollWidth']} client={layout['pathClientWidth']})"
+        )
+    if layout["pathWhiteSpace"] != "nowrap":
+        failures.append(f"{label}: path white-space={layout['pathWhiteSpace']!r}")
+    if layout["pathOverflowX"] != "hidden":
+        failures.append(f"{label}: path overflow-x={layout['pathOverflowX']!r}")
+    if layout["pathTextOverflow"] != "ellipsis":
+        failures.append(f"{label}: path text-overflow={layout['pathTextOverflow']!r}")
+    if layout["pathRight"] > layout["cardRight"] + 2:
+        failures.append(f"{label}: path overflows card ({layout['pathRight']} > {layout['cardRight']})")
+    buttons = layout.get("buttons") or []
+    if len(buttons) != 2:
+        failures.append(f"{label}: expected 2 MCP actions, got {len(buttons)}")
+    for button in buttons:
+        if button["clipped"]:
+            failures.append(f"{label}: clipped MCP button {button['text']!r}")
+        if button["left"] < layout["cardLeft"] - 2 or button["right"] > layout["cardRight"] + 2:
+            failures.append(f"{label}: MCP button {button['text']!r} outside card")
+        if button["right"] > layout["viewport"]["w"] + 2:
+            failures.append(f"{label}: MCP button {button['text']!r} offscreen")
+
+
+def run_settings_mcp_audit(browser, base_url: str, report: dict, failures: list[str]) -> None:
+    print("ui_motion_audit: [6/6] settings AI MCP card light/dark viewport audit")
+    results: list[dict] = []
+    report["mcp_settings"] = results
+    for scheme in ("light", "dark"):
+        ctx = browser.new_context(device_scale_factor=2, color_scheme=scheme)
+        try:
+            for name, width, height in SETTINGS_MCP_VIEWPORTS:
+                label = f"mcp-settings:{scheme}:{name}"
+                try:
+                    page = _open_page(
+                        ctx,
+                        base_url,
+                        "#/main",
+                        width,
+                        height,
+                        label,
+                        report["console_errors"],
+                        report["page_errors"],
+                        wait_selector=".qq-task-card",
+                    )
+                    page.wait_for_timeout(220)
+                    settings_btn = page.locator(".qq-toolbar__item[data-action='sync-settings']").first
+                    settings_btn.wait_for(state="visible", timeout=4000)
+                    settings_btn.click()
+                    page.wait_for_selector(".qq-settings", state="visible", timeout=5000)
+                    page.locator("[data-settings-tab='system']").first.click()
+                    page.wait_for_selector('[data-testid="mcp-setup-card"]', state="visible", timeout=4000)
+                    page.wait_for_timeout(220)
+
+                    collapsed_layout = page.evaluate(MCP_CARD_LAYOUT_JS, {"path": LONG_MCP_PATH})
+                    if collapsed_layout.get("detailsOpen"):
+                        failures.append(f"{label}: MCP prompt details should start collapsed")
+                    _check_settings_mcp_layout(collapsed_layout, f"{label}:collapsed", scheme, failures)
+                    collapsed_dom = _audit_dom(page, f"{label}:collapsed")
+                    if collapsed_dom["docOverflow"] > 0 or collapsed_dom["bodyOverflow"] > 0:
+                        failures.append(
+                            f"{label}:collapsed: overflow doc={collapsed_dom['docOverflow']} "
+                            f"body={collapsed_dom['bodyOverflow']}"
+                        )
+                    if collapsed_dom["clippedButtons"]:
+                        failures.append(f"{label}:collapsed: clippedButtons={len(collapsed_dom['clippedButtons'])}")
+                    if collapsed_dom["offscreen"]:
+                        failures.append(f"{label}:collapsed: offscreen={len(collapsed_dom['offscreen'])}")
+
+                    page.locator('[data-testid="mcp-setup-card"] .qq-mcp-details summary').first.click()
+                    page.wait_for_timeout(180)
+                    expanded_layout = page.evaluate(MCP_CARD_LAYOUT_JS, {"path": LONG_MCP_PATH})
+                    if not expanded_layout.get("detailsOpen"):
+                        failures.append(f"{label}: MCP prompt details did not expand")
+                    if not expanded_layout.get("previewFound"):
+                        failures.append(f"{label}: MCP prompt preview missing when expanded")
+                    elif expanded_layout["previewScrollWidth"] > expanded_layout["previewClientWidth"] + 1:
+                        failures.append(
+                            f"{label}: MCP preview horizontal overflow "
+                            f"({expanded_layout['previewScrollWidth']} > {expanded_layout['previewClientWidth']})"
+                        )
+                    preview_avg = _rgb_avg(expanded_layout.get("previewBackground", ""))
+                    if preview_avg is None:
+                        failures.append(
+                            f"{label}: unable to parse preview background {expanded_layout.get('previewBackground')!r}"
+                        )
+                    elif scheme == "dark" and preview_avg >= DARK_LUMINANCE_MAX:
+                        failures.append(f"{label}: dark preview background too bright (avg {preview_avg:.1f})")
+                    elif scheme == "light" and preview_avg <= DARK_LUMINANCE_MAX:
+                        failures.append(f"{label}: light preview background unexpectedly dark (avg {preview_avg:.1f})")
+                    _check_settings_mcp_layout(expanded_layout, f"{label}:expanded", scheme, failures)
+                    expanded_dom = _audit_dom(page, f"{label}:expanded")
+                    if expanded_dom["docOverflow"] > 0 or expanded_dom["bodyOverflow"] > 0:
+                        failures.append(
+                            f"{label}:expanded: overflow doc={expanded_dom['docOverflow']} "
+                            f"body={expanded_dom['bodyOverflow']}"
+                        )
+                    if expanded_dom["clippedButtons"]:
+                        failures.append(f"{label}:expanded: clippedButtons={len(expanded_dom['clippedButtons'])}")
+                    if expanded_dom["offscreen"]:
+                        failures.append(f"{label}:expanded: offscreen={len(expanded_dom['offscreen'])}")
+
+                    results.append(
+                        {
+                            "label": label,
+                            "scheme": scheme,
+                            "viewport": name,
+                            "collapsed": {
+                                "truncated": collapsed_layout.get("pathTruncated"),
+                                "pathClientWidth": collapsed_layout.get("pathClientWidth"),
+                                "pathScrollWidth": collapsed_layout.get("pathScrollWidth"),
+                                "docOverflow": collapsed_layout.get("docOverflow"),
+                                "bodyOverflow": collapsed_layout.get("bodyOverflow"),
+                            },
+                            "expanded": {
+                                "previewBackground": expanded_layout.get("previewBackground"),
+                                "previewAvg": preview_avg,
+                                "previewScrollWidth": expanded_layout.get("previewScrollWidth"),
+                                "previewClientWidth": expanded_layout.get("previewClientWidth"),
+                                "docOverflow": expanded_layout.get("docOverflow"),
+                                "bodyOverflow": expanded_layout.get("bodyOverflow"),
+                            },
+                        }
+                    )
+                    print(
+                        f"ui_motion_audit: {label} -> truncated={collapsed_layout.get('pathTruncated')} "
+                        f"docOverflow=({collapsed_layout.get('docOverflow')},{expanded_layout.get('docOverflow')}) "
+                        f"preview={expanded_layout.get('previewScrollWidth')}/{expanded_layout.get('previewClientWidth')}"
+                    )
+                    page.close()
+                except Exception as exc:
+                    failures.append(f"{label}: {type(exc).__name__}: {exc}")
+                    print(f"ui_motion_audit: {label} FAILED: {exc}")
+        finally:
+            ctx.close()
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -1148,6 +1384,7 @@ def main() -> int:
         "reduced_motion": {},
         "matrix": [],
         "theme_guard": [],
+        "mcp_settings": [],
     }
     failures: list[str] = []
     try:
@@ -1208,6 +1445,11 @@ def main() -> int:
                 except Exception as exc:
                     failures.append(f"matrix: {type(exc).__name__}: {exc}")
                     print(f"ui_motion_audit: matrix FAILED: {exc}")
+                try:
+                    run_settings_mcp_audit(browser, base_url, report, failures)
+                except Exception as exc:
+                    failures.append(f"mcp_settings: {type(exc).__name__}: {exc}")
+                    print(f"ui_motion_audit: mcp_settings FAILED: {exc}")
             finally:
                 browser.close()
     finally:

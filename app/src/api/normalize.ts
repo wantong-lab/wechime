@@ -38,6 +38,7 @@ import type {
   TaskContextMessage,
   TaskContextResponse,
 } from './types';
+import { isSafeMcpPath } from '../utils/mcpPrompt';
 
 export const DEFAULT_REMINDERS_LIST_NAME = '微信待办';
 
@@ -1050,6 +1051,16 @@ export function normalizeWechatImage(rawInput: unknown): WechatImage {
 
 export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
   const raw = asRecord(rawInput);
+  const rawMcpPath = pick(raw, 'mcpBinaryPath', 'mcp_binary_path');
+  const mcpBinaryPath =
+    typeof rawMcpPath === 'string' && isSafeMcpPath(rawMcpPath) ? rawMcpPath : null;
+  const rawAvailable = pick(raw, 'mcpBinaryAvailable', 'mcp_binary_available');
+  // Availability requires a valid path; a wire flag is only allowed to
+  // downgrade to false (missing flag inherits path presence).
+  const mcpBinaryAvailable = Boolean(mcpBinaryPath) && (rawAvailable === undefined || bool(rawAvailable, true));
+  const rawSocketArg = pick(raw, 'mcpSocketArg', 'mcp_socket_arg');
+  const mcpSocketArg =
+    typeof rawSocketArg === 'string' && isSafeMcpPath(rawSocketArg) ? rawSocketArg : null;
   return {
     socketPath: str(pick(raw, 'socketPath', 'socket_path'), ''),
     socketReachable: bool(pick(raw, 'socketReachable', 'socket_reachable'), false),
@@ -1057,5 +1068,8 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     appVersion: str(pick(raw, 'appVersion', 'app_version'), '1.9.0'),
     coreVersion: nullableStr(pick(raw, 'coreVersion', 'core_version')),
     home: nullableStr(pick(raw, 'home')),
+    mcpBinaryPath,
+    mcpBinaryAvailable,
+    mcpSocketArg,
   };
 }
