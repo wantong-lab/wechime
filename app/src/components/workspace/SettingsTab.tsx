@@ -208,12 +208,17 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
     prompt: ReturnType<typeof setTimeout> | null;
     json: ReturnType<typeof setTimeout> | null;
   }>({ prompt: null, json: null });
+  const mcpMountedRef = useRef(true);
 
   useEffect(() => {
+    mcpMountedRef.current = true;
     const timers = mcpCopyTimersRef.current;
     return () => {
+      mcpMountedRef.current = false;
       if (timers.prompt) clearTimeout(timers.prompt);
       if (timers.json) clearTimeout(timers.json);
+      timers.prompt = null;
+      timers.json = null;
     };
   }, []);
 
@@ -556,6 +561,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   const handleCopyMcpPrompt = async (): Promise<void> => {
     if (!mcpReady || !mcpPrompt) return;
     const copied = await copyTextToClipboard(mcpPrompt);
+    if (!mcpMountedRef.current) return;
     if (copied) {
       flashMcpCopied('prompt', setCopiedMcpPrompt);
       pushToast('success', '已复制 AI 配置提示词，发送给你的 AI 即可配置');
@@ -574,6 +580,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
       return;
     }
     const copied = await copyTextToClipboard(payload);
+    if (!mcpMountedRef.current) return;
     if (copied) {
       flashMcpCopied('json', setCopiedMcpJson);
       pushToast('success', '已复制 MCP JSON 配置');

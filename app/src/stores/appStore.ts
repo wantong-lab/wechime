@@ -385,6 +385,8 @@ function createInitialData(): AppStoreData {
 // Module-scoped runtime handles (never part of React state).
 let unsubscribeEvents: (() => void) | null = null;
 let bootstrapPromise: Promise<void> | null = null;
+/** Monotonic provider/bootstrap generation — stale async writes are dropped. */
+let bootstrapSeq = 0;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 /** Session-level dedupe memory: each alert task notifies at most once. */
@@ -429,6 +431,16 @@ function bumpAllResourceVersions(): void {
   resourceVersions.health += 1;
   resourceVersions.wechat += 1;
   resourceVersions.runs += 1;
+}
+
+function bumpBootstrapGeneration(): number {
+  bootstrapSeq += 1;
+  bootstrapPromise = null;
+  return bootstrapSeq;
+}
+
+function isCurrentBootstrapGeneration(seq: number): boolean {
+  return seq === bootstrapSeq;
 }
 
 function clearUndoTimer(): void {
@@ -609,12 +621,18 @@ function pickLatestFinishedRun(runs: SyncRun[]): SyncRun | null {
 }
 
 export const useAppStore = create<AppStore>()((set, get) => {
-  async function safeRefresh<T>(fn: () => Promise<T>, apply: (value: T) => void): Promise<boolean> {
+  async function safeRefresh<T>(
+    fn: () => Promise<T>,
+    apply: (value: T) => void,
+    generation: number = bootstrapSeq,
+  ): Promise<boolean> {
     try {
       const value = await fn();
+      if (!isCurrentBootstrapGeneration(generation)) return false;
       apply(value);
       return true;
     } catch (error) {
+      if (!isCurrentBootstrapGeneration(generation)) return false;
       const parsed = parseCoreError(error);
       const state = get();
       if (state.providerMode === 'live' && (parsed.code === 'CORE_UNAVAILABLE' || parsed.code === 'CORE_TIMEOUT' || parsed.status === null)) {
@@ -707,15 +725,17 @@ export const useAppStore = create<AppStore>()((set, get) => {
     scheduleSyncPolling(runId);
   }
 
-  function attachProviderSubscription(): void {
+  function attachProviderSubscription(generation: number = bootstrapSeq): void {
     stopEventSubscription();
     const provider = getActiveProvider();
     unsubscribeEvents = provider.subscribe((event) => {
+      if (!isCurrentBootstrapGeneration(generation)) return;
       get().handleCoreEvent(event);
     });
   }
 
   async function enterProvider(mode: ApiMode): Promise<void> {
+    bumpBootstrapGeneration();
     stopPolling();
     stopEventSubscription();
     clearUndoTimer();
@@ -758,8 +778,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
     attachProviderSubscription();
   }
 
-  async function performBootstrap(): Promise<void> {
+  async function performBootstrap(generation: number): Promise<void> {
     const state = get();
+    if (!isCurrentBootstrapGeneration(generation)) return;
     set({ loading: true });
 
     if (state.providerMode === 'live') {
@@ -767,6 +788,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (client instanceof TauriCoreClient) {
         try {
           const status = await client.coreStatus();
+          if (!isCurrentBootstrapGeneration(generation)) return;
           set({ hostStatus: status });
           if (status.socketReachable) {
             set({ connected: true, connectionError: null });
@@ -780,6 +802,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             });
           }
         } catch (error) {
+          if (!isCurrentBootstrapGeneration(generation)) return;
           set({ connectionError: parseCoreError(error).message });
         }
       } else {
@@ -792,15 +815,19 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (client.kind === 'mock') {
         try {
           const status = await client.coreStatus();
+          if (!isCurrentBootstrapGeneration(generation)) return;
           set({ hostStatus: status });
         } catch {
+          if (!isCurrentBootstrapGeneration(generation)) return;
           // Host status is best-effort in mock preview mode.
         }
       }
+      if (!isCurrentBootstrapGeneration(generation)) return;
       set({ connected: true, connectionError: null });
     }
 
     await get().refreshAll();
+    if (!isCurrentBootstrapGeneration(generation)) return;
     // Re-evaluate connection after data refresh.
     const after = get();
     if (after.providerMode === 'mock') set({ connected: true, connectionError: null });
@@ -821,16 +848,21 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const desired = get().providerMode;
       if (current.mode !== desired) {
         await enterProvider(desired);
-      } else {
-        attachProviderSubscription();
+        if (bootstrapPromise) return bootstrapPromise;
       }
-      bootstrapPromise = performBootstrap().finally(() => {
-        bootstrapPromise = null;
+      const generation = bumpBootstrapGeneration();
+      attachProviderSubscription(generation);
+      const run = performBootstrap(generation);
+      let tracked: Promise<void>;
+      tracked = run.finally(() => {
+        if (bootstrapPromise === tracked) bootstrapPromise = null;
       });
-      return bootstrapPromise;
+      bootstrapPromise = tracked;
+      return tracked;
     },
 
     async refreshAll(): Promise<void> {
+      const generation = bootstrapSeq;
       const client = getActiveProvider().client;
       const state = get();
       const tokens = {
@@ -848,6 +880,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         client.wechatStatus(),
         client.listSyncRuns(),
       ]);
+      if (!isCurrentBootstrapGeneration(generation)) return;
       const patch: Partial<AppStoreData> = {};
       let appliedHealth: HealthResponse | null = null;
       const healthFresh = healthR.status === 'fulfilled' && isLatestResourceVersion('health', tokens.health);
@@ -894,6 +927,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async refreshTasks(): Promise<void> {
+      const generation = bootstrapSeq;
       const token = bumpResourceVersion('tasks');
       const ok = await safeRefresh(
         () => getActiveProvider().client.listTasks({ sort: 'smart' }),
@@ -901,11 +935,20 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (!isLatestResourceVersion('tasks', token)) return;
           set({ tasks: value.tasks, doneTotal: value.doneTotal ?? null });
         },
+        generation,
       );
-      if (ok && get().providerMode === 'live' && get().connected) set({ connectionError: null });
+      if (
+        ok &&
+        isCurrentBootstrapGeneration(generation) &&
+        get().providerMode === 'live' &&
+        get().connected
+      ) {
+        set({ connectionError: null });
+      }
     },
 
     async refreshHealth(): Promise<void> {
+      const generation = bootstrapSeq;
       const token = bumpResourceVersion('health');
       let applied: HealthResponse | null = null;
       const ok = await safeRefresh(
@@ -919,12 +962,16 @@ export const useAppStore = create<AppStore>()((set, get) => {
             ...(typeof healthDeferred === 'number' ? { deferredSessions: healthDeferred } : {}),
           });
         },
+        generation,
       );
-      if (ok && get().providerMode === 'live') set({ connected: true, connectionError: null });
-      if (applied) reconcileSyncWithHealth(applied);
+      if (ok && isCurrentBootstrapGeneration(generation) && get().providerMode === 'live') {
+        set({ connected: true, connectionError: null });
+      }
+      if (applied && isCurrentBootstrapGeneration(generation)) reconcileSyncWithHealth(applied);
     },
 
     async refreshConfig(): Promise<void> {
+      const generation = bootstrapSeq;
       const token = bumpResourceVersion('config');
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
@@ -932,10 +979,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (!isLatestResourceVersion('config', token)) return;
           set({ config: value });
         },
+        generation,
       );
     },
 
     async refreshWechat(): Promise<void> {
+      const generation = bootstrapSeq;
       const token = bumpResourceVersion('wechat');
       await safeRefresh(
         () => getActiveProvider().client.wechatStatus(),
@@ -943,10 +992,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (!isLatestResourceVersion('wechat', token)) return;
           set({ wechat: value });
         },
+        generation,
       );
     },
 
     async refreshSyncRuns(): Promise<void> {
+      const generation = bootstrapSeq;
       const token = bumpResourceVersion('runs');
       await safeRefresh(
         () => getActiveProvider().client.listSyncRuns(),
@@ -954,6 +1005,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (!isLatestResourceVersion('runs', token)) return;
           set({ syncRuns: value });
         },
+        generation,
       );
     },
 
@@ -1063,6 +1115,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const desired: ApiMode = enabled ? 'mock' : 'live';
       if (get().providerMode === desired) return;
       persistPreviewPreference(desired);
+      // Invalidate in-flight bootstrap/refresh writes before switching so a
+      // late response from the previous provider can never land afterwards.
+      bumpBootstrapGeneration();
       await enterProvider(desired);
       get().pushToast('info', enabled ? '已切换到离线预览模式（Mock 数据）' : '已切换到实时核心');
       await get().bootstrap(true);
@@ -1729,15 +1784,18 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async refreshWechatSessions(params = {}): Promise<void> {
       if (get().sessionsLoading) return;
+      const generation = bootstrapSeq;
       set({ sessionsLoading: true, sessionsError: null });
       try {
         const result = await getActiveProvider().client.listWechatSessions({ limit: 80, ...params });
+        if (!isCurrentBootstrapGeneration(generation)) return;
         set({
           wechatSessions: result.sessions,
           sessionsAvailable: result.available,
           sessionsLoading: false,
         });
       } catch (error) {
+        if (!isCurrentBootstrapGeneration(generation)) return;
         const parsed = parseCoreError(error);
         set({ sessionsLoading: false, sessionsError: parsed.message });
       }
@@ -1946,7 +2004,7 @@ export function resetAppStore(): void {
   bumpAllResourceVersions();
   completedRunIds.clear();
   setActiveProvider(null);
-  bootstrapPromise = null;
+  bumpBootstrapGeneration();
   toastSeq = 0;
   undoSeq = 0;
   alertedTaskIds.clear();

@@ -1,9 +1,10 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { App } from './App';
+import { TauriCoreClient } from './api/client';
 import { MOCK_MCP_BINARY_PATH, MockCoreClient } from './api/mock';
 import { setActiveProvider, type ApiProvider } from './api/runtime';
-import type { CoreHostStatus } from './api/types';
+import type { CoreHostStatus, InvokeFn } from './api/types';
 import { resetAppStore, useAppStore } from './stores/appStore';
 import { buildMcpJsonConfig, buildMcpSetupPrompt } from './utils/mcpPrompt';
 
@@ -44,6 +45,16 @@ function liveHostStatus(overrides: Partial<CoreHostStatus> = {}): CoreHostStatus
     mcpSocketArg: null,
     ...overrides,
   };
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
 }
 
 async function renderSystemTab(): Promise<HTMLElement> {
@@ -180,5 +191,84 @@ describe('v1.9 Settings AI MCP setup prompt', () => {
     fireEvent.click(within(card).getByRole('button', { name: '复制 AI 配置提示词' }));
     await waitFor(() => expect(clipboardWrites).toHaveLength(1));
     expect(clipboardWrites[0]).toBe(expectedPrompt);
+  });
+});
+
+describe('v1.9 MCP setup async race & disposal regressions', () => {
+  it('drops an in-flight live coreStatus response after switching to mock mode', async () => {
+    const liveStatusDeferred = deferred<CoreHostStatus>();
+    let coreStatusCalls = 0;
+    const invoke: InvokeFn = async <T,>(cmd: string) => {
+      if (cmd === 'core_status') {
+        coreStatusCalls += 1;
+        return (await liveStatusDeferred.promise) as T;
+      }
+      if (cmd === 'core_request') {
+        return null as T;
+      }
+      return null as T;
+    };
+    const liveClient = new TauriCoreClient(invoke);
+    setActiveProvider({
+      mode: 'live',
+      client: liveClient,
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    });
+    useAppStore.setState({
+      providerMode: 'live',
+      previewEnabled: false,
+      previewToggleAllowed: true,
+    });
+
+    void useAppStore.getState().bootstrap();
+    await waitFor(() => expect(coreStatusCalls).toBe(1), { timeout: 4000 });
+    expect(useAppStore.getState().hostStatus).toBeNull();
+
+    // Switch to mock while the live coreStatus() promise is still pending.
+    await act(async () => {
+      await useAppStore.getState().setPreviewMode(true);
+    });
+    expect(useAppStore.getState().providerMode).toBe('mock');
+    const mockHost = useAppStore.getState().hostStatus;
+    expect(mockHost?.mcpBinaryPath).toBe(MOCK_MCP_BINARY_PATH);
+    expect(mockHost?.mcpSocketArg).toBeNull();
+
+    // Resolve the stale live request after the switch: it must be dropped.
+    await act(async () => {
+      liveStatusDeferred.resolve(
+        liveHostStatus({
+          socketPath: '/tmp/stale-live.sock',
+          mcpBinaryPath: '/Applications/StaleLive.app/Contents/MacOS/wx-todo-mcp',
+          mcpBinaryAvailable: true,
+          mcpSocketArg: '/tmp/stale-live/core.sock',
+        }),
+      );
+      await Promise.resolve();
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    });
+
+    const after = useAppStore.getState();
+    expect(after.providerMode).toBe('mock');
+    expect(after.hostStatus?.mcpBinaryPath).toBe(MOCK_MCP_BINARY_PATH);
+    expect(after.hostStatus?.mcpSocketArg).toBeNull();
+    expect(after.hostStatus?.socketPath).toBe('/mock/core.sock');
+  });
+
+  it('settles a pending MockCoreClient coreStatus() promptly when disposed', async () => {
+    const client = new MockCoreClient({ latencyMs: 5000, syncDurationMs: 0, persist: false, broadcast: false });
+    const pending = client.coreStatus();
+    const started = Date.now();
+    client.dispose();
+
+    const outcome = await Promise.race([
+      pending.then((status) => ({ kind: 'resolved' as const, status })),
+      new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 300)),
+    ]);
+    expect(outcome.kind).toBe('resolved');
+    if (outcome.kind === 'resolved') {
+      expect(outcome.status.mcpBinaryPath).toBe(MOCK_MCP_BINARY_PATH);
+    }
+    expect(Date.now() - started).toBeLessThan(300);
   });
 });

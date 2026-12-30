@@ -1212,6 +1212,7 @@ export class MockCoreClient implements CoreClient {
   private readonly listeners = new Set<MockListener>();
   private readonly channel: BroadcastChannel | null = null;
   private readonly timers = new Set<MockTimer>();
+  private readonly pendingWaits = new Set<() => void>();
   private readonly startedAt: Date;
 
   private tasks: Task[];
@@ -1292,6 +1293,11 @@ export class MockCoreClient implements CoreClient {
     this.disposed = true;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    // Resolve any in-flight `simulate()`/`wait()` promises immediately so
+    // callers awaiting a disposed client never hang forever.
+    const waiters = Array.from(this.pendingWaits);
+    this.pendingWaits.clear();
+    for (const settle of waiters) settle();
     this.listeners.clear();
     try {
       this.channel?.close();
@@ -1392,13 +1398,21 @@ export class MockCoreClient implements CoreClient {
   }
 
   private wait(ms: number): Promise<void> {
-    if (ms <= 0) return Promise.resolve();
+    if (ms <= 0 || this.disposed) return Promise.resolve();
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (): void => {
+        if (settled) return;
+        settled = true;
+        this.pendingWaits.delete(finish);
+        resolve();
+      };
       const timer = setTimeout(() => {
         this.timers.delete(timer);
-        resolve();
+        finish();
       }, ms);
       this.timers.add(timer);
+      this.pendingWaits.add(finish);
     });
   }
 

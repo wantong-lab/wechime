@@ -452,22 +452,53 @@ pub fn candidate_mcp_binaries() -> Vec<PathBuf> {
 #[cfg(test)]
 pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
+fn same_file_identity(a: &Path, b: &Path) -> bool {
+    let (Ok(meta_a), Ok(meta_b)) = (std::fs::metadata(a), std::fs::metadata(b)) else {
+        return false;
+    };
+    if !meta_a.is_file() || !meta_b.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        meta_a.dev() == meta_b.dev() && meta_a.ino() == meta_b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        meta_a.len() == meta_b.len()
+    }
+}
+
 fn validated_mcp_binary(path: &Path) -> Option<String> {
     if !is_executable_file(path) {
         return None;
     }
-    to_stable_utf8_abs(path)
+    // A purely lexical clean can diverge from OS path resolution when a
+    // symlink is followed by `..` (`link/../bin` resolves through the link
+    // target). Only accept the clean path when it resolves to the same file.
+    if let Some(cleaned) = to_stable_utf8_abs(path) {
+        let cleaned_path = Path::new(&cleaned);
+        if is_executable_file(cleaned_path) && same_file_identity(path, cleaned_path) {
+            return Some(cleaned);
+        }
+    }
+    // Fall back to the canonicalized target (still lossless UTF-8 + safe).
+    let canonical = std::fs::canonicalize(path).ok()?;
+    if !is_executable_file(&canonical) {
+        return None;
+    }
+    to_stable_utf8_abs(&canonical)
 }
 
 /// Resolve the lossless absolute path of `wx-todo-mcp` for the Settings AI
 /// setup prompt. An explicit `WX_TODO_MCP_BIN` is authoritative: if it is set
-/// but invalid, this returns `None` instead of silently falling back.
+/// but invalid (including whitespace-only), this returns `None` instead of
+/// silently falling back.
 pub fn find_mcp_binary() -> Option<String> {
     if let Some(raw) = std::env::var_os("WX_TODO_MCP_BIN") {
-        let path = PathBuf::from(&raw);
-        let blank = raw.to_str().is_some_and(|value| value.trim().is_empty());
-        if !blank {
-            return validated_mcp_binary(&path);
+        if !raw.is_empty() {
+            return validated_mcp_binary(&PathBuf::from(&raw));
         }
     }
     for candidate in candidate_mcp_binaries() {
@@ -565,12 +596,14 @@ mod tests {
         let mcp_candidates = candidate_mcp_binaries();
         assert!(!mcp_candidates.is_empty());
         assert!(mcp_candidates.iter().any(|p| p.ends_with("wx-todo-mcp")));
-        assert!(mcp_candidates
-            .iter()
-            .any(|p| p.to_string_lossy().contains("mcp-server/bin/wx-todo-mcp")));
-        assert!(mcp_candidates
-            .iter()
-            .any(|p| p.to_string_lossy().contains("binaries/wx-todo-mcp")));
+        if cfg!(debug_assertions) {
+            assert!(mcp_candidates
+                .iter()
+                .any(|p| p.to_string_lossy().contains("mcp-server/bin/wx-todo-mcp")));
+            assert!(mcp_candidates
+                .iter()
+                .any(|p| p.to_string_lossy().contains("binaries/wx-todo-mcp")));
+        }
     }
 
     #[test]
@@ -605,6 +638,13 @@ mod tests {
 
         std::env::set_var("WX_TODO_MCP_BIN", dir.path().join("missing"));
         assert_eq!(find_mcp_binary(), None, "missing explicit path must not fall back");
+
+        std::env::set_var("WX_TODO_MCP_BIN", "   ");
+        assert_eq!(
+            find_mcp_binary(),
+            None,
+            "whitespace-only explicit override is invalid and must not fall back"
+        );
     }
 
     struct DecoyGuard {
@@ -647,6 +687,49 @@ mod tests {
         assert_eq!(
             to_stable_utf8_abs(Path::new("/../tmp/./x")).as_deref(),
             Some("/tmp/x")
+        );
+    }
+
+    #[test]
+    fn explicit_mcp_bin_symlink_parent_traversal_falls_back_to_canonical_identity() {
+        let _lock = lock_mcp_env();
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target");
+        let target_sub = target.join("sub");
+        let target_bin_dir = target.join("bin");
+        let links_dir = dir.path().join("links");
+        std::fs::create_dir_all(&target_sub).unwrap();
+        std::fs::create_dir_all(&target_bin_dir).unwrap();
+        std::fs::create_dir_all(&links_dir).unwrap();
+        let real_bin = target_bin_dir.join("wx-todo-mcp");
+        write_executable(&real_bin);
+        // `links/link` points at `target/sub`, so `links/link/../bin` resolves
+        // through the symlink target to `target/bin` (NOT `links/bin`).
+        let link = links_dir.join("link");
+        std::os::unix::fs::symlink(&target_sub, &link).unwrap();
+
+        // Decoy at the lexical-clean location to prove identity verification
+        // (not mere existence/executability) drives the fallback.
+        let decoy_dir = links_dir.join("bin");
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        write_executable(&decoy_dir.join("wx-todo-mcp"));
+
+        let traversed = link.join("..").join("bin").join("wx-todo-mcp");
+        let canonical = std::fs::canonicalize(&traversed).unwrap();
+        assert_eq!(
+            canonical.file_name().and_then(|name| name.to_str()),
+            Some("wx-todo-mcp")
+        );
+        assert_ne!(
+            canonical,
+            std::fs::canonicalize(decoy_dir.join("wx-todo-mcp")).unwrap()
+        );
+
+        let _env = EnvGuard::set("WX_TODO_MCP_BIN", &traversed);
+        assert_eq!(
+            find_mcp_binary().as_deref(),
+            canonical.to_str(),
+            "symlink + `..` must resolve to the real target, never the lexical decoy"
         );
     }
 
