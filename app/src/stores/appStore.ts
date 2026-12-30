@@ -385,6 +385,19 @@ function createInitialData(): AppStoreData {
 // Module-scoped runtime handles (never part of React state).
 let unsubscribeEvents: (() => void) | null = null;
 let bootstrapPromise: Promise<void> | null = null;
+/**
+ * Provider generation: incremented ONLY on a real provider switch or reset,
+ * never by same-provider bootstrap() retries. Async mutations/fetches guard
+ * against this so provider switches drop stale results.
+ */
+let providerGen = 0;
+/**
+ * Bootstrap generation: incremented on every bootstrap() run plus provider
+ * switches/resets to guard overlapping bootstrap/refresh work.
+ */
+let bootstrapGen = 0;
+/** Independent monotonic counter for refreshWechatSessions() requests. */
+let sessionsReqGen = 0;
 let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let toastSeq = 0;
 /** Session-level dedupe memory: each alert task notifies at most once. */
@@ -429,6 +442,31 @@ function bumpAllResourceVersions(): void {
   resourceVersions.health += 1;
   resourceVersions.wechat += 1;
   resourceVersions.runs += 1;
+}
+
+function bumpProviderGeneration(): number {
+  providerGen += 1;
+  return providerGen;
+}
+
+function bumpBootstrapGeneration(): number {
+  bootstrapGen += 1;
+  bootstrapPromise = null;
+  return bootstrapGen;
+}
+
+function bumpProviderAndBootstrapGenerations(): number {
+  const pGen = bumpProviderGeneration();
+  bumpBootstrapGeneration();
+  return pGen;
+}
+
+function isCurrentProviderGeneration(seq: number): boolean {
+  return seq === providerGen;
+}
+
+function isCurrentBootstrapGeneration(seq: number): boolean {
+  return seq === bootstrapGen;
 }
 
 function clearUndoTimer(): void {
@@ -609,12 +647,18 @@ function pickLatestFinishedRun(runs: SyncRun[]): SyncRun | null {
 }
 
 export const useAppStore = create<AppStore>()((set, get) => {
-  async function safeRefresh<T>(fn: () => Promise<T>, apply: (value: T) => void): Promise<boolean> {
+  async function safeRefresh<T>(
+    fn: () => Promise<T>,
+    apply: (value: T) => void,
+    generation: number = bootstrapGen,
+  ): Promise<boolean> {
     try {
       const value = await fn();
+      if (!isCurrentBootstrapGeneration(generation)) return false;
       apply(value);
       return true;
     } catch (error) {
+      if (!isCurrentBootstrapGeneration(generation)) return false;
       const parsed = parseCoreError(error);
       const state = get();
       if (state.providerMode === 'live' && (parsed.code === 'CORE_UNAVAILABLE' || parsed.code === 'CORE_TIMEOUT' || parsed.status === null)) {
@@ -677,8 +721,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
    * and toast semantics, and never overwrites or re-toasts a handled run.
    */
   async function reconcileFinishedRun(expectedRunId: string): Promise<void> {
+    const pGen = providerGen;
     try {
       const runs = await getActiveProvider().client.listSyncRuns();
+      if (!isCurrentProviderGeneration(pGen)) return;
       if (get().syncing) return;
       set({ syncRuns: runs });
       const run = expectedRunId
@@ -707,15 +753,21 @@ export const useAppStore = create<AppStore>()((set, get) => {
     scheduleSyncPolling(runId);
   }
 
-  function attachProviderSubscription(): void {
+  function attachProviderSubscription(generation: number = bootstrapGen): void {
     stopEventSubscription();
     const provider = getActiveProvider();
     unsubscribeEvents = provider.subscribe((event) => {
+      if (!isCurrentBootstrapGeneration(generation)) return;
       get().handleCoreEvent(event);
     });
   }
 
-  async function enterProvider(mode: ApiMode): Promise<void> {
+  function enterProvider(mode: ApiMode): number {
+    // Real provider switch: invalidate all provider-scoped and bootstrap-scoped
+    // work, then reset transient busy state before bootstrapping the new provider.
+    // Synchronous so callers cannot observe a microtask gap where resetAppStore()
+    // interleaves stale toasts or a stray bootstrap.
+    const pGen = bumpProviderAndBootstrapGenerations();
     stopPolling();
     stopEventSubscription();
     clearUndoTimer();
@@ -729,6 +781,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       connected: false,
       connectionError: null,
       hostStatus: null,
+      loading: false,
       health: null,
       config: null,
       wechat: null,
@@ -742,6 +795,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
       syncingReminders: false,
       llmTest: null,
       updatingIds: {},
+      creatingTask: false,
+      clearingDone: false,
+      savingConfig: false,
+      testingLlm: false,
+      wechatBusy: false,
       bulkBusy: false,
       undoing: false,
       undoEntry: null,
@@ -753,13 +811,16 @@ export const useAppStore = create<AppStore>()((set, get) => {
       sessionsAvailable: true,
       sessionsLoading: false,
       sessionsError: null,
+      sendingTestNotification: false,
       bootstrapped: false,
     });
     attachProviderSubscription();
+    return pGen;
   }
 
-  async function performBootstrap(): Promise<void> {
+  async function performBootstrap(generation: number): Promise<void> {
     const state = get();
+    if (!isCurrentBootstrapGeneration(generation)) return;
     set({ loading: true });
 
     if (state.providerMode === 'live') {
@@ -767,6 +828,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (client instanceof TauriCoreClient) {
         try {
           const status = await client.coreStatus();
+          if (!isCurrentBootstrapGeneration(generation)) return;
           set({ hostStatus: status });
           if (status.socketReachable) {
             set({ connected: true, connectionError: null });
@@ -780,16 +842,32 @@ export const useAppStore = create<AppStore>()((set, get) => {
             });
           }
         } catch (error) {
+          if (!isCurrentBootstrapGeneration(generation)) return;
           set({ connectionError: parseCoreError(error).message });
         }
       } else {
         set({ connected: true });
       }
     } else {
+      // Mock mode reads its deterministic status from the active mock client
+      // and never touches the live Tauri host status command.
+      const client = getActiveProvider().client;
+      if (client.kind === 'mock') {
+        try {
+          const status = await client.coreStatus();
+          if (!isCurrentBootstrapGeneration(generation)) return;
+          set({ hostStatus: status });
+        } catch {
+          if (!isCurrentBootstrapGeneration(generation)) return;
+          // Host status is best-effort in mock preview mode.
+        }
+      }
+      if (!isCurrentBootstrapGeneration(generation)) return;
       set({ connected: true, connectionError: null });
     }
 
     await get().refreshAll();
+    if (!isCurrentBootstrapGeneration(generation)) return;
     // Re-evaluate connection after data refresh.
     const after = get();
     if (after.providerMode === 'mock') set({ connected: true, connectionError: null });
@@ -809,17 +887,22 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const current = getActiveProvider();
       const desired = get().providerMode;
       if (current.mode !== desired) {
-        await enterProvider(desired);
-      } else {
-        attachProviderSubscription();
+        enterProvider(desired);
       }
-      bootstrapPromise = performBootstrap().finally(() => {
-        bootstrapPromise = null;
+      const generation = bumpBootstrapGeneration();
+      attachProviderSubscription(generation);
+      const run = performBootstrap(generation);
+      let tracked: Promise<void>;
+      tracked = run.finally(() => {
+        if (bootstrapPromise === tracked) bootstrapPromise = null;
       });
-      return bootstrapPromise;
+      bootstrapPromise = tracked;
+      return tracked;
     },
 
     async refreshAll(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const client = getActiveProvider().client;
       const state = get();
       const tokens = {
@@ -837,6 +920,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         client.wechatStatus(),
         client.listSyncRuns(),
       ]);
+      if (!isCurrentBootstrapGeneration(generation) || !isCurrentProviderGeneration(pGen)) return;
       const patch: Partial<AppStoreData> = {};
       let appliedHealth: HealthResponse | null = null;
       const healthFresh = healthR.status === 'fulfilled' && isLatestResourceVersion('health', tokens.health);
@@ -883,24 +967,37 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async refreshTasks(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const token = bumpResourceVersion('tasks');
       const ok = await safeRefresh(
         () => getActiveProvider().client.listTasks({ sort: 'smart' }),
         (value) => {
-          if (!isLatestResourceVersion('tasks', token)) return;
+          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('tasks', token)) return;
           set({ tasks: value.tasks, doneTotal: value.doneTotal ?? null });
         },
+        generation,
       );
-      if (ok && get().providerMode === 'live' && get().connected) set({ connectionError: null });
+      if (
+        ok &&
+        isCurrentProviderGeneration(pGen) &&
+        isCurrentBootstrapGeneration(generation) &&
+        get().providerMode === 'live' &&
+        get().connected
+      ) {
+        set({ connectionError: null });
+      }
     },
 
     async refreshHealth(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const token = bumpResourceVersion('health');
       let applied: HealthResponse | null = null;
       const ok = await safeRefresh(
         () => getActiveProvider().client.health(),
         (value) => {
-          if (!isLatestResourceVersion('health', token)) return;
+          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('health', token)) return;
           applied = value;
           const healthDeferred = value.deferredSessions ?? value.lastRunSessionsDeferred;
           set({
@@ -908,41 +1005,60 @@ export const useAppStore = create<AppStore>()((set, get) => {
             ...(typeof healthDeferred === 'number' ? { deferredSessions: healthDeferred } : {}),
           });
         },
+        generation,
       );
-      if (ok && get().providerMode === 'live') set({ connected: true, connectionError: null });
-      if (applied) reconcileSyncWithHealth(applied);
+      if (
+        ok &&
+        isCurrentProviderGeneration(pGen) &&
+        isCurrentBootstrapGeneration(generation) &&
+        get().providerMode === 'live'
+      ) {
+        set({ connected: true, connectionError: null });
+      }
+      if (applied && isCurrentProviderGeneration(pGen) && isCurrentBootstrapGeneration(generation)) {
+        reconcileSyncWithHealth(applied);
+      }
     },
 
     async refreshConfig(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const token = bumpResourceVersion('config');
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
         (value) => {
-          if (!isLatestResourceVersion('config', token)) return;
+          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('config', token)) return;
           set({ config: value });
         },
+        generation,
       );
     },
 
     async refreshWechat(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const token = bumpResourceVersion('wechat');
       await safeRefresh(
         () => getActiveProvider().client.wechatStatus(),
         (value) => {
-          if (!isLatestResourceVersion('wechat', token)) return;
+          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('wechat', token)) return;
           set({ wechat: value });
         },
+        generation,
       );
     },
 
     async refreshSyncRuns(): Promise<void> {
+      const pGen = providerGen;
+      const generation = bootstrapGen;
       const token = bumpResourceVersion('runs');
       await safeRefresh(
         () => getActiveProvider().client.listSyncRuns(),
         (value) => {
-          if (!isLatestResourceVersion('runs', token)) return;
+          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('runs', token)) return;
           set({ syncRuns: value });
         },
+        generation,
       );
     },
 
@@ -1052,8 +1168,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const desired: ApiMode = enabled ? 'mock' : 'live';
       if (get().providerMode === desired) return;
       persistPreviewPreference(desired);
-      await enterProvider(desired);
+      // enterProvider bumps providerGen/bootstrapGen and resets transient busy
+      // states (hostStatus/loading/sessionsLoading) synchronously before any
+      // await, so a synchronous resetAppStore() cannot be raced by stale UI work.
+      const pGen = enterProvider(desired);
+      if (!isCurrentProviderGeneration(pGen)) return;
       get().pushToast('info', enabled ? '已切换到离线预览模式（Mock 数据）' : '已切换到实时核心');
+      if (!isCurrentProviderGeneration(pGen)) return;
       await get().bootstrap(true);
     },
 
@@ -1112,6 +1233,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         return false;
       }
       if (get().creatingTask) return false;
+      const pGen = providerGen;
       set({ creatingTask: true });
       try {
         const created = await getActiveProvider().client.createTask({
@@ -1120,6 +1242,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           priority: input.priority,
           deadline_raw: input.deadlineRaw?.trim() ? input.deadlineRaw.trim() : undefined,
         });
+        if (!isCurrentProviderGeneration(pGen)) return false;
         bumpResourceVersion('tasks');
         set((state) => ({
           tasks: [created, ...state.tasks.filter((task) => task.id !== created.id)],
@@ -1128,6 +1251,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('success', '已添加待办');
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set({ creatingTask: false });
         get().pushToast('error', `添加失败：${parsed.message}`);
@@ -1137,6 +1261,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async updateTask(id, patch): Promise<boolean> {
       if (get().updatingIds[id]) return false;
+      const pGen = providerGen;
       const previous = get().tasks.find((task) => task.id === id) ?? null;
       const keys = Object.keys(patch);
       const statusOnly = keys.length === 1 && patch.status !== undefined;
@@ -1144,6 +1269,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         const updated = await getActiveProvider().client.updateTask(id, patch);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         let doneDelta = 0;
         if (previous?.status === 'todo' && updated.status === 'done') doneDelta = 1;
         else if (previous?.status === 'done' && updated.status === 'todo') doneDelta = -1;
@@ -1172,6 +1298,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set((state) => ({ updatingIds: { ...state.updatingIds, [id]: false } }));
         get().pushToast('error', `更新失败：${parsed.message}`);
@@ -1196,10 +1323,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async deleteTask(id): Promise<boolean> {
       if (get().updatingIds[id]) return false;
+      const pGen = providerGen;
       const previous = get().tasks.find((task) => task.id === id) ?? null;
       set((state) => ({ updatingIds: { ...state.updatingIds, [id]: true } }));
       try {
         await getActiveProvider().client.deleteTask(id);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const doneDelta = previous?.status === 'done' ? -1 : 0;
         bumpResourceVersion('tasks');
         set((state) => {
@@ -1217,6 +1346,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('info', '已删除待办');
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set((state) => ({ updatingIds: { ...state.updatingIds, [id]: false } }));
         get().pushToast('error', `删除失败：${parsed.message}`);
@@ -1232,9 +1362,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('info', '没有已完成的待办');
         return 0;
       }
+      const pGen = providerGen;
       set({ clearingDone: true });
       try {
         const result = await getActiveProvider().client.clearDone();
+        if (!isCurrentProviderGeneration(pGen)) return 0;
         const cleared = Math.max(0, Math.round(result.cleared));
         if (cleared > 0) {
           bumpResourceVersion('tasks');
@@ -1250,6 +1382,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         return cleared;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return 0;
         const parsed = parseCoreError(error);
         set({ clearingDone: false });
         get().pushToast('error', `清除失败：${parsed.message}`);
@@ -1270,6 +1403,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         return false;
       }
       if (get().bulkBusy) return false;
+      const pGen = providerGen;
       const current = get().tasks;
       const selected = uniqueIds
         .map((id) => current.find((task) => task.id === id))
@@ -1278,6 +1412,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       set({ bulkBusy: true });
       try {
         const result = await getActiveProvider().client.bulkTasks(uniqueIds, action);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         // Respect the server's exact affected count; never substitute the requested count.
         const affected = Math.max(0, Math.round(result.affected));
         const hasAffectedIds = Array.isArray(result.affectedIds);
@@ -1333,6 +1468,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         await get().refreshTasks();
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         set({ bulkBusy: false });
         get().pushToast('error', `批量操作失败：${parseCoreError(error).message}`);
         return false;
@@ -1340,6 +1476,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async dismissTaskAsNoise(id, options = {}): Promise<boolean> {
+      const pGen = providerGen;
       const task = get().tasks.find((item) => item.id === id) ?? null;
       const muteChat = options.muteChat === true;
       const noiseKeyword = options.noiseKeyword?.trim() ?? '';
@@ -1348,6 +1485,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           mute_chat: muteChat,
           noise_keyword: noiseKeyword || undefined,
         });
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const doneDelta = task?.status === 'done' ? -1 : 0;
         bumpResourceVersion('tasks');
         set((state) => ({
@@ -1365,6 +1503,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         if (result.mutedChat || result.addedKeyword || (muteChat && task?.chatName) || noiseKeyword) {
           await get().refreshConfig();
+          if (!isCurrentProviderGeneration(pGen)) return false;
         }
         const extras: string[] = [];
         if (mutedChat) extras.push(`已屏蔽会话「${mutedChat}」`);
@@ -1372,15 +1511,19 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('info', `已标记为非待办${extras.length > 0 ? ` · ${extras.join(' · ')}` : ''}`);
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         get().pushToast('error', `标记非待办失败：${parseCoreError(error).message}`);
         return false;
       }
     },
 
     async copyDailyDigest(): Promise<boolean> {
+      const pGen = providerGen;
       try {
         const digest = await getActiveProvider().client.getDailyDigest();
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const copied = await copyTextToClipboard(digest.markdown);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         if (!copied) {
           get().pushToast('warn', '已生成全部待办简报，但系统剪贴板不可用');
           return false;
@@ -1388,6 +1531,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('success', formatDailyDigestToast(digest.counts));
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         get().pushToast('error', `复制简报失败：${parseCoreError(error).message}`);
         return false;
       }
@@ -1401,6 +1545,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().clearUndo();
         return false;
       }
+      const pGen = providerGen;
       const opId = entry.opId;
       const isCurrentEntry = (): boolean => get().undoEntry?.opId === opId;
       set({ undoing: true });
@@ -1409,6 +1554,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         if (entry.kind === 'patch') {
           const beforeStatus = get().tasks.find((task) => task.id === entry.taskId)?.status;
           const updated = await client.updateTask(entry.taskId, entry.patch);
+          if (!isCurrentProviderGeneration(pGen)) return false;
           let doneDelta = 0;
           if (beforeStatus === 'todo' && updated.status === 'done') doneDelta = 1;
           else if (beforeStatus === 'done' && updated.status === 'todo') doneDelta = -1;
@@ -1422,6 +1568,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           const doneIds = entry.previous.filter((item) => item.status === 'done').map((item) => item.id);
           if (todoIds.length > 0) {
             await client.bulkTasks(todoIds, 'todo');
+            if (!isCurrentProviderGeneration(pGen)) return false;
             bumpResourceVersion('tasks');
             const todoIdSet = new Set(todoIds);
             set((state) => {
@@ -1448,6 +1595,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           }
           if (doneIds.length > 0) {
             await client.bulkTasks(doneIds, 'done');
+            if (!isCurrentProviderGeneration(pGen)) return false;
             bumpResourceVersion('tasks');
             const doneIdSet = new Set(doneIds);
             set((state) => {
@@ -1468,13 +1616,16 @@ export const useAppStore = create<AppStore>()((set, get) => {
             });
           }
           await get().refreshTasks();
+          if (!isCurrentProviderGeneration(pGen)) return false;
         } else if (entry.kind === 'restore') {
           const restored: Task[] = [];
           for (let index = 0; index < entry.snapshots.length; index += 1) {
             try {
               const task = await client.restoreTask(entry.snapshots[index]!);
+              if (!isCurrentProviderGeneration(pGen)) return false;
               restored.push(task);
             } catch (error) {
+              if (!isCurrentProviderGeneration(pGen)) return false;
               if (restored.length > 0) {
                 // Merge the tasks already restored and shrink the pending
                 // entry so retrying Undo never duplicates them.
@@ -1491,6 +1642,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
               throw error;
             }
           }
+          if (!isCurrentProviderGeneration(pGen)) return false;
           bumpResourceVersion('tasks');
           const doneDelta = restored.filter((task) => task.status === 'done').length;
           set((state) => {
@@ -1502,6 +1654,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             };
           });
         }
+        if (!isCurrentProviderGeneration(pGen)) return false;
         if (isCurrentEntry()) {
           clearUndoTimer();
           set({ undoEntry: null, undoing: false });
@@ -1513,6 +1666,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('info', '已撤销上一步操作');
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         set({ undoing: false });
         get().pushToast('error', `撤销失败：${parseCoreError(error).message}`);
         return false;
@@ -1529,6 +1683,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('info', '已有同步任务进行中，请稍候');
         return false;
       }
+      const pGen = providerGen;
       const initialMessage = mode === 'rescan' ? `正在补扫最近 ${lookbackHours ?? 3} 小时的消息…` : '正在启动增量同步…';
       set({
         syncing: true,
@@ -1537,6 +1692,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       try {
         const request = mode === 'rescan' ? { mode, lookback_hours: lookbackHours ?? 3 } : { mode };
         const started = await getActiveProvider().client.startSync(request);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         set((state) => ({
           syncProgress: state.syncProgress
             ? { ...state.syncProgress, runId: started.runId, message: '同步任务已启动，正在读取本地数据库…', percent: 10 }
@@ -1545,6 +1701,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         if (get().providerMode === 'live') scheduleSyncPolling(started.runId);
         return true;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set({ syncing: false, syncProgress: null });
         get().pushToast('error', `同步失败：${parsed.message}`);
@@ -1554,9 +1711,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async decryptWechat(force = false): Promise<boolean> {
       if (get().wechatBusy) return false;
+      const pGen = providerGen;
       set({ wechatBusy: true });
       try {
         const result = await getActiveProvider().client.decryptWechat(force);
+        if (!isCurrentProviderGeneration(pGen)) return false;
         set({ wechatBusy: false });
         const parts = [`已解密 ${result.decrypted} 个数据库`];
         if (result.skipped > 0) parts.push(`跳过 ${result.skipped} 个未变化`);
@@ -1565,6 +1724,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         await Promise.all([get().refreshWechat(), get().refreshHealth()]);
         return result.failed === 0;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set({ wechatBusy: false });
         get().pushToast('error', `解密失败：${parsed.message}`);
@@ -1574,9 +1734,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async importLegacyKeys(): Promise<boolean> {
       if (get().wechatBusy) return false;
+      const pGen = providerGen;
       set({ wechatBusy: true });
       try {
         const result = await getActiveProvider().client.importLegacyKeys();
+        if (!isCurrentProviderGeneration(pGen)) return false;
         set({ wechatBusy: false });
         get().pushToast(
           result.imported > 0 ? 'success' : 'info',
@@ -1585,6 +1747,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         await Promise.all([get().refreshWechat(), get().refreshHealth()]);
         return result.imported >= 0;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return false;
         const parsed = parseCoreError(error);
         set({ wechatBusy: false });
         get().pushToast('error', `导入旧版密钥失败：${parsed.message}`);
@@ -1593,12 +1756,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async addWechatKey(keyHex, wxid): Promise<{ ok: boolean; message: string }> {
+      const pGen = providerGen;
       try {
         const result = await getActiveProvider().client.addWechatKey(keyHex, wxid);
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         get().pushToast(result.ok ? 'success' : 'error', result.message ?? (result.ok ? '密钥已保存' : '密钥校验失败'));
         await Promise.all([get().refreshWechat(), get().refreshHealth()]);
         return { ok: result.ok, message: result.message ?? '' };
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         const parsed = parseCoreError(error);
         get().pushToast('error', `保存密钥失败：${parsed.message}`);
         return { ok: false, message: parsed.message };
@@ -1606,8 +1772,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async setWechatImageKey(aesKey, wxid): Promise<{ ok: boolean; message: string }> {
+      const pGen = providerGen;
       try {
         const result = await getActiveProvider().client.setWechatImageKey(aesKey, wxid);
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         const masked = result.imageKeyMasked ? ` · ${result.imageKeyMasked}` : '';
         const message = result.ok
           ? result.verified
@@ -1618,6 +1786,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         await Promise.all([get().refreshWechat(), get().refreshHealth()]);
         return { ok: result.ok, message };
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         const parsed = parseCoreError(error);
         get().pushToast('error', `保存图片密钥失败：${parsed.message}`);
         return { ok: false, message: parsed.message };
@@ -1625,8 +1794,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async autoDeriveWechatImageKey(wxid): Promise<{ ok: boolean; message: string }> {
+      const pGen = providerGen;
       try {
         const result = await getActiveProvider().client.autoDeriveWechatImageKey(wxid);
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         const masked = result.imageKeyMasked ? ` · ${result.imageKeyMasked}` : '';
         const message = result.ok
           ? `已离线自动识别并保存 V2 图片密钥${masked}${result.sampleCount > 0 ? `（通过 ${result.sampleCount} 个样本校验）` : ''}`
@@ -1635,6 +1806,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         await Promise.all([get().refreshWechat(), get().refreshHealth()]);
         return { ok: result.ok, message };
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return { ok: false, message: '' };
         const parsed = parseCoreError(error);
         get().pushToast('error', `自动识别图片密钥失败：${parsed.message}`);
         return { ok: false, message: parsed.message };
@@ -1642,14 +1814,17 @@ export const useAppStore = create<AppStore>()((set, get) => {
     },
 
     async saveConfig(update): Promise<CoreConfig | null> {
+      const pGen = providerGen;
       set({ savingConfig: true });
       try {
         const saved = await getActiveProvider().client.updateConfig(update);
+        if (!isCurrentProviderGeneration(pGen)) return null;
         bumpResourceVersion('config');
         set({ config: saved, savingConfig: false });
         get().pushToast('success', '配置已保存');
         return saved;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return null;
         const parsed = parseCoreError(error);
         set({ savingConfig: false });
         get().pushToast('error', `保存配置失败：${parsed.message}`);
@@ -1659,12 +1834,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async syncReminders(options = {}): Promise<RemindersSyncResult | false | null> {
       if (get().syncingReminders) return null;
+      const pGen = providerGen;
       set({ syncingReminders: true });
       try {
         const result = await getActiveProvider().client.syncReminders({
           force: options.force,
           listName: options.listName?.trim() || undefined,
         });
+        if (!isCurrentProviderGeneration(pGen)) return null;
         set({ syncingReminders: false });
         if (!result.ok) {
           const detail =
@@ -1688,6 +1865,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         get().pushToast('success', summary);
         return result;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return null;
         const parsed = parseCoreError(error);
         set({ syncingReminders: false });
         get().pushToast('error', `同步 Apple 提醒事项失败：${parsed.message}`);
@@ -1697,9 +1875,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async testLlm(): Promise<LlmTestResult | null> {
       if (get().testingLlm) return null;
+      const pGen = providerGen;
       set({ testingLlm: true, llmTest: null });
       try {
         const result = await getActiveProvider().client.testLlm();
+        if (!isCurrentProviderGeneration(pGen)) return null;
         set({ testingLlm: false, llmTest: result });
         if (result.ok) {
           get().pushToast('success', result.message ?? 'AI 引擎连接正常');
@@ -1708,6 +1888,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         return result;
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen)) return null;
         const parsed = parseCoreError(error);
         const failure: LlmTestResult = { ok: false, latencyMs: null, model: null, message: null, error: parsed.message };
         set({ testingLlm: false, llmTest: failure });
@@ -1718,15 +1899,21 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async refreshWechatSessions(params = {}): Promise<void> {
       if (get().sessionsLoading) return;
+      const pGen = providerGen;
+      const sGen = ++sessionsReqGen;
       set({ sessionsLoading: true, sessionsError: null });
       try {
         const result = await getActiveProvider().client.listWechatSessions({ limit: 80, ...params });
+        // Only the current provider + newest session request may settle state.
+        // Same-provider bootstrap retries bump bootstrapGen, never providerGen.
+        if (!isCurrentProviderGeneration(pGen) || sGen !== sessionsReqGen) return;
         set({
           wechatSessions: result.sessions,
           sessionsAvailable: result.available,
           sessionsLoading: false,
         });
       } catch (error) {
+        if (!isCurrentProviderGeneration(pGen) || sGen !== sessionsReqGen) return;
         const parsed = parseCoreError(error);
         set({ sessionsLoading: false, sessionsError: parsed.message });
       }
@@ -1754,11 +1941,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async sendTestNotification(): Promise<boolean> {
       if (get().sendingTestNotification) return false;
+      const pGen = providerGen;
       set({ sendingTestNotification: true });
       const ok = await notifyDesktop(
         '待办小蓝 · 系统通知测试',
         '系统通知已开启：发现高优 / 临期微信待办时会在这里提醒你。',
       );
+      if (!isCurrentProviderGeneration(pGen)) return false;
       set({ sendingTestNotification: false });
       if (ok) get().pushToast('success', '已发送测试系统通知');
       else get().pushToast('info', '当前环境无法发送系统通知（仅 macOS 桌面端可用）');
@@ -1877,8 +2066,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
     pollingRunId = runId;
     const startedAt = Date.now();
     const poll = async (): Promise<void> => {
+      const pGen = providerGen;
       const state = get();
-      if (!state.syncing) {
+      if (!state.syncing || !isCurrentProviderGeneration(pGen)) {
         stopPolling();
         return;
       }
@@ -1891,6 +2081,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       }
       try {
         const runs = await getActiveProvider().client.listSyncRuns();
+        if (!isCurrentProviderGeneration(pGen) || pollingRunId !== runId) return;
         const run = (runId ? runs.find((item) => item.id === runId) : undefined) ?? runs[0];
         const runStatus = run?.status.trim().toLowerCase() ?? '';
         if (run && (runStatus === 'completed' || runStatus === 'failed' || runStatus === 'error')) {
@@ -1916,7 +2107,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       } catch {
         // transient errors — keep polling until timeout
       }
-      if (pollingRunId !== runId) return;
+      if (!isCurrentProviderGeneration(pGen) || pollingRunId !== runId) return;
       pollTimer = setTimeout(() => {
         void poll();
       }, 1500);
@@ -1929,13 +2120,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
 /** Clear transient runtime state (tests / preview toggle). */
 export function resetAppStore(): void {
+  bumpProviderGeneration();
+  bumpBootstrapGeneration();
   stopPolling();
   stopEventSubscription();
   clearUndoTimer();
   bumpAllResourceVersions();
   completedRunIds.clear();
   setActiveProvider(null);
-  bootstrapPromise = null;
   toastSeq = 0;
   undoSeq = 0;
   alertedTaskIds.clear();

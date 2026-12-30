@@ -54,14 +54,8 @@ impl std::fmt::Display for UdsError {
 
 impl std::error::Error for UdsError {}
 
-/// `$WX_TODO_HOME` or `~/Library/Application Support/wx-todo-studio`.
-pub fn app_home_dir() -> PathBuf {
-    if let Ok(home) = std::env::var("WX_TODO_HOME") {
-        let trimmed = home.trim();
-        if !trimmed.is_empty() {
-            return PathBuf::from(trimmed);
-        }
-    }
+/// `~/Library/Application Support/wx-todo-studio` (ignores `WX_TODO_HOME`).
+pub fn default_app_home_dir() -> PathBuf {
     let base = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
@@ -70,8 +64,73 @@ pub fn app_home_dir() -> PathBuf {
         .join("wx-todo-studio")
 }
 
+/// `$WX_TODO_HOME` or `~/Library/Application Support/wx-todo-studio`.
+pub fn app_home_dir() -> PathBuf {
+    if let Ok(home) = std::env::var("WX_TODO_HOME") {
+        let trimmed = home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_app_home_dir()
+}
+
 pub fn socket_path() -> PathBuf {
     app_home_dir().join("core.sock")
+}
+
+/// Outcome of resolving the `--socket` pin for `wx-todo-mcp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpSocketArg {
+    /// Standard install: no `--socket` argument is needed.
+    Default,
+    /// Non-default home or inherited socket env: pin the GUI's absolute socket.
+    Pinned(String),
+    /// A non-default override is present but the GUI socket path cannot be
+    /// represented safely; callers must keep MCP setup disabled (never collapse
+    /// to `Default`, which would emit an unpinned config).
+    Invalid,
+}
+
+/// Extra `--socket <path>` argument needed for `wx-todo-mcp` to reach the same
+/// socket as the GUI. Returns `Default` only for the standard install, and
+/// pins the GUI's absolute socket when `WX_TODO_HOME` points elsewhere or an
+/// inherited `WX_TODO_SOCKET` could otherwise hijack the child process.
+/// Invalid pins are reported explicitly instead of silently falling back.
+pub fn mcp_socket_arg() -> McpSocketArg {
+    let default_home = default_app_home_dir();
+    let home_overridden = match std::env::var_os("WX_TODO_HOME") {
+        None => false,
+        Some(raw) => match raw.to_str() {
+            Some(value) => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    false
+                } else {
+                    match (
+                        crate::sidecar::to_stable_utf8_abs(Path::new(trimmed)),
+                        crate::sidecar::to_stable_utf8_abs(&default_home),
+                    ) {
+                        (Some(explicit), Some(default)) => explicit != default,
+                        // An explicit home that cannot be normalized is still
+                        // a non-default override (never Default).
+                        (None, _) | (Some(_), None) => true,
+                    }
+                }
+            }
+            // Non-UTF-8 home is ignored by app_home_dir (default fallback),
+            // but is still a non-default env override worth pinning against.
+            None => true,
+        },
+    };
+    let socket_env_present = std::env::var_os("WX_TODO_SOCKET").is_some_and(|raw| !raw.is_empty());
+    if !home_overridden && !socket_env_present {
+        return McpSocketArg::Default;
+    }
+    match crate::sidecar::to_stable_utf8_abs(&socket_path()) {
+        Some(path) => McpSocketArg::Pinned(path),
+        None => McpSocketArg::Invalid,
+    }
 }
 
 /// Longer timeout for endpoints that decrypt DBs, sync/derive keys, call LLMs
@@ -255,9 +314,123 @@ pub async fn request(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Mutex};
+    use std::ffi::{OsStr, OsString};
+    use std::sync::{Arc, Mutex, MutexGuard};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::UnixListener;
+
+    fn lock_socket_env() -> MutexGuard<'static, ()> {
+        crate::sidecar::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    struct SocketEnvGuard {
+        name: &'static str,
+        previous: Option<OsString>,
+    }
+
+    impl SocketEnvGuard {
+        fn set(name: &'static str, value: Option<impl AsRef<OsStr>>) -> Self {
+            let previous = std::env::var_os(name);
+            match value {
+                Some(value) => std::env::set_var(name, value),
+                None => std::env::remove_var(name),
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for SocketEnvGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => std::env::set_var(self.name, value),
+                None => std::env::remove_var(self.name),
+            }
+        }
+    }
+
+    #[test]
+    fn mcp_socket_arg_is_default_for_standard_install() {
+        let _lock = lock_socket_env();
+        let _home = SocketEnvGuard::set("WX_TODO_HOME", None::<&str>);
+        let _socket = SocketEnvGuard::set("WX_TODO_SOCKET", None::<&str>);
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Default);
+
+        // Setting WX_TODO_HOME to the default location (even with `.`/`..`)
+        // still needs no socket pin.
+        let default_text = default_app_home_dir().to_string_lossy().into_owned();
+        let _home_explicit = SocketEnvGuard::set("WX_TODO_HOME", Some(default_text.clone()));
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Default);
+        let _home_clean = SocketEnvGuard::set(
+            "WX_TODO_HOME",
+            Some(format!("{default_text}/./sub/..")),
+        );
+        let _socket_empty = SocketEnvGuard::set("WX_TODO_SOCKET", Some(""));
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Default);
+    }
+
+    #[test]
+    fn mcp_socket_arg_pins_non_default_home_absolutely() {
+        let _lock = lock_socket_env();
+        let _socket = SocketEnvGuard::set("WX_TODO_SOCKET", None::<&str>);
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("custom home");
+        let _home = SocketEnvGuard::set("WX_TODO_HOME", Some(&home));
+        let expected = format!("{}/core.sock", home.to_str().unwrap());
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Pinned(expected));
+
+        // Relative WX_TODO_HOME is resolved against the current directory and
+        // lexically cleaned.
+        let _relative = SocketEnvGuard::set(
+            "WX_TODO_HOME",
+            Some("./wx-todo-relative-home/./nested/.."),
+        );
+        let cwd = std::env::current_dir().unwrap();
+        let expected_rel = cwd.join("wx-todo-relative-home").join("core.sock");
+        assert_eq!(
+            mcp_socket_arg(),
+            McpSocketArg::Pinned(expected_rel.to_str().unwrap().to_string()),
+            "relative home must be converted to a clean absolute socket path"
+        );
+    }
+
+    #[test]
+    fn mcp_socket_arg_is_invalid_for_unrepresentable_non_default_home() {
+        let _lock = lock_socket_env();
+        let _socket = SocketEnvGuard::set("WX_TODO_SOCKET", None::<&str>);
+        let _home = SocketEnvGuard::set("WX_TODO_HOME", Some("/tmp/wechime\u{2028}bad-home"));
+        assert_eq!(
+            mcp_socket_arg(),
+            McpSocketArg::Invalid,
+            "line-separator home must report Invalid instead of Default"
+        );
+
+        let _ctrl_home = SocketEnvGuard::set("WX_TODO_HOME", Some("/tmp/wechime\nbad-home"));
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Invalid);
+    }
+
+    #[test]
+    fn mcp_socket_arg_pins_gui_socket_when_wx_todo_socket_is_inherited() {
+        let _lock = lock_socket_env();
+        let _home = SocketEnvGuard::set("WX_TODO_HOME", None::<&str>);
+        let _socket = SocketEnvGuard::set("WX_TODO_SOCKET", Some("/tmp/hijacked.sock"));
+        let expected = crate::sidecar::to_stable_utf8_abs(&default_app_home_dir().join("core.sock"))
+            .expect("default socket must be UTF-8");
+        let arg = mcp_socket_arg();
+        assert_eq!(arg, McpSocketArg::Pinned(expected));
+        if let McpSocketArg::Pinned(path) = arg {
+            assert!(!path.contains("hijacked"));
+        }
+
+        // A non-default home also ignores the inherited WX_TODO_SOCKET and
+        // pins the GUI's own home socket.
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let _home_override = SocketEnvGuard::set("WX_TODO_HOME", Some(&home));
+        let expected_home = format!("{}/core.sock", home.to_str().unwrap());
+        assert_eq!(mcp_socket_arg(), McpSocketArg::Pinned(expected_home));
+    }
 
     fn temp_socket() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().expect("tempdir");

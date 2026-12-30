@@ -20,7 +20,7 @@
   "bundle": {
     "active": true,
     "targets": ["app", "dmg"],
-    "externalBin": ["binaries/core-daemon"],
+    "externalBin": ["binaries/core-daemon", "binaries/wx-todo-mcp"],
     "category": "Productivity",
     "shortDescription": "本地只读微信待办工作台",
     "longDescription": "WeChime — 只读同步微信本地数据库并由 AI 提取待办的 macOS 桌面工作台（Retro QQ 2007 主题，三窗同步）。",

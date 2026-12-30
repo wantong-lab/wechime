@@ -2275,6 +2275,85 @@
   font-weight: 600;
 }
 
+/* AI client MCP setup card */
+.qq-mcp-meta dd {
+  min-width: 0;
+  overflow: hidden;
+}
+
+.qq-mcp-meta code {
+  font-family: var(--qq-font-mono);
+  letter-spacing: 0.2px;
+}
+
+.qq-mcp-path {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.qq-mcp-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.qq-mcp-details {
+  margin-top: 0;
+}
+
+.qq-mcp-details > summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  font-size: 12px;
+  font-weight: 600;
+  color: #1b4d87;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+}
+
+.qq-mcp-details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.qq-mcp-details > summary::before {
+  content: "▸";
+  font-size: 10px;
+  color: #5a7ca1;
+}
+
+.qq-mcp-details[open] > summary::before {
+  content: "▾";
+}
+
+.qq-mcp-preview {
+  margin: 8px 0 0;
+  padding: 10px 12px;
+  min-width: 0;
+  max-width: 100%;
+  max-height: 220px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--qq-font-mono);
+  font-size: 11.5px;
+  line-height: 1.5;
+  border-radius: 5px;
+  border: 1px solid #c3dbf3;
+  background: #f7fbff;
+  color: #17365f;
+}
+
+.qq-mcp-preview code {
+  font-family: inherit;
+}
+
 .qq-mono {
   font-family: var(--qq-font-mono);
   letter-spacing: 0.2px;

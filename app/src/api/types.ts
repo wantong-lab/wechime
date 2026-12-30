@@ -510,6 +510,9 @@ export interface CoreHostStatus {
   appVersion: string;
   coreVersion: string | null;
   home: string | null;
+  mcpBinaryPath?: string | null;
+  mcpBinaryAvailable?: boolean;
+  mcpSocketArg?: string | null;
 }
 
 export type CoreEventType =

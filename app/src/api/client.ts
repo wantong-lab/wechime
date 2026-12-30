@@ -128,6 +128,7 @@ export function isTauriRuntime(): boolean {
 
 export interface CoreClient {
   readonly kind: 'live' | 'mock';
+  coreStatus(): Promise<CoreHostStatus>;
   health(): Promise<HealthResponse>;
   listTasks(params?: { sort?: SortMode; status?: string; priority?: string; platform?: string; q?: string }): Promise<TaskListResponse>;
   createTask(input: CreateTaskInput): Promise<Task>;

@@ -19,6 +19,13 @@ import {
 } from '../../utils/sessions';
 import { useClock } from '../common/useClock';
 import { TagInput } from '../common/TagInput';
+import { copyTextToClipboard } from '../../utils/clipboard';
+import {
+  buildMcpJsonConfig,
+  buildMcpSetupPrompt,
+  isSafeMcpPath,
+  MCP_SERVER_NAME,
+} from '../../utils/mcpPrompt';
 
 const SETTINGS_SECTIONS: Array<{ id: SettingsSection; label: string; icon: GlyphName }> = [
   { id: 'wechat', label: '微信数据', icon: 'database' },
@@ -195,6 +202,25 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   const [imageKeyError, setImageKeyError] = useState<string | null>(null);
   const [imageKeyMessage, setImageKeyMessage] = useState<string | null>(null);
   const [imageKeySaving, setImageKeySaving] = useState(false);
+  const [copiedMcpPrompt, setCopiedMcpPrompt] = useState(false);
+  const [copiedMcpJson, setCopiedMcpJson] = useState(false);
+  const mcpCopyTimersRef = useRef<{
+    prompt: ReturnType<typeof setTimeout> | null;
+    json: ReturnType<typeof setTimeout> | null;
+  }>({ prompt: null, json: null });
+  const mcpMountedRef = useRef(true);
+
+  useEffect(() => {
+    mcpMountedRef.current = true;
+    const timers = mcpCopyTimersRef.current;
+    return () => {
+      mcpMountedRef.current = false;
+      if (timers.prompt) clearTimeout(timers.prompt);
+      if (timers.json) clearTimeout(timers.json);
+      timers.prompt = null;
+      timers.json = null;
+    };
+  }, []);
 
   const hydratedRef = useRef(false);
   const dirtyRef = useRef(false);
@@ -504,6 +530,63 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   const handleSyncReminders = async (): Promise<void> => {
     const listName = remindersListName.trim().slice(0, 64) || config?.remindersListName || DEFAULT_REMINDERS_LIST_NAME;
     await syncReminders({ force: true, listName });
+  };
+
+  const mcpBinaryPath =
+    hostStatus?.mcpBinaryPath && isSafeMcpPath(hostStatus.mcpBinaryPath) ? hostStatus.mcpBinaryPath : null;
+  const mcpSocketArg =
+    hostStatus?.mcpSocketArg && isSafeMcpPath(hostStatus.mcpSocketArg) ? hostStatus.mcpSocketArg : null;
+  const mcpReady =
+    Boolean(mcpBinaryPath) && (providerMode === 'mock' || Boolean(hostStatus?.mcpBinaryAvailable));
+  const mcpPrompt = useMemo(() => {
+    if (!mcpReady || !mcpBinaryPath) return '';
+    try {
+      return buildMcpSetupPrompt(mcpBinaryPath, mcpSocketArg);
+    } catch {
+      return '';
+    }
+  }, [mcpReady, mcpBinaryPath, mcpSocketArg]);
+
+  const flashMcpCopied = (key: 'prompt' | 'json', setter: (value: boolean) => void): void => {
+    setter(true);
+    const timers = mcpCopyTimersRef.current;
+    const existing = timers[key];
+    if (existing) clearTimeout(existing);
+    timers[key] = setTimeout(() => {
+      timers[key] = null;
+      setter(false);
+    }, 2000);
+  };
+
+  const handleCopyMcpPrompt = async (): Promise<void> => {
+    if (!mcpReady || !mcpPrompt) return;
+    const copied = await copyTextToClipboard(mcpPrompt);
+    if (!mcpMountedRef.current) return;
+    if (copied) {
+      flashMcpCopied('prompt', setCopiedMcpPrompt);
+      pushToast('success', '已复制 AI 配置提示词，发送给你的 AI 即可配置');
+    } else {
+      pushToast('error', '复制失败，请检查剪贴板权限后重试');
+    }
+  };
+
+  const handleCopyMcpJson = async (): Promise<void> => {
+    if (!mcpReady || !mcpBinaryPath) return;
+    let payload = '';
+    try {
+      payload = buildMcpJsonConfig(mcpBinaryPath, mcpSocketArg);
+    } catch {
+      pushToast('error', '程序路径无效，无法生成配置');
+      return;
+    }
+    const copied = await copyTextToClipboard(payload);
+    if (!mcpMountedRef.current) return;
+    if (copied) {
+      flashMcpCopied('json', setCopiedMcpJson);
+      pushToast('success', '已复制 MCP JSON 配置');
+    } else {
+      pushToast('error', '复制失败，请检查剪贴板权限后重试');
+    }
   };
 
   const handleReset = (): void => {
@@ -1536,6 +1619,7 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
 
         {/* 5. Runtime / preview switch */}
         {settingsSection === 'system' ? (
+        <>
         <section className="qq-card qq-card--subtle">
           <header className="qq-card__head">
             <div className="qq-card__title-group">
@@ -1589,6 +1673,67 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
             {health?.version ? <p className="qq-form-hint">核心版本：{health.version}</p> : null}
           </div>
         </section>
+
+        {/* 6. AI client MCP setup prompt */}
+        <section className="qq-card qq-card--subtle" data-testid="mcp-setup-card">
+          <header className="qq-card__head">
+            <div className="qq-card__title-group">
+              <span className="qq-card__icon">
+                <Glyph name="sparkle" size={17} />
+              </span>
+              <h2 className="qq-card__title">AI 工具接入（MCP）</h2>
+            </div>
+            <span className={`qq-pill-tag${mcpReady ? ' qq-pill-tag--ok' : ' qq-pill-tag--warn'}`}>
+              {mcpReady ? '已就绪' : '未检测到程序'}
+            </span>
+          </header>
+          <div className="qq-card__body">
+            <dl className="qq-info-grid qq-info-grid--wide qq-mcp-meta">
+              <div>
+                <dt>服务名称</dt>
+                <dd>
+                  <code>{MCP_SERVER_NAME}</code>
+                </dd>
+              </div>
+              <div>
+                <dt>程序路径</dt>
+                <dd>
+                  <code className="qq-mcp-path" title={mcpBinaryPath ?? ''}>
+                    {mcpBinaryPath ?? '未检测到 wx-todo-mcp'}
+                  </code>
+                </dd>
+              </div>
+            </dl>
+            <div className="qq-mcp-actions">
+              <button
+                type="button"
+                className="qq-btn qq-btn--primary"
+                disabled={!mcpReady}
+                onClick={() => void handleCopyMcpPrompt()}
+              >
+                <Glyph name="sparkle" size={13} />
+                <span>{copiedMcpPrompt ? '已复制提示词' : '复制 AI 配置提示词'}</span>
+              </button>
+              <button
+                type="button"
+                className="qq-btn"
+                disabled={!mcpReady}
+                onClick={() => void handleCopyMcpJson()}
+              >
+                <span>{copiedMcpJson ? '已复制 JSON' : '复制 JSON 配置'}</span>
+              </button>
+            </div>
+            {mcpReady ? (
+              <details className="qq-key-details qq-mcp-details">
+                <summary>查看提示词内容</summary>
+                <pre className="qq-mcp-preview">
+                  <code>{mcpPrompt}</code>
+                </pre>
+              </details>
+            ) : null}
+          </div>
+        </section>
+        </>
         ) : null}
       </div>
 

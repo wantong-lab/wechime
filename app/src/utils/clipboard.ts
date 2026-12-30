@@ -17,10 +17,13 @@ export async function copyTextToClipboard(text: string): Promise<boolean> {
     textarea.style.top = '-1000px';
     textarea.style.opacity = '0';
     document.body.appendChild(textarea);
-    textarea.select();
-    const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
-    document.body.removeChild(textarea);
-    return Boolean(ok);
+    try {
+      textarea.select();
+      const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+      return Boolean(ok);
+    } finally {
+      textarea.remove();
+    }
   } catch {
     return false;
   }

@@ -509,6 +509,66 @@ describe('other normalizers', () => {
     ).toMatchObject({ socketReachable: false, sidecarState: 'missing', home: '/tmp/home' });
   });
 
+  it('normalizes MCP host status fields and enforces the availability invariant', () => {
+    const binary = '/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp';
+    expect(
+      normalizeHostStatus({
+        mcp_binary_path: binary,
+        mcp_binary_available: true,
+        mcp_socket_arg: '/tmp/home/core.sock',
+      }),
+    ).toMatchObject({
+      mcpBinaryPath: binary,
+      mcpBinaryAvailable: true,
+      mcpSocketArg: '/tmp/home/core.sock',
+    });
+
+    expect(
+      normalizeHostStatus({
+        mcpBinaryPath: binary,
+        mcpBinaryAvailable: true,
+        mcpSocketArg: null,
+      }),
+    ).toMatchObject({ mcpBinaryPath: binary, mcpBinaryAvailable: true, mcpSocketArg: null });
+
+    // Defaults when the wire payload omits the fields.
+    expect(normalizeHostStatus({})).toMatchObject({
+      mcpBinaryPath: null,
+      mcpBinaryAvailable: false,
+      mcpSocketArg: null,
+    });
+
+    // Availability requires a non-empty safe path even when the wire flag is true.
+    for (const badPath of ['', '   ', '/tmp/a\u0000b', '/tmp/a\nb', '/tmp/a\u2028b', '/tmp/a\u2029b']) {
+      expect(
+        normalizeHostStatus({ mcp_binary_path: badPath, mcp_binary_available: true }),
+        JSON.stringify(badPath),
+      ).toMatchObject({ mcpBinaryPath: null, mcpBinaryAvailable: false });
+    }
+    expect(normalizeHostStatus({ mcp_binary_available: true })).toMatchObject({
+      mcpBinaryPath: null,
+      mcpBinaryAvailable: false,
+    });
+
+    // A valid path with an explicit false wire flag stays unavailable.
+    expect(
+      normalizeHostStatus({ mcp_binary_path: binary, mcp_binary_available: false }),
+    ).toMatchObject({ mcpBinaryPath: binary, mcpBinaryAvailable: false });
+    expect(
+      normalizeHostStatus({ mcpBinaryPath: binary, mcpBinaryAvailable: 'false' }),
+    ).toMatchObject({ mcpBinaryPath: binary, mcpBinaryAvailable: false });
+    // A valid path without a wire flag inherits availability from the path.
+    expect(normalizeHostStatus({ mcp_binary_path: binary })).toMatchObject({
+      mcpBinaryPath: binary,
+      mcpBinaryAvailable: true,
+    });
+
+    // Socket args reject empty/control values.
+    expect(normalizeHostStatus({ mcp_socket_arg: '   ' }).mcpSocketArg).toBeNull();
+    expect(normalizeHostStatus({ mcp_socket_arg: '/tmp/a\nb' }).mcpSocketArg).toBeNull();
+    expect(normalizeHostStatus({ mcp_socket_arg: '/tmp/home/core.sock' }).mcpSocketArg).toBe('/tmp/home/core.sock');
+  });
+
   it('normalizes wechat status without leaking raw keys', () => {
     const status = normalizeWechatStatus({
       wechat_ready: true,

@@ -35,6 +35,7 @@ KEY_HELPER := $(CORE_BIN_DIR)/key-helper
 SIDECAR_DIR := $(APP_DIR)/src-tauri/binaries
 SIDECAR_PATH := $(SIDECAR_DIR)/core-daemon-$(TARGET_TRIPLE)
 MCP_BIN := $(MCP_DIR)/bin/wx-todo-mcp
+MCP_SIDECAR_PATH := $(SIDECAR_DIR)/wx-todo-mcp-$(TARGET_TRIPLE)
 EVAL_CASES_DIR ?= eval/cases
 EVAL_RUNNER_DIR := $(CORE_DIR)/cmd/eval-runner
 EVAL_ARGS ?=
@@ -48,7 +49,7 @@ help:
 	@printf '%s\n' \
 		'wx-todo-studio build & packaging targets:' \
 		'  make build-core    Build core-daemon + key-helper (CGO_ENABLED=0) and Tauri sidecar' \
-		'  make build-mcp     Build standalone MCP stdio server (mcp-server/bin/wx-todo-mcp)' \
+		'  make build-mcp     Build standalone MCP stdio server + Tauri sidecar' \
 		'  make build         Build core sidecars + MCP server' \
 		'  make build-app     Build sidecars + MCP + Tauri .app/.dmg bundle' \
 		'  make test-core     go vet + go test -race for core/' \
@@ -76,9 +77,11 @@ build-core:
 
 build-mcp:
 	@command -v go >/dev/null 2>&1 || { echo "error: go toolchain not found" >&2; exit 1; }
-	@mkdir -p "$(MCP_DIR)/bin"
+	@mkdir -p "$(MCP_DIR)/bin" "$(SIDECAR_DIR)"
 	cd "$(MCP_DIR)" && CGO_ENABLED=0 go build $(GO_BUILD_FLAGS) -o bin/wx-todo-mcp ./cmd/wx-todo-mcp
-	@printf 'Built %s\n' "$(MCP_BIN)"
+	cp "$(MCP_BIN)" "$(MCP_SIDECAR_PATH)"
+	chmod +x "$(MCP_SIDECAR_PATH)"
+	@printf 'Built %s and Tauri sidecar %s\n' "$(MCP_BIN)" "$(MCP_SIDECAR_PATH)"
 
 build: build-core build-mcp
 
@@ -94,7 +97,7 @@ test-core:
 test-mcp:
 	cd "$(MCP_DIR)" && go vet ./... && go test -race -count=1 ./...
 
-test-app:
+test-app: build
 	cd "$(APP_DIR)" && pnpm typecheck && pnpm test
 	cargo test --manifest-path "$(APP_DIR)/src-tauri/Cargo.toml"
 
@@ -111,7 +114,7 @@ test-ui-motion:
 	cd "$(APP_DIR)" && pnpm build
 	"$(UI_AUDIT_PYTHON)" scripts/ui_motion_audit.py
 
-test-all:
+test-all: build
 	cd "$(CORE_DIR)" && go vet ./... && go test -race -count=1 ./...
 	cd "$(MCP_DIR)" && go vet ./... && go test -race -count=1 ./...
 	cd "$(APP_DIR)" && pnpm typecheck && pnpm test
@@ -155,5 +158,5 @@ verify-e2e: build-core build-mcp
 
 clean:
 	rm -rf "$(MCP_DIR)/bin" "$(CORE_BIN_DIR)"
-	rm -f "$(SIDECAR_PATH)"
+	rm -f "$(SIDECAR_PATH)" "$(MCP_SIDECAR_PATH)"
 	@printf 'Removed local build artifacts (user data untouched).\n'

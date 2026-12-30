@@ -6,6 +6,11 @@ only over the `0600` Unix domain socket, never opens a TCP port, and never sends
 
 ## Quick Commands
 
+> **Build the sidecars first (from the repo root):** `tauri.conf.json` declares two
+> `externalBin` sidecars (`core-daemon` and `wx-todo-mcp`) that `tauri-build`
+> validates at compile time. Run `make build` (`make build-core` + `make build-mcp`)
+> before a bare `cargo check`, `cargo test`, or `pnpm tauri dev` from `app/`.
+
 Run from `app/`:
 
 | Gate | Command |
@@ -16,7 +21,7 @@ Run from `app/`:
 | Production bundle | `pnpm build` |
 | Rust compile check | `cd src-tauri && cargo check` |
 | Rust unit tests | `cd src-tauri && cargo test` |
-| Desktop dev (needs Go `core/bin/core-daemon` or mock mode) | `pnpm tauri dev` |
+| Desktop dev (needs `make build` sidecars or mock mode) | `pnpm tauri dev` |
 | Package `.app` / `.dmg` | `pnpm tauri build` |
 
 Browser preview (no Rust needed): `pnpm dev` → `http://127.0.0.1:1420/#/main`, `#/float`, `#/pill`.
@@ -29,6 +34,7 @@ Outside Tauri the built-in **Mock Core Adapter** is enabled automatically.
 | `VITE_MOCK_CORE=1` | Force the built-in Mock adapter even inside Tauri (preview toggle is hidden). |
 | `WX_TODO_HOME` | Override data dir (default `~/Library/Application Support/wx-todo-studio`); `core.sock` lives here. |
 | `WX_TODO_CORE_BIN` | Explicit path to a `core-daemon` binary (otherwise the shell looks beside the executable, in the `.app`, in the repo `core/bin/`, and disables autostart if missing). |
+| `WX_TODO_MCP_BIN` | Explicit path to `wx-todo-mcp` used for the Settings AI setup prompt (otherwise the shell looks beside the executable, in the `.app`, and, in dev builds, in `mcp-server/bin/` / `src-tauri/binaries/`). An invalid explicit path is reported as unavailable rather than falling back. |
 | `WX_TODO_NO_SIDECAR=1` | Never autostart `core-daemon`; only attach if a socket is already live. |
 
 In dev builds the sidebar/banner exposes a **preview toggle** to switch between the live UDS core and Mock data.

@@ -23,6 +23,7 @@ import type {
   ContextQuote,
   CoreConfig,
   CoreEvent,
+  CoreHostStatus,
   CoreEventType,
   CreateTaskInput,
   DailyDigest,
@@ -67,6 +68,7 @@ import { formatDeadline } from '../utils/format';
 const STORAGE_KEY = 'wx-todo-studio:mock:v2';
 const BROADCAST_CHANNEL = 'wx-todo-studio:mock-events';
 const DAY_MS = 86_400_000;
+export const MOCK_MCP_BINARY_PATH = '/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp';
 const MOCK_IMAGE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 /** Tiny valid 160×96 PNG (QQ-style chat screenshot preview) for offline image preview. */
 const MOCK_IMAGE_BASE64 =
@@ -1210,6 +1212,7 @@ export class MockCoreClient implements CoreClient {
   private readonly listeners = new Set<MockListener>();
   private readonly channel: BroadcastChannel | null = null;
   private readonly timers = new Set<MockTimer>();
+  private readonly pendingWaits = new Set<(error: Error) => void>();
   private readonly startedAt: Date;
 
   private tasks: Task[];
@@ -1290,6 +1293,12 @@ export class MockCoreClient implements CoreClient {
     this.disposed = true;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
+    // Reject any in-flight `simulate()`/`wait()` promises immediately so
+    // callers settle promptly and never run post-wait mutations or return
+    // fake success payloads from a disposed client.
+    const waiters = Array.from(this.pendingWaits);
+    this.pendingWaits.clear();
+    for (const abort of waiters) abort(new Error('Mock client disposed'));
     this.listeners.clear();
     try {
       this.channel?.close();
@@ -1389,19 +1398,61 @@ export class MockCoreClient implements CoreClient {
     this.notifyLocal({ type, payload }, true);
   }
 
-  private wait(ms: number): Promise<void> {
-    if (ms <= 0) return Promise.resolve();
-    return new Promise((resolve) => {
-      const timer = setTimeout(() => {
-        this.timers.delete(timer);
-        resolve();
-      }, ms);
-      this.timers.add(timer);
-    });
+  private assertNotDisposed(): void {
+    if (this.disposed) throw new Error('Mock client disposed');
+  }
+
+  private async wait(ms: number): Promise<void> {
+    this.assertNotDisposed();
+    if (ms > 0) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let abort: (error: Error) => void = () => undefined;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          this.pendingWaits.delete(abort);
+          resolve();
+        };
+        abort = (error: Error): void => {
+          if (settled) return;
+          settled = true;
+          this.pendingWaits.delete(abort);
+          reject(error);
+        };
+        const timer = setTimeout(() => {
+          this.timers.delete(timer);
+          finish();
+        }, ms);
+        this.timers.add(timer);
+        this.pendingWaits.add(abort);
+      });
+    } else {
+      // Yield at least one microtask even at zero latency so a synchronous
+      // dispose() immediately after a call aborts before side effects run.
+      await Promise.resolve();
+    }
+    this.assertNotDisposed();
   }
 
   private async simulate(): Promise<void> {
     await this.wait(this.latencyMs);
+    this.assertNotDisposed();
+  }
+
+  async coreStatus(): Promise<CoreHostStatus> {
+    await this.simulate();
+    return {
+      socketPath: '/mock/core.sock',
+      socketReachable: true,
+      sidecarState: 'mock',
+      appVersion: '1.9.0',
+      coreVersion: null,
+      home: null,
+      mcpBinaryPath: MOCK_MCP_BINARY_PATH,
+      mcpBinaryAvailable: true,
+      mcpSocketArg: null,
+    };
   }
 
   async health(): Promise<HealthResponse> {
@@ -1434,6 +1485,7 @@ export class MockCoreClient implements CoreClient {
 
   async createTask(input: CreateTaskInput): Promise<Task> {
     await this.simulate();
+    this.assertNotDisposed();
     const title = input.title.trim();
     if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
     const now = this.now();
@@ -1467,6 +1519,7 @@ export class MockCoreClient implements CoreClient {
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<Task> {
     await this.simulate();
+    this.assertNotDisposed();
     const index = this.tasks.findIndex((task) => task.id === id);
     if (index < 0) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
     const current = this.tasks[index]!;
@@ -1504,6 +1557,7 @@ export class MockCoreClient implements CoreClient {
 
   async deleteTask(id: string): Promise<void> {
     await this.simulate();
+    this.assertNotDisposed();
     const exists = this.tasks.some((task) => task.id === id);
     if (!exists) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
     this.tasks = this.tasks.filter((task) => task.id !== id);
@@ -1513,6 +1567,7 @@ export class MockCoreClient implements CoreClient {
 
   async clearDone(): Promise<{ cleared: number }> {
     await this.simulate();
+    this.assertNotDisposed();
     const before = this.tasks.length;
     this.tasks = this.tasks.filter((task) => task.status !== 'done');
     const cleared = before - this.tasks.length;
@@ -1525,6 +1580,7 @@ export class MockCoreClient implements CoreClient {
 
   async bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult> {
     await this.simulate();
+    this.assertNotDisposed();
     if (action !== 'done' && action !== 'todo' && action !== 'delete') {
       throw new CoreApiError('不支持的批量操作', 400, 'BAD_REQUEST');
     }
@@ -1569,6 +1625,7 @@ export class MockCoreClient implements CoreClient {
 
   async dismissTask(id: string, input: DismissTaskInput = {}): Promise<DismissTaskResult> {
     await this.simulate();
+    this.assertNotDisposed();
     const task = this.tasks.find((item) => item.id === id);
     if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
     this.tasks = this.tasks.filter((item) => item.id !== id);
@@ -1611,6 +1668,7 @@ export class MockCoreClient implements CoreClient {
 
   async restoreTask(snapshot: TaskRestoreInput): Promise<Task> {
     await this.simulate();
+    this.assertNotDisposed();
     const title = (snapshot?.title ?? '').trim();
     if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
     const now = this.now();
@@ -1682,6 +1740,7 @@ export class MockCoreClient implements CoreClient {
 
   async startSync(request: SyncRequest): Promise<SyncStartResponse> {
     await this.simulate();
+    this.assertNotDisposed();
     if (this.syncing) throw new CoreApiError('已有同步任务进行中', 409, 'CONFLICT');
     this.syncing = true;
     this.runSeq += 1;
@@ -1861,6 +1920,7 @@ export class MockCoreClient implements CoreClient {
 
   async decryptWechat(force = false): Promise<DecryptResult> {
     await this.wait(Math.max(this.latencyMs, this.latencyMs > 0 ? 260 : 0));
+    this.assertNotDisposed();
     const before = this.decryptedDbs;
     const updated = force ? false : this.decryptedDbs >= 4;
     this.decryptedDbs = 4;
@@ -1872,6 +1932,7 @@ export class MockCoreClient implements CoreClient {
 
   async importLegacyKeys(): Promise<ImportLegacyResult> {
     await this.simulate();
+    this.assertNotDisposed();
     this.keyCount = Math.max(this.keyCount, 6);
     this.save();
     return { imported: 3, verified: 3, skipped: 0, message: '已从旧版迁移 3 把密钥并通过页 1 校验（Mock）' };
@@ -1879,6 +1940,7 @@ export class MockCoreClient implements CoreClient {
 
   async addWechatKey(keyHex: string, wxid?: string): Promise<AddKeyResult> {
     await this.simulate();
+    this.assertNotDisposed();
     const value = keyHex.trim();
     if (!/^[0-9a-fA-F]{64}$/.test(value)) throw new CoreApiError('密钥必须为 64 位十六进制字符串', 400, 'BAD_REQUEST');
     if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
@@ -1889,6 +1951,7 @@ export class MockCoreClient implements CoreClient {
 
   async setWechatImageKey(aesKey: string, wxid?: string): Promise<WechatImageKeyResult> {
     await this.simulate();
+    this.assertNotDisposed();
     const value = aesKey.trim();
     if (!value) throw new CoreApiError('图片密钥不能为空', 400, 'BAD_REQUEST');
     if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
@@ -1908,6 +1971,7 @@ export class MockCoreClient implements CoreClient {
 
   async autoDeriveWechatImageKey(wxid?: string): Promise<WechatImageKeyResult> {
     await this.simulate();
+    this.assertNotDisposed();
     if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
     const masked = '0c9d****mock';
     this.imageKeySet = true;
@@ -1945,6 +2009,7 @@ export class MockCoreClient implements CoreClient {
 
   async updateConfig(update: ConfigUpdate): Promise<CoreConfig> {
     await this.simulate();
+    this.assertNotDisposed();
     const next: CoreConfig = { ...this.config };
     if (update.enabled !== undefined) next.enabled = update.enabled;
     if (update.backend !== undefined && update.backend.trim()) next.backend = update.backend.trim();
@@ -1994,6 +2059,7 @@ export class MockCoreClient implements CoreClient {
 
   async syncReminders(options: RemindersSyncOptions = {}): Promise<RemindersSyncResult> {
     await this.simulate();
+    this.assertNotDisposed();
     const requestedList = options.listName?.trim().slice(0, 64) ?? '';
     const listName = requestedList || this.config.remindersListName || DEFAULT_REMINDERS_LIST_NAME;
     let created = 0;

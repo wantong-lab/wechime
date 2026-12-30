@@ -1694,6 +1694,21 @@ details.qq-key-details[open] > :not(summary) {
 :root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-key-details .qq-key-table {
   border-top-color: var(--qq-dark-border);
 }
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-mcp-details > summary {
+  color: var(--qq-dark-ink) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-mcp-details > summary::before {
+  color: var(--qq-dark-ink-muted);
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-mcp-meta code,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-mcp-path {
+  color: var(--qq-dark-ink) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-mcp-preview {
+  background: #101822;
+  border-color: var(--qq-dark-border);
+  color: var(--qq-dark-ink) !important;
+}
 :root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-image-key-status.is-set,
 :root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-chat-image-state,
 :root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-chat-image-pill,

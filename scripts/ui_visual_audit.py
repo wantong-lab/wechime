@@ -228,6 +228,39 @@ def main() -> int:
                 p1.screenshot(path=str(out_dir / "05d_settings_system.png"))
                 report["views"].append(_audit_dom(p1, "05d_settings_system"))
 
+                # Verify the AI MCP setup card (collapsed + expanded prompt preview)
+                # while keeping the 10-view invariant intact.
+                mcp_audit = {"present": False, "buttons": 0, "collapsed": None, "expanded": None}
+                report["mcp_setup"] = mcp_audit
+                card = p1.locator('[data-testid="mcp-setup-card"]').first
+                try:
+                    card.wait_for(state="visible", timeout=3000)
+                    mcp_audit["present"] = True
+                except Exception:
+                    report["missing"].append(
+                        '05d_settings_system MCP setup card ([data-testid="mcp-setup-card"])'
+                    )
+                if mcp_audit["present"]:
+                    buttons = card.locator(".qq-mcp-actions button")
+                    mcp_audit["buttons"] = buttons.count()
+                    if mcp_audit["buttons"] < 2:
+                        report["missing"].append(
+                            f"05d_settings_system MCP action buttons (expected 2, got {mcp_audit['buttons']})"
+                        )
+                    mcp_audit["collapsed"] = _audit_dom(p1, "05d_settings_system_mcp_collapsed")
+                    summary = card.locator(".qq-mcp-details summary").first
+                    try:
+                        summary.wait_for(state="visible", timeout=3000)
+                        summary.click()
+                        p1.wait_for_timeout(180)
+                        mcp_audit["expanded"] = _audit_dom(p1, "05d_settings_system_mcp_expanded")
+                        p1.screenshot(path=str(out_dir / "05d_settings_system_mcp_expanded.png"))
+                        # Close again so the following view navigation starts collapsed.
+                        summary.click()
+                        p1.wait_for_timeout(80)
+                    except Exception:
+                        report["missing"].append("05d_settings_system MCP prompt details summary")
+
             # Navigate back to the task workspace (never silently screenshot Settings).
             if require_click(p1, ".qq-toolbar__item[data-action='tasks']", "02_main_narrow tasks toolbar button"):
                 try:
@@ -318,6 +351,22 @@ def main() -> int:
             failures.append(f"{v['label']}: clippedButtons={len(v['clippedButtons'])}")
         if v["offscreen"]:
             failures.append(f"{v['label']}: offscreen={len(v['offscreen'])}")
+
+    mcp_audit = report.get("mcp_setup") or {}
+    if mcp_audit.get("present"):
+        for key in ("collapsed", "expanded"):
+            audit = mcp_audit.get(key)
+            if not audit:
+                failures.append(f"05d_settings_system MCP {key} audit missing")
+                continue
+            if audit["docOverflow"] > 0 or audit["bodyOverflow"] > 0:
+                failures.append(
+                    f"{audit['label']}: overflow doc={audit['docOverflow']} body={audit['bodyOverflow']}"
+                )
+            if audit["clippedButtons"]:
+                failures.append(f"{audit['label']}: clippedButtons={len(audit['clippedButtons'])}")
+            if audit["offscreen"]:
+                failures.append(f"{audit['label']}: offscreen={len(audit['offscreen'])}")
 
     print(json.dumps(report, ensure_ascii=False, indent=2))
     if temp_dir is not None and not failures:
