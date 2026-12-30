@@ -262,13 +262,115 @@ describe('v1.9 MCP setup async race & disposal regressions', () => {
     client.dispose();
 
     const outcome = await Promise.race([
-      pending.then((status) => ({ kind: 'resolved' as const, status })),
+      pending.then(
+        () => ({ kind: 'resolved' as const }),
+        (error: unknown) => ({ kind: 'rejected' as const, message: error instanceof Error ? error.message : String(error) }),
+      ),
       new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 300)),
     ]);
-    expect(outcome.kind).toBe('resolved');
-    if (outcome.kind === 'resolved') {
-      expect(outcome.status.mcpBinaryPath).toBe(MOCK_MCP_BINARY_PATH);
+    expect(outcome.kind).toBe('rejected');
+    if (outcome.kind === 'rejected') {
+      expect(outcome.message).toBe('Mock client disposed');
     }
     expect(Date.now() - started).toBeLessThan(300);
+  });
+
+  it('keeps sessionsLoading settled across a same-provider offline retry bootstrap()', async () => {
+    let sessionCalls = 0;
+    const firstSessionsDeferred = deferred<unknown>();
+    const invoke: InvokeFn = async <T,>(cmd: string, args?: Record<string, unknown>) => {
+      if (cmd === 'core_status') {
+        throw 'CORE_UNAVAILABLE: offline';
+      }
+      if (cmd === 'core_request') {
+        const path = String(args?.path ?? '');
+        if (path.startsWith('/v1/wechat/sessions')) {
+          sessionCalls += 1;
+          if (sessionCalls === 1) {
+            return (await firstSessionsDeferred.promise) as T;
+          }
+          return { available: true, sessions: [] } as T;
+        }
+        throw 'CORE_UNAVAILABLE: offline';
+      }
+      throw 'CORE_UNAVAILABLE: offline';
+    };
+    const liveClient = new TauriCoreClient(invoke);
+    setActiveProvider({
+      mode: 'live',
+      client: liveClient,
+      subscribe: () => () => undefined,
+      dispose: () => undefined,
+    });
+    useAppStore.setState({
+      providerMode: 'live',
+      previewEnabled: false,
+      previewToggleAllowed: true,
+    });
+
+    const firstSessions = useAppStore.getState().refreshWechatSessions({ limit: 80 });
+    await waitFor(() => expect(sessionCalls).toBe(1), { timeout: 4000 });
+    expect(useAppStore.getState().sessionsLoading).toBe(true);
+
+    // Same live provider: offline retry bootstrap must not invalidate the
+    // in-flight session fetch or leave sessionsLoading stuck true.
+    await act(async () => {
+      await useAppStore.getState().bootstrap(true);
+    });
+    expect(useAppStore.getState().sessionsLoading).toBe(true);
+
+    await act(async () => {
+      firstSessionsDeferred.resolve({ available: true, sessions: [] });
+      await firstSessions;
+    });
+    await waitFor(() => expect(useAppStore.getState().sessionsLoading).toBe(false));
+    expect(useAppStore.getState().sessionsAvailable).toBe(true);
+
+    await act(async () => {
+      await useAppStore.getState().refreshWechatSessions({ limit: 80 });
+    });
+    expect(sessionCalls).toBe(2);
+    expect(useAppStore.getState().sessionsLoading).toBe(false);
+  });
+
+  it('drops a pending mock createTask after switching to live without adding it or toasting success', async () => {
+    const mock = new MockCoreClient({ latencyMs: 5000, syncDurationMs: 0, persist: false, broadcast: false });
+    setActiveProvider({
+      mode: 'mock',
+      client: mock,
+      subscribe: (onEvent) => mock.subscribe(onEvent),
+      dispose: () => mock.dispose(),
+    });
+    useAppStore.setState({
+      providerMode: 'mock',
+      previewEnabled: true,
+      previewToggleAllowed: true,
+    });
+
+    const createdTitle = '不应进入实时列表的待办';
+    const pendingCreate = useAppStore.getState().createTask({ title: createdTitle });
+    await waitFor(() => expect(useAppStore.getState().creatingTask).toBe(true));
+
+    // Switch to the offline live provider while the mock createTask is pending.
+    await act(async () => {
+      await useAppStore.getState().setPreviewMode(false);
+    });
+    expect(useAppStore.getState().providerMode).toBe('live');
+
+    const outcome = await Promise.race([
+      pendingCreate.then((value) => ({ kind: 'settled' as const, value })),
+      new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 500)),
+    ]);
+    expect(outcome.kind).toBe('settled');
+    if (outcome.kind === 'settled') {
+      expect(outcome.value).toBe(false);
+    }
+
+    const state = useAppStore.getState();
+    expect(state.tasks).toEqual([]);
+    expect(state.tasks.some((task) => task.title === createdTitle)).toBe(false);
+    expect(state.toasts.some((toast) => toast.kind === 'success')).toBe(false);
+    expect(state.toasts.some((toast) => toast.text.includes('已添加待办'))).toBe(false);
+    expect(state.toasts.some((toast) => toast.text.includes('添加失败'))).toBe(false);
   });
 });

@@ -1212,7 +1212,7 @@ export class MockCoreClient implements CoreClient {
   private readonly listeners = new Set<MockListener>();
   private readonly channel: BroadcastChannel | null = null;
   private readonly timers = new Set<MockTimer>();
-  private readonly pendingWaits = new Set<() => void>();
+  private readonly pendingWaits = new Set<(error: Error) => void>();
   private readonly startedAt: Date;
 
   private tasks: Task[];
@@ -1293,11 +1293,12 @@ export class MockCoreClient implements CoreClient {
     this.disposed = true;
     for (const timer of this.timers) clearTimeout(timer);
     this.timers.clear();
-    // Resolve any in-flight `simulate()`/`wait()` promises immediately so
-    // callers awaiting a disposed client never hang forever.
+    // Reject any in-flight `simulate()`/`wait()` promises immediately so
+    // callers settle promptly and never run post-wait mutations or return
+    // fake success payloads from a disposed client.
     const waiters = Array.from(this.pendingWaits);
     this.pendingWaits.clear();
-    for (const settle of waiters) settle();
+    for (const abort of waiters) abort(new Error('Mock client disposed'));
     this.listeners.clear();
     try {
       this.channel?.close();
@@ -1397,23 +1398,33 @@ export class MockCoreClient implements CoreClient {
     this.notifyLocal({ type, payload }, true);
   }
 
-  private wait(ms: number): Promise<void> {
-    if (ms <= 0 || this.disposed) return Promise.resolve();
-    return new Promise((resolve) => {
-      let settled = false;
-      const finish = (): void => {
-        if (settled) return;
-        settled = true;
-        this.pendingWaits.delete(finish);
-        resolve();
-      };
-      const timer = setTimeout(() => {
-        this.timers.delete(timer);
-        finish();
-      }, ms);
-      this.timers.add(timer);
-      this.pendingWaits.add(finish);
-    });
+  private async wait(ms: number): Promise<void> {
+    if (this.disposed) throw new Error('Mock client disposed');
+    if (ms > 0) {
+      await new Promise<void>((resolve, reject) => {
+        let settled = false;
+        let abort: (error: Error) => void = () => undefined;
+        const finish = (): void => {
+          if (settled) return;
+          settled = true;
+          this.pendingWaits.delete(abort);
+          resolve();
+        };
+        abort = (error: Error): void => {
+          if (settled) return;
+          settled = true;
+          this.pendingWaits.delete(abort);
+          reject(error);
+        };
+        const timer = setTimeout(() => {
+          this.timers.delete(timer);
+          finish();
+        }, ms);
+        this.timers.add(timer);
+        this.pendingWaits.add(abort);
+      });
+    }
+    if (this.disposed) throw new Error('Mock client disposed');
   }
 
   private async simulate(): Promise<void> {
