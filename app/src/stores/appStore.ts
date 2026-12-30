@@ -455,9 +455,10 @@ function bumpBootstrapGeneration(): number {
   return bootstrapGen;
 }
 
-function bumpProviderAndBootstrapGenerations(): void {
-  bumpProviderGeneration();
+function bumpProviderAndBootstrapGenerations(): number {
+  const pGen = bumpProviderGeneration();
   bumpBootstrapGeneration();
+  return pGen;
 }
 
 function isCurrentProviderGeneration(seq: number): boolean {
@@ -761,10 +762,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
     });
   }
 
-  async function enterProvider(mode: ApiMode): Promise<void> {
+  function enterProvider(mode: ApiMode): number {
     // Real provider switch: invalidate all provider-scoped and bootstrap-scoped
     // work, then reset transient busy state before bootstrapping the new provider.
-    bumpProviderAndBootstrapGenerations();
+    // Synchronous so callers cannot observe a microtask gap where resetAppStore()
+    // interleaves stale toasts or a stray bootstrap.
+    const pGen = bumpProviderAndBootstrapGenerations();
     stopPolling();
     stopEventSubscription();
     clearUndoTimer();
@@ -812,6 +815,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       bootstrapped: false,
     });
     attachProviderSubscription();
+    return pGen;
   }
 
   async function performBootstrap(generation: number): Promise<void> {
@@ -883,8 +887,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const current = getActiveProvider();
       const desired = get().providerMode;
       if (current.mode !== desired) {
-        await enterProvider(desired);
-        if (bootstrapPromise) return bootstrapPromise;
+        enterProvider(desired);
       }
       const generation = bumpBootstrapGeneration();
       attachProviderSubscription(generation);
@@ -1166,9 +1169,12 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (get().providerMode === desired) return;
       persistPreviewPreference(desired);
       // enterProvider bumps providerGen/bootstrapGen and resets transient busy
-      // states (hostStatus/loading/sessionsLoading) before the new bootstrap.
-      await enterProvider(desired);
+      // states (hostStatus/loading/sessionsLoading) synchronously before any
+      // await, so a synchronous resetAppStore() cannot be raced by stale UI work.
+      const pGen = enterProvider(desired);
+      if (!isCurrentProviderGeneration(pGen)) return;
       get().pushToast('info', enabled ? '已切换到离线预览模式（Mock 数据）' : '已切换到实时核心');
+      if (!isCurrentProviderGeneration(pGen)) return;
       await get().bootstrap(true);
     },
 

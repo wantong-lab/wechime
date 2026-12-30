@@ -356,6 +356,7 @@ describe('v1.9 MCP setup async race & disposal regressions', () => {
       await useAppStore.getState().setPreviewMode(false);
     });
     expect(useAppStore.getState().providerMode).toBe('live');
+    expect(useAppStore.getState().creatingTask).toBe(false);
 
     const outcome = await Promise.race([
       pendingCreate.then((value) => ({ kind: 'settled' as const, value })),
@@ -367,10 +368,113 @@ describe('v1.9 MCP setup async race & disposal regressions', () => {
     }
 
     const state = useAppStore.getState();
+    expect(state.creatingTask).toBe(false);
     expect(state.tasks).toEqual([]);
     expect(state.tasks.some((task) => task.title === createdTitle)).toBe(false);
     expect(state.toasts.some((toast) => toast.kind === 'success')).toBe(false);
     expect(state.toasts.some((toast) => toast.text.includes('已添加待办'))).toBe(false);
     expect(state.toasts.some((toast) => toast.text.includes('添加失败'))).toBe(false);
+  });
+
+  it('rejects a zero-latency createTask disposed synchronously without mutating or persisting', async () => {
+    const storageKey = 'wx-todo-studio:mock:v2';
+    const client = new MockCoreClient({ latencyMs: 0, syncDurationMs: 0, persist: true, broadcast: false });
+    const persistedBefore = localStorage.getItem(storageKey);
+    expect(persistedBefore).toBeTruthy();
+
+    const pending = client.createTask({ title: '同步销毁不应写入' });
+    client.dispose();
+
+    const outcome = await Promise.race([
+      pending.then(
+        () => ({ kind: 'resolved' as const }),
+        (error: unknown) => ({ kind: 'rejected' as const, message: error instanceof Error ? error.message : String(error) }),
+      ),
+      new Promise<{ kind: 'timeout' }>((resolve) => setTimeout(() => resolve({ kind: 'timeout' }), 300)),
+    ]);
+    expect(outcome.kind).toBe('rejected');
+    if (outcome.kind === 'rejected') {
+      expect(outcome.message).toBe('Mock client disposed');
+    }
+    expect(localStorage.getItem(storageKey)).toBe(persistedBefore);
+    expect(localStorage.getItem(storageKey) ?? '').not.toContain('同步销毁不应写入');
+  });
+
+  it('rejects other zero-latency mutators disposed synchronously without persisting', async () => {
+    const storageKey = 'wx-todo-studio:mock:v2';
+    const mutators: Array<[string, (client: MockCoreClient) => Promise<unknown>]> = [
+      ['updateTask', (client) => client.updateTask('tsk_mock_missing', { title: 'x' })],
+      ['deleteTask', (client) => client.deleteTask('tsk_mock_missing')],
+      ['clearDone', (client) => client.clearDone()],
+      ['bulkTasks', (client) => client.bulkTasks(['tsk_mock_missing'], 'done')],
+      ['dismissTask', (client) => client.dismissTask('tsk_mock_missing')],
+      ['restoreTask', (client) => client.restoreTask({ title: '不应恢复' })],
+      ['updateConfig', (client) => client.updateConfig({ enabled: false })],
+    ];
+    for (const [name, run] of mutators) {
+      localStorage.clear();
+      const client = new MockCoreClient({ latencyMs: 0, syncDurationMs: 0, persist: true, broadcast: false });
+      const persistedBefore = localStorage.getItem(storageKey);
+      const pending = run(client);
+      client.dispose();
+      await expect(pending, name).rejects.toThrow('Mock client disposed');
+      expect(localStorage.getItem(storageKey), name).toBe(persistedBefore);
+    }
+  });
+
+  it('drops stale toast and never reloads mock tasks when reset follows setPreviewMode synchronously', async () => {
+    await bootMock();
+    expect(useAppStore.getState().tasks.length).toBeGreaterThan(0);
+
+    const pending = useAppStore.getState().setPreviewMode(false);
+    resetAppStore();
+    await pending;
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+    });
+
+    const state = useAppStore.getState();
+    expect(state.providerMode).toBe('mock');
+    expect(state.toasts).toEqual([]);
+    expect(state.tasks).toEqual([]);
+    expect(state.bootstrapped).toBe(false);
+  });
+
+  it('resets transient busy flags on provider switch', async () => {
+    await bootMock();
+    useAppStore.setState({
+      creatingTask: true,
+      loading: true,
+      clearingDone: true,
+      savingConfig: true,
+      syncingReminders: true,
+      testingLlm: true,
+      wechatBusy: true,
+      bulkBusy: true,
+      undoing: true,
+      sendingTestNotification: true,
+      syncing: true,
+      sessionsLoading: true,
+      hostStatus: liveHostStatus(),
+    });
+
+    await act(async () => {
+      await useAppStore.getState().setPreviewMode(false);
+    });
+
+    const state = useAppStore.getState();
+    expect(state.creatingTask).toBe(false);
+    expect(state.loading).toBe(false);
+    expect(state.clearingDone).toBe(false);
+    expect(state.savingConfig).toBe(false);
+    expect(state.syncingReminders).toBe(false);
+    expect(state.testingLlm).toBe(false);
+    expect(state.wechatBusy).toBe(false);
+    expect(state.bulkBusy).toBe(false);
+    expect(state.undoing).toBe(false);
+    expect(state.sendingTestNotification).toBe(false);
+    expect(state.syncing).toBe(false);
+    expect(state.sessionsLoading).toBe(false);
+    expect(state.hostStatus).toBeNull();
   });
 });
