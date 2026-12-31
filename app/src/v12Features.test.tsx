@@ -514,6 +514,12 @@ describe('v1.2 partial undo failure recovery', () => {
     // Retry only restores the remaining done item.
     failDone = false;
     bulkCalls.length = 0;
+    // This long UI recovery case can exceed the real-time 8s Undo TTL on a
+    // loaded CI worker; extend only the deadline so the retry path stays under test.
+    const stillPending = useAppStore.getState().undoEntry;
+    if (stillPending) {
+      useAppStore.setState({ undoEntry: { ...stillPending, expiresAt: Date.now() + 60_000 } });
+    }
     fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
     await waitFor(() => expect(useAppStore.getState().undoEntry).toBeNull());
     expect(bulkCalls).toEqual([{ ids: ['tsk_mock_009'], action: 'done' }]);
@@ -540,6 +546,10 @@ describe('v1.2 False-positive noise dismissal', () => {
     expect(dialog.textContent).toContain('【教务通知】12 月 26 日前提交开题报告终稿');
     expect(dialog.textContent).toContain('研究生通知群');
 
+    const reason = within(dialog).getByLabelText(/原因/) as HTMLTextAreaElement;
+    fireEvent.change(reason, { target: { value: '纯背景/通知，不需要我跟进' } });
+
+    fireEvent.click(within(dialog).getByRole('button', { name: '▸ 更多降噪选项' }));
     const muteCheckbox = within(dialog).getByRole('checkbox', {
       name: '同时屏蔽会话「研究生通知群」',
     }) as HTMLInputElement;
@@ -555,28 +565,34 @@ describe('v1.2 False-positive noise dismissal', () => {
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.id === 'tsk_mock_001')).toBe(false));
     await waitFor(() => expect(useAppStore.getState().config?.noiseKeywords).toEqual(['打卡']));
     const config = useAppStore.getState().config!;
-    expect(config.ignoreSessions).toContain('123456@chatroom');
-    expect(config.watchSessions).not.toContain('123456@chatroom');
-    expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已标记为非待办'))).toBe(true);
+    expect(config.ignoreSessions).toContain('研究生通知群');
+    // Single-point feedback: the UndoBar is shown instead of a duplicate toast.
+    expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已标记为非待办'))).toBe(false);
     expect(container.querySelector('.qq-undo-bar')).toBeTruthy();
     expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已标记为非待办（撤销仅恢复待办）');
 
     const persisted = await client.getConfig();
     expect(persisted.noiseKeywords).toEqual(['打卡']);
-    expect(persisted.ignoreSessions).toContain('123456@chatroom');
+    expect(persisted.ignoreSessions).toContain('研究生通知群');
 
     fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('开题报告终稿'))).toBe(true));
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    // Undo restores the task and removes this feedback, but keeps explicit config extras.
+    expect((await client.getConfig()).noiseKeywords).toEqual(['打卡']);
   });
 
   it('keeps the plain undo label when no chat mute or keyword is added', async () => {
+    const client = installFastMock();
     const { container } = renderRoute('main');
     await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
 
     const card = container.querySelector('[data-task-id="tsk_mock_002"]') as HTMLElement;
     fireEvent.click(within(card).getByRole('button', { name: '非待办' }));
     const dialog = await screen.findByRole('dialog', { name: '标记非待办' });
+    fireEvent.change(within(dialog).getByLabelText(/原因/) as HTMLTextAreaElement, {
+      target: { value: '只是背景通知' },
+    });
     fireEvent.click(within(dialog).getByRole('button', { name: '确认非待办' }));
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '标记非待办' })).toBeNull());
     await waitFor(() => expect(container.querySelector('.qq-undo-bar')).toBeTruthy());
@@ -586,9 +602,13 @@ describe('v1.2 False-positive noise dismissal', () => {
     expect(undoBar.textContent).not.toContain('撤销仅恢复待办');
     expect(useAppStore.getState().config?.noiseKeywords).toEqual([]);
     expect(useAppStore.getState().config?.ignoreSessions).toEqual([]);
+    expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已标记为非待办'))).toBe(false);
 
     fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
     await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('客户验收评审'))).toBe(true));
+    // Dedicated undo removed the feedback as well.
+    const remaining = await client.listDismissFeedback();
+    expect(remaining.total).toBe(0);
   });
 });
 

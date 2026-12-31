@@ -68,7 +68,14 @@
   .is-bumping,
   .qq-task-card,
   .qq-fb-task,
-  .qq-pill {
+  .qq-pill,
+  .qq-dismiss-chip,
+  .qq-dismiss-fold__trigger,
+  .qq-feedback-manage-row__btn,
+  .qq-dialog,
+  .qq-dialog button,
+  .qq-dialog [role='button'],
+  .qq-undo-bar button {
     animation-duration: 0.001ms !important;
     animation-iteration-count: 1 !important;
     transition-duration: 0.001ms !important;
@@ -3008,5 +3015,128 @@ details.qq-key-details[open] > :not(summary) {
   .qq-float-content .qq-toasts {
     left: 8px;
     right: 8px;
+  }
+}
+
+/* v2.0 — dark tokens for dismiss feedback dialog, manager modal & UndoBar */
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-label,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manage-row__count,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-row__group,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-row__title,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-detail__title,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-detail__reason,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-row__reason {
+  color: var(--qq-dark-ink-strong) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-reason,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-search,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-group-filter,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-fold__panel,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-detail__reason,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-recapture,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-snippet {
+  background: var(--qq-dark-surface-2) !important;
+  border-color: var(--qq-dark-border) !important;
+  color: var(--qq-dark-ink) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-fold__trigger,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-chip,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manage-row__btn {
+  background: linear-gradient(180deg, #22344a, #1a2a3d) !important;
+  border-color: #35516f !important;
+  color: #a9d2ff !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-chip:hover:not(:disabled),
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-fold__trigger:hover:not(:disabled) {
+  background: linear-gradient(180deg, #2a4058, #21344a) !important;
+  border-color: #4d78a8 !important;
+  color: #d4e9ff !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-snippet.is-anchor {
+  background: #1d3350 !important;
+  border-color: #426b9a !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-snippet__role {
+  color: #9fcbff !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-snippet__text,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-status,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-empty,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-row__date,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-detail__meta {
+  color: var(--qq-dark-ink-soft) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-status--error {
+  color: #ff9eab !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-dismiss-check--inline {
+  background: var(--qq-dark-surface-2) !important;
+  border-color: var(--qq-dark-border) !important;
+  color: var(--qq-dark-ink) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manage-row {
+  border-top-color: var(--qq-dark-border) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manager__bar {
+  background: linear-gradient(180deg, #1a2a3d, #152231) !important;
+  border-bottom-color: var(--qq-dark-border) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manager__body {
+  background: var(--qq-dark-surface) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-row {
+  background: var(--qq-dark-surface-2) !important;
+  border-color: var(--qq-dark-border) !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-status {
+  background: #22344a !important;
+  border-color: #35516f !important;
+  color: #a9d2ff !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-status--captured {
+  background: #173326 !important;
+  border-color: #2f6045 !important;
+  color: #9ee0b6 !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-status--legacy_unverified {
+  background: #352916 !important;
+  border-color: #6a5022 !important;
+  color: #ffd58a !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-status--anchor_missing,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-status--unavailable {
+  background: #32212a !important;
+  border-color: #5e3648 !important;
+  color: #f3b0c8 !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-conflict {
+  background: #352916 !important;
+  border-color: #6a5022 !important;
+  color: #ffd58a !important;
+}
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manager__bar .qq-input,
+:root[data-theme='qq-2007'][data-effective-scheme='dark'] .qq-feedback-manager__bar select {
+  background: #152231 !important;
+  border-color: var(--qq-dark-border) !important;
+  color: var(--qq-dark-ink) !important;
+}
+
+@media (max-width: 720px) {
+  .qq-feedback-manager__bar {
+    padding: 6px 8px;
+  }
+  .qq-feedback-search,
+  .qq-feedback-group-filter {
+    flex: 1 1 100%;
+    width: 100%;
+    min-width: 0;
+  }
+  .qq-feedback-row__actions,
+  .qq-feedback-detail__toolbar-actions {
+    width: 100%;
+    justify-content: flex-start;
+  }
+  .qq-dismiss-chips {
+    gap: 4px;
   }
 }

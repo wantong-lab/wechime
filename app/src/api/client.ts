@@ -13,8 +13,16 @@ import type {
   CreateTaskInput,
   DailyDigest,
   DecryptResult,
+  DismissFeedbackItem,
+  DismissFeedbackListResponse,
+  DismissFeedbackRecaptureInput,
+  DismissFeedbackRecapturePreview,
+  DismissFeedbackRecaptureResult,
   DismissTaskInput,
   DismissTaskResult,
+  DismissWithFeedbackInput,
+  DismissWithFeedbackResult,
+  DeleteDismissFeedbackResult,
   HealthResponse,
   ImportLegacyResult,
   InvokeFn,
@@ -28,8 +36,11 @@ import type {
   SyncStartResponse,
   Task,
   TaskContextResponse,
+  TaskDismissContextPreview,
   TaskListResponse,
   TaskRestoreInput,
+  UndoDismissOperationInput,
+  UndoDismissOperationResult,
   UpdateTaskInput,
   WechatImage,
   WechatImageKeyResult,
@@ -45,6 +56,11 @@ import {
   normalizeConfig,
   normalizeDailyDigest,
   normalizeDecryptResult,
+  normalizeDeleteDismissFeedbackResult,
+  normalizeDismissFeedbackItemResponse,
+  normalizeDismissFeedbackList,
+  normalizeDismissFeedbackRecapturePreview,
+  normalizeDismissFeedbackRecaptureResult,
   normalizeDismissResult,
   normalizeHealth,
   normalizeHostStatus,
@@ -56,6 +72,8 @@ import {
   normalizeSyncStart,
   normalizeTask,
   normalizeTaskContext,
+  normalizeTaskDismissContext,
+  normalizeUndoDismissOperationResult,
   normalizeTaskList,
   normalizeWechatImage,
   normalizeWechatImageKeyResult,
@@ -66,12 +84,20 @@ import {
 export class CoreApiError extends Error {
   readonly status: number | null;
   readonly code: string;
+  /** Parsed backend error body (e.g. CONTEXT_CHANGED preview) when present. */
+  readonly details: Record<string, unknown> | null;
 
-  constructor(message: string, status: number | null = null, code = 'CORE_ERROR') {
+  constructor(
+    message: string,
+    status: number | null = null,
+    code = 'CORE_ERROR',
+    details: Record<string, unknown> | null = null,
+  ) {
     super(message);
     this.name = 'CoreApiError';
     this.status = status;
     this.code = code;
+    this.details = details;
   }
 }
 
@@ -87,16 +113,21 @@ export function parseCoreError(input: unknown): CoreApiError {
   if (httpMatch) {
     const status = Number(httpMatch[1]);
     let message = httpMatch[2].trim();
+    let code = statusToCode(status);
+    let details: Record<string, unknown> | null = null;
     try {
       const parsed: unknown = JSON.parse(message);
       if (isRecord(parsed)) {
+        details = parsed;
         const errText = parsed.error ?? parsed.message ?? parsed.detail;
         if (typeof errText === 'string' && errText.trim()) message = errText.trim();
+        const businessCode = parsed.code;
+        if (typeof businessCode === 'string' && businessCode.trim()) code = businessCode.trim();
       }
     } catch {
       // keep plain text body
     }
-    return new CoreApiError(message || `请求失败（HTTP ${status}）`, status, statusToCode(status));
+    return new CoreApiError(message || `请求失败（HTTP ${status}）`, status, code, details);
   }
   if (/^CORE_UNAVAILABLE\b/i.test(text)) {
     return new CoreApiError(text.replace(/^CORE_UNAVAILABLE:?\s*/i, '') || '核心服务未启动或无法连接', null, 'CORE_UNAVAILABLE');
@@ -115,9 +146,136 @@ function statusToCode(status: number): string {
   if (status === 401 || status === 403) return 'FORBIDDEN';
   if (status === 404) return 'NOT_FOUND';
   if (status === 409) return 'CONFLICT';
+  if (status === 410) return 'GONE';
   if (status === 429) return 'RATE_LIMITED';
+  if (status === 503) return 'UNAVAILABLE';
   if (status >= 500) return 'CORE_ERROR';
   return 'CORE_ERROR';
+}
+
+
+function normalizeTaskWithEnvelopeRevision(raw: unknown): Task {
+  const wrapped = isRecord(raw) && isRecord(raw.task) ? raw.task : raw;
+  const envelopeRevision = isRecord(raw)
+    ? raw.task_revision ?? raw.taskRevision ?? (isRecord(raw.task) ? raw.task.task_revision ?? raw.task.taskRevision : undefined)
+    : undefined;
+  if (
+    isRecord(wrapped) &&
+    typeof envelopeRevision === 'string' &&
+    envelopeRevision.trim() &&
+    !wrapped.task_revision &&
+    !wrapped.taskRevision
+  ) {
+    return normalizeTask({ ...wrapped, task_revision: envelopeRevision });
+  }
+  return normalizeTask(wrapped);
+}
+
+function protocolError(message: string): CoreApiError {
+  return new CoreApiError(`协议异常：${message}`, null, 'PROTOCOL_ERROR');
+}
+
+function rawString(raw: Record<string, unknown>, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = raw[key];
+    if (typeof value === 'string' && value.trim()) return value.trim();
+  }
+  return '';
+}
+
+function rawFiniteNumber(raw: Record<string, unknown>, ...keys: string[]): number | null {
+  for (const key of keys) {
+    const value = raw[key];
+    if (typeof value === 'number' && Number.isFinite(value)) return value;
+  }
+  return null;
+}
+
+/** Strictly validate the versioned `dismiss-with-feedback` branch response. */
+export function normalizeDismissWithFeedbackResult(raw: unknown): DismissWithFeedbackResult {
+  if (!isRecord(raw)) throw protocolError('响应不是对象');
+  const state = rawString(raw, 'operation_state', 'operationState');
+  if (state === 'committed') {
+    if (raw.ok !== true) throw protocolError('committed 缺少 ok=true');
+    if (raw.dismissed !== true) throw protocolError('committed 缺少 dismissed=true');
+    const undo = isRecord(raw.undo) ? raw.undo : null;
+    if (!undo) throw protocolError('committed 缺少 undo');
+    const undoOpId = rawString(undo, 'operation_id', 'operationId');
+    if (!undoOpId) throw protocolError('committed 缺少 undo.operation_id');
+    const expiresAt = rawFiniteNumber(undo, 'expires_at', 'expiresAt');
+    if (expiresAt === null || expiresAt <= 0) throw protocolError('committed undo.expires_at 非法');
+    const feedback = isRecord(raw.feedback) ? raw.feedback : null;
+    if (!feedback) throw protocolError('committed 缺少 feedback');
+    const feedbackId = rawString(feedback, 'id');
+    if (!feedbackId) throw protocolError('committed 缺少 feedback.id');
+    const serverNow = rawFiniteNumber(raw, 'server_now', 'serverNow');
+    if (serverNow === null || serverNow <= 0) throw protocolError('committed server_now 非法');
+    const feedbackRevisionNum = rawFiniteNumber(feedback, 'revision') ?? 1;
+    const feedbackRevision = feedbackRevisionNum >= 1 ? Math.round(feedbackRevisionNum) : 1;
+    const operationId = rawString(raw, 'operation_id', 'operationId') || undoOpId;
+    const taskId = rawString(raw, 'task_id', 'taskId');
+    const contextStatus = rawString(raw, 'context_status', 'contextStatus') || 'unavailable';
+    const contextCount = rawFiniteNumber(raw, 'context_count', 'contextCount') ?? 0;
+    const feedbackIdTop = rawString(raw, 'feedback_id', 'feedbackId') || feedbackId;
+    const mutedChat = raw.muted_chat;
+    const addedKeyword = raw.added_keyword;
+    return {
+      operationState: 'committed',
+      ok: true,
+      dismissed: true,
+      operationId,
+      taskId,
+      feedbackId: feedbackIdTop,
+      feedback: { id: feedbackId, revision: feedbackRevision },
+      contextStatus,
+      contextCount: Math.max(0, Math.round(contextCount)),
+      mutedChat: typeof mutedChat === 'string' && mutedChat.trim() ? mutedChat : null,
+      addedKeyword: typeof addedKeyword === 'string' && addedKeyword.trim() ? addedKeyword : null,
+      configChanged: raw.config_changed === true || raw.configChanged === true,
+      undo: {
+        operationId: undoOpId,
+        expiresAt,
+        feedbackId: rawString(undo, 'feedback_id', 'feedbackId') || feedbackId,
+        feedbackRevision: (() => {
+          const v = rawFiniteNumber(undo, 'feedback_revision', 'feedbackRevision');
+          return v !== null && v >= 1 ? Math.round(v) : feedbackRevision;
+        })(),
+      },
+      serverNow,
+    };
+  }
+  if (state === 'undone') {
+    if (raw.ok !== true) throw protocolError('undone 缺少 ok=true');
+    if (raw.already_undone !== true && raw.alreadyUndone !== true) {
+      throw protocolError('undone 缺少 already_undone=true');
+    }
+    if (raw.dismissed !== false) throw protocolError('undone 缺少 dismissed=false');
+    const operationId = rawString(raw, 'operation_id', 'operationId');
+    if (!operationId) throw protocolError('undone 缺少 operation_id');
+    return {
+      operationState: 'undone',
+      ok: true,
+      alreadyUndone: true,
+      dismissed: false,
+      restored: false,
+      feedbackRemoved: false,
+      operationId,
+      taskId: rawString(raw, 'task_id', 'taskId'),
+      feedbackId: rawString(raw, 'feedback_id', 'feedbackId'),
+      serverNow: rawFiniteNumber(raw, 'server_now', 'serverNow') ?? 0,
+    };
+  }
+  throw protocolError('未知 operation_state');
+}
+
+function normalizeUndoDismissOperationStrict(raw: unknown): UndoDismissOperationResult {
+  if (!isRecord(raw)) throw protocolError('撤销响应不是对象');
+  if (raw.ok !== true) throw protocolError('撤销响应缺少 ok=true');
+  const state = rawString(raw, 'operation_state', 'operationState');
+  if (state !== 'undone') throw protocolError('撤销响应 operation_state 非法');
+  const operationId = rawString(raw, 'operation_id', 'operationId');
+  if (!operationId) throw protocolError('撤销响应缺少 operation_id');
+  return normalizeUndoDismissOperationResult(raw);
 }
 
 export function isTauriRuntime(): boolean {
@@ -156,6 +314,20 @@ export interface CoreClient {
   listWechatSessions(params?: { limit?: number; q?: string; groupsOnly?: boolean }): Promise<WechatSessionsResponse>;
   bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult>;
   dismissTask(id: string, input?: DismissTaskInput): Promise<DismissTaskResult>;
+  dismissTaskWithFeedback(id: string, input: DismissWithFeedbackInput): Promise<DismissWithFeedbackResult>;
+  undoDismissOperation(operationId: string, input?: UndoDismissOperationInput): Promise<UndoDismissOperationResult>;
+  getTaskDismissContext(id: string): Promise<TaskDismissContextPreview>;
+  listDismissFeedback(params?: {
+    limit?: number;
+    offset?: number;
+    talker?: string;
+    q?: string;
+  }): Promise<DismissFeedbackListResponse>;
+  getDismissFeedback(id: string): Promise<DismissFeedbackItem>;
+  updateDismissFeedback(id: string, input: { reason: string; revision: number }): Promise<DismissFeedbackItem>;
+  deleteDismissFeedback(id: string, revision: number): Promise<DeleteDismissFeedbackResult>;
+  getDismissFeedbackRecapturePreview(id: string): Promise<DismissFeedbackRecapturePreview>;
+  recaptureDismissFeedback(id: string, input: DismissFeedbackRecaptureInput): Promise<DismissFeedbackRecaptureResult>;
   restoreTask(snapshot: TaskRestoreInput): Promise<Task>;
   getDailyDigest(): Promise<DailyDigest>;
 }
@@ -227,14 +399,12 @@ export class TauriCoreClient implements CoreClient {
 
   async createTask(input: CreateTaskInput): Promise<Task> {
     const raw = await this.request('POST', '/v1/tasks', input);
-    const wrapped = isRecord(raw) && isRecord(raw.task) ? raw.task : raw;
-    return normalizeTask(wrapped);
+    return normalizeTaskWithEnvelopeRevision(raw);
   }
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<Task> {
     const raw = await this.request('PATCH', `/v1/tasks/${encodeURIComponent(id)}`, patch);
-    const wrapped = isRecord(raw) && isRecord(raw.task) ? raw.task : raw;
-    return normalizeTask(wrapped);
+    return normalizeTaskWithEnvelopeRevision(raw);
   }
 
   async deleteTask(id: string): Promise<void> {
@@ -415,10 +585,102 @@ export class TauriCoreClient implements CoreClient {
     return { ...result, id: result.id || id };
   }
 
+  async dismissTaskWithFeedback(id: string, input: DismissWithFeedbackInput): Promise<DismissWithFeedbackResult> {
+    const body: Record<string, unknown> = {
+      request_id: input.request_id,
+      expected_task_revision: input.expected_task_revision,
+      reason: input.reason,
+      context_mode: input.context_mode,
+    };
+    if (input.include_legacy_context !== undefined) body.include_legacy_context = input.include_legacy_context;
+    if (input.expected_context_digest) body.expected_context_digest = input.expected_context_digest;
+    if (input.mute_chat !== undefined) body.mute_chat = input.mute_chat;
+    const keyword = input.noise_keyword?.trim();
+    if (keyword) body.noise_keyword = keyword;
+    const raw = await this.request('POST', `/v1/tasks/${encodeURIComponent(id)}/dismiss-with-feedback`, body);
+    return normalizeDismissWithFeedbackResult(raw);
+  }
+
+  async undoDismissOperation(
+    operationId: string,
+    input: UndoDismissOperationInput = {},
+  ): Promise<UndoDismissOperationResult> {
+    const body: Record<string, unknown> = {};
+    if (input.keep_feedback !== undefined) body.keep_feedback = input.keep_feedback;
+    const raw = await this.request(
+      'POST',
+      `/v1/dismiss-operations/${encodeURIComponent(operationId)}/undo`,
+      body,
+    );
+    return normalizeUndoDismissOperationStrict(raw);
+  }
+
+  async getTaskDismissContext(id: string): Promise<TaskDismissContextPreview> {
+    const raw = await this.request('GET', `/v1/tasks/${encodeURIComponent(id)}/dismiss-context`);
+    return normalizeTaskDismissContext(raw);
+  }
+
+  async listDismissFeedback(
+    params: { limit?: number; offset?: number; talker?: string; q?: string } = {},
+  ): Promise<DismissFeedbackListResponse> {
+    const query = new URLSearchParams();
+    if (params.limit !== undefined && Number.isFinite(params.limit)) {
+      query.set('limit', String(Math.min(50, Math.max(1, Math.round(params.limit)))));
+    }
+    if (params.offset !== undefined && Number.isFinite(params.offset)) {
+      query.set('offset', String(Math.max(0, Math.round(params.offset))));
+    }
+    const talker = params.talker?.trim();
+    if (talker) query.set('talker', talker);
+    const q = params.q?.trim();
+    if (q) query.set('q', q);
+    const qs = query.toString();
+    const raw = await this.request('GET', `/v1/dismiss-feedback${qs ? `?${qs}` : ''}`);
+    return normalizeDismissFeedbackList(raw);
+  }
+
+  async getDismissFeedback(id: string): Promise<DismissFeedbackItem> {
+    const raw = await this.request('GET', `/v1/dismiss-feedback/${encodeURIComponent(id)}`);
+    return normalizeDismissFeedbackItemResponse(raw);
+  }
+
+  async updateDismissFeedback(
+    id: string,
+    input: { reason: string; revision: number },
+  ): Promise<DismissFeedbackItem> {
+    const raw = await this.request('PATCH', `/v1/dismiss-feedback/${encodeURIComponent(id)}`, {
+      reason: input.reason,
+      revision: input.revision,
+    });
+    return normalizeDismissFeedbackItemResponse(raw);
+  }
+
+  async deleteDismissFeedback(id: string, revision: number): Promise<DeleteDismissFeedbackResult> {
+    const raw = await this.request('DELETE', `/v1/dismiss-feedback/${encodeURIComponent(id)}`, { revision });
+    return normalizeDeleteDismissFeedbackResult(raw);
+  }
+
+  async getDismissFeedbackRecapturePreview(id: string): Promise<DismissFeedbackRecapturePreview> {
+    const raw = await this.request('GET', `/v1/dismiss-feedback/${encodeURIComponent(id)}/recapture-preview`);
+    return normalizeDismissFeedbackRecapturePreview(raw);
+  }
+
+  async recaptureDismissFeedback(
+    id: string,
+    input: DismissFeedbackRecaptureInput,
+  ): Promise<DismissFeedbackRecaptureResult> {
+    const body: Record<string, unknown> = {
+      revision: input.revision,
+      expected_context_digest: input.expected_context_digest,
+    };
+    if (input.include_legacy_context !== undefined) body.include_legacy_context = input.include_legacy_context;
+    const raw = await this.request('POST', `/v1/dismiss-feedback/${encodeURIComponent(id)}/recapture`, body);
+    return normalizeDismissFeedbackRecaptureResult(raw);
+  }
+
   async restoreTask(snapshot: TaskRestoreInput): Promise<Task> {
     const raw = await this.request('POST', '/v1/tasks/restore', snapshot);
-    const wrapped = isRecord(raw) && isRecord(raw.task) ? raw.task : raw;
-    return normalizeTask(wrapped);
+    return normalizeTaskWithEnvelopeRevision(raw);
   }
 
   async getDailyDigest(): Promise<DailyDigest> {

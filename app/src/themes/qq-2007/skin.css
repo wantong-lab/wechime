@@ -6639,11 +6639,21 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 
 .qq-dismiss-task__meta {
   display: flex;
-  align-items: center;
+  align-items: flex-start;
+  flex-wrap: wrap;
   gap: 4px;
   margin: 4px 0 0;
   font-size: 11px;
   color: #2c6a4f;
+  min-width: 0;
+}
+.qq-dismiss-task__meta > span {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.qq-dismiss-task__meta .qq-glyph {
+  flex-shrink: 0;
+  margin-top: 2px;
 }
 
 .qq-dismiss-check {
@@ -8008,4 +8018,442 @@ html.is-browser-preview[data-window='pill'] .qq-pill {
 .qq-deferred-pill:disabled {
   opacity: 0.55;
   cursor: default;
+}
+
+/* ==========================================================================
+   v2.0 — Dismiss feedback dialog, management modal & persistent UndoBar
+   ========================================================================== */
+
+/* Dismiss modal width + scoped close alignment (fixes only this dialog). */
+.qq-dismiss-modal {
+  width: min(460px, 100%);
+  max-height: min(640px, 100%);
+}
+.qq-dismiss-modal .qq-dialog__close {
+  margin-left: auto;
+}
+.qq-dismiss-modal__body {
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  gap: 9px;
+}
+
+.qq-dismiss-reason-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.qq-dismiss-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.qq-dismiss-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: #1d4675;
+  flex: 1 1 auto;
+}
+.qq-dismiss-reason {
+  width: 100%;
+  min-height: 66px;
+  resize: vertical;
+  line-height: 1.45;
+  font-size: 12px;
+}
+.qq-dismiss-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+.qq-dismiss-chip {
+  flex: 0 1 auto;
+  max-width: 100%;
+  min-height: 23px;
+  height: auto;
+  padding: 3px 8px;
+  border-radius: 4px;
+  border: 1px solid #a9c8ea;
+  background: linear-gradient(180deg, #ffffff, #eaf3ff);
+  color: #1c4e8e;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.3;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: border-color var(--qq-dur-micro) var(--qq-ease-spring), background var(--qq-dur-micro) var(--qq-ease-spring);
+}
+.qq-dismiss-chip:hover:not(:disabled) {
+  border-color: #6ca4e0;
+  background: linear-gradient(180deg, #ffffff, #d8eaff);
+}
+.qq-dismiss-chip:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.qq-dismiss-fold {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.qq-dismiss-fold__trigger {
+  width: 100%;
+  min-height: 26px;
+  height: auto;
+  display: flex;
+  align-items: flex-start;
+  justify-content: flex-start;
+  gap: 4px;
+  padding: 5px 8px;
+  border-radius: 4px;
+  border: 1px solid #bdd6f2;
+  background: linear-gradient(180deg, #f7fbff, #e8f2ff);
+  color: #1a467e;
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.35;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+  transition: border-color var(--qq-dur-micro) var(--qq-ease-spring), background var(--qq-dur-micro) var(--qq-ease-spring);
+}
+.qq-dismiss-fold__trigger:hover:not(:disabled) {
+  border-color: #78aae2;
+  background: linear-gradient(180deg, #ffffff, #ddeeff);
+}
+.qq-dismiss-fold__trigger:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+.qq-dismiss-fold__panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 7px 8px;
+  border-radius: 4px;
+  border: 1px solid #d0e2f5;
+  background: #f9fcff;
+  min-width: 0;
+}
+.qq-dismiss-snippets {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+.qq-dismiss-snippet {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 4px 6px;
+  border-radius: 4px;
+  border: 1px solid #d5e5f6;
+  background: #ffffff;
+  font-size: 11px;
+  line-height: 1.4;
+  min-width: 0;
+}
+.qq-dismiss-snippet.is-anchor {
+  border-color: #9dc2ea;
+  background: #eef6ff;
+}
+.qq-dismiss-snippet__role {
+  flex: 0 0 auto;
+  color: #1d5aa5;
+  font-weight: 700;
+  white-space: nowrap;
+}
+.qq-dismiss-snippet__text {
+  flex: 1 1 auto;
+  min-width: 0;
+  color: #183a60;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.qq-dismiss-status {
+  margin: 0;
+  font-size: 11px;
+  color: #52708f;
+  line-height: 1.4;
+}
+.qq-dismiss-status--error {
+  color: #a62f42;
+}
+.qq-dismiss-check--inline {
+  padding: 4px 6px;
+  align-items: center;
+}
+
+/* Settings entry row below custom noise keywords. */
+.qq-feedback-manage-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  padding-top: 6px;
+  border-top: 1px dashed #c9def5;
+  min-width: 0;
+}
+.qq-feedback-manage-row__count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: #2c5684;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-manage-row__btn {
+  flex: 0 0 auto;
+  white-space: normal;
+}
+
+/* Independent feedback management dialog. */
+.qq-feedback-manager {
+  width: min(760px, 100%);
+  max-height: min(660px, 100%);
+}
+.qq-feedback-manager__bar {
+  flex-shrink: 0;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 8px 10px;
+  border-bottom: 1px solid #cfe2f7;
+  background: linear-gradient(180deg, #f4faff, #e9f3ff);
+}
+.qq-feedback-search {
+  flex: 1 1 200px;
+  min-width: 0;
+  width: auto;
+}
+.qq-feedback-group-filter {
+  flex: 0 1 180px;
+  min-width: 120px;
+  max-width: 100%;
+}
+.qq-feedback-manager__error {
+  margin: 6px 10px 0;
+}
+.qq-feedback-manager__body {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: linear-gradient(180deg, #fbfdff 0%, #f3f9ff 100%);
+}
+.qq-feedback-empty {
+  margin: 0;
+  padding: 18px 8px;
+  text-align: center;
+  font-size: 12px;
+  color: #5c7896;
+}
+.qq-feedback-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.qq-feedback-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+  padding: 8px;
+  border-radius: 5px;
+  border: 1px solid #cfe0f2;
+  background: #ffffff;
+  min-width: 0;
+}
+.qq-feedback-row__main {
+  flex: 1 1 230px;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+.qq-feedback-row__meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 7px;
+  min-width: 0;
+}
+.qq-feedback-row__group {
+  font-size: 11px;
+  font-weight: 700;
+  color: #15538f;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-row__date {
+  font-size: 10.5px;
+  color: #66819c;
+  white-space: nowrap;
+}
+.qq-feedback-status {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 6px;
+  border-radius: 9px;
+  border: 1px solid #c3d9f0;
+  background: #eef6ff;
+  color: #2d5b8a;
+  font-size: 10.5px;
+  font-weight: 600;
+  white-space: normal;
+}
+.qq-feedback-status--captured {
+  border-color: #a6d1b8;
+  background: #eefaf2;
+  color: #236143;
+}
+.qq-feedback-status--legacy_unverified {
+  border-color: #e4c48a;
+  background: #fff7e6;
+  color: #7c5510;
+}
+.qq-feedback-status--anchor_missing,
+.qq-feedback-status--unavailable {
+  border-color: #d7c6cf;
+  background: #fbf2f6;
+  color: #7a3c56;
+}
+.qq-feedback-row__title {
+  margin: 0;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #163d69;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-row__reason {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: #34536f;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-row__actions {
+  flex: 0 1 auto;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+  max-width: 100%;
+}
+.qq-feedback-row__actions .qq-btn,
+.qq-feedback-detail__toolbar-actions .qq-btn {
+  white-space: normal;
+  height: auto;
+  min-height: 22px;
+  padding-top: 2px;
+  padding-bottom: 2px;
+}
+.qq-feedback-manager__foot {
+  flex-shrink: 0;
+}
+.qq-feedback-detail__toolbar {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.qq-feedback-detail__toolbar-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  justify-content: flex-end;
+  max-width: 100%;
+}
+.qq-feedback-detail__content {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  min-width: 0;
+}
+.qq-feedback-detail__meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 5px 8px;
+}
+.qq-feedback-detail__title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.4;
+  color: #143963;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-detail__reason {
+  margin: 0;
+  padding: 7px 8px;
+  border-radius: 4px;
+  border: 1px solid #cfe2f7;
+  background: #f7fbff;
+  font-size: 12px;
+  line-height: 1.45;
+  color: #1f4268;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.qq-feedback-recapture {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  border-radius: 5px;
+  border: 1px solid #bcd5ef;
+  background: #f4faff;
+  min-width: 0;
+}
+.qq-feedback-recapture__head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: #1c4677;
+}
+.qq-feedback-conflict {
+  margin: 0;
+  padding: 5px 7px;
+  border-radius: 4px;
+  border: 1px solid #e3c286;
+  background: #fff7e5;
+  color: #7a5310;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
+/* Conflict UndoBar action emphasis. */
+.qq-undo-bar__label {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+.qq-undo-bar--conflict {
+  border-color: #7a5b17;
+  background: linear-gradient(180deg, #b8862b 0%, #936819 52%, #7c5512 100%);
 }

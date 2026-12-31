@@ -32,7 +32,7 @@ beforeEach(() => {
 
 describe('Tauri 2 event name contract', () => {
   it('uses zero-dot Tauri 2-safe names for every core event', () => {
-    expect(TAURI_EVENT_TYPES).toHaveLength(7);
+    expect(TAURI_EVENT_TYPES).toHaveLength(8);
     const seenTypes = new Set<CoreEventType>();
     for (const [name, type] of TAURI_EVENT_TYPES) {
       expect(name).toMatch(/^[a-zA-Z0-9\-/:_]+$/);
@@ -46,6 +46,7 @@ describe('Tauri 2 event name contract', () => {
       [
         'config.changed',
         'connection',
+        'feedback.changed',
         'sync.completed',
         'sync.progress',
         'task.changed',
@@ -61,6 +62,7 @@ describe('Tauri 2 event name contract', () => {
       'core:sync:progress': 'sync.progress',
       'core:sync:completed': 'sync.completed',
       'core:config:changed': 'config.changed',
+      'core:feedback:changed': 'feedback.changed',
       'core:connection': 'connection',
       'core:wechat:status': 'wechat.status',
       'core:window:visibility': 'window.visibility',

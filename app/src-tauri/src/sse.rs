@@ -196,6 +196,7 @@ pub fn map_core_event(event: &SseEvent) -> Option<(String, Value)> {
         "sync.progress" => Some(("core:sync:progress".to_string(), payload)),
         "sync.completed" => Some(("core:sync:completed".to_string(), payload)),
         "config.changed" => Some(("core:config:changed".to_string(), payload)),
+        "feedback.changed" => Some(("core:feedback:changed".to_string(), payload)),
         "wechat.status" => Some(("core:wechat:status".to_string(), payload)),
         "" | "message" => None,
         other => {
@@ -349,6 +350,7 @@ mod tests {
             ("sync.progress", "core:sync:progress"),
             ("sync.completed", "core:sync:completed"),
             ("config.changed", "core:config:changed"),
+            ("feedback.changed", "core:feedback:changed"),
             ("wechat.status", "core:wechat:status"),
         ] {
             let (mapped, _) = map_core_event(&ev(core, r#"{"x":1}"#)).unwrap();
@@ -394,6 +396,7 @@ mod tests {
             ("sync.progress", "core:sync:progress"),
             ("sync.completed", "core:sync:completed"),
             ("config.changed", "core:config:changed"),
+            ("feedback.changed", "core:feedback:changed"),
             ("wechat.status", "core:wechat:status"),
             ("custom.event", "core:custom:event"),
             ("core:custom.event", "core:custom:event"),

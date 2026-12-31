@@ -329,6 +329,7 @@ mod tests {
                 "event: sync.progress\ndata: {\"percent\":10}\n\n",
                 "event: sync.completed\ndata: {\"tasks_created\":1}\n\n",
                 "event: config.changed\ndata: {}\n\n",
+                "event: feedback.changed\ndata: {\"action\":\"created\",\"id\":\"f1\",\"revision\":1}\n\n",
                 "event: wechat.status\ndata: {}\n\n",
                 "event: custom.event\ndata: {}\n\n",
             );
@@ -348,7 +349,7 @@ mod tests {
         });
 
         let mut names = Vec::new();
-        while names.len() < 9 {
+        while names.len() < 10 {
             let name = tokio::time::timeout(Duration::from_secs(2), rx.recv())
                 .await
                 .expect("event emission timed out")
@@ -371,6 +372,7 @@ mod tests {
                 "core:sync:progress",
                 "core:sync:completed",
                 "core:config:changed",
+                "core:feedback:changed",
                 "core:wechat:status",
                 "core:custom:event",
                 "core:connection",

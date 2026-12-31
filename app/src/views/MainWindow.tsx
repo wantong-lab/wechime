@@ -5,6 +5,8 @@ import { useTheme } from '../themes/ThemeContext';
 import type { BuddyMood, BuddyQuickAction, ToolbarAction, ToolbarActionId } from '../themes/types';
 import { useClock } from '../components/common/useClock';
 import { ToastStack } from '../components/common/ToastStack';
+import { UndoBar } from '../components/common/UndoBar';
+import { FeedbackManagerModal } from '../components/feedback/FeedbackManagerModal';
 import { CommandPalette } from '../components/command/CommandPalette';
 import { ChatSearchModal } from '../components/chat/ChatSearchModal';
 import { TaskContextModal } from '../components/context/TaskContextModal';
@@ -30,21 +32,43 @@ export function MainWindow() {
   const [viewDirection, setViewDirection] = useState<'forward' | 'back'>('forward');
   const previousViewRef = useRef<'tasks' | 'settings'>('tasks');
 
+  const feedbackManagerOpen = useAppStore((state) => state.feedbackManagerOpen);
+
+  useEffect(() => {
+    if (feedbackManagerOpen) setPaletteOpen(false);
+  }, [feedbackManagerOpen]);
+
   useEffect(() => {
     const onGlobalKey = (event: KeyboardEvent): void => {
+      const state = useAppStore.getState();
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+        // The feedback manager owns the top layer; Cmd/Ctrl+K must not open behind it.
+        if (state.feedbackManagerOpen || document.querySelector('.qq-feedback-manager')) {
+          event.preventDefault();
+          return;
+        }
         event.preventDefault();
         setPaletteOpen((open) => !open);
         return;
       }
       const undoCombo = (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z';
       if (!undoCombo) return;
+      if (state.feedbackManagerOpen) {
+        event.preventDefault();
+        return;
+      }
       // IME composition uses Ctrl/Cmd+Z internally — never hijack it.
       if (event.isComposing || event.keyCode === 229) return;
       // Native text editing undo stays authoritative inside inputs/textareas.
       if (isEditableTarget(event.target)) return;
-      const state = useAppStore.getState();
+      // A foreground dialog (e.g. dismiss confirmation) blocks background undo.
+      if (document.querySelector('.qq-dismiss-modal, .qq-edit-modal, .qq-feedback-manager')) return;
       if (!state.undoEntry) return;
+      // A modified feedback record requires an explicit click; never auto-confirm via Cmd+Z.
+      if (state.undoEntry.kind === 'dismiss' && state.undoEntry.conflict) {
+        event.preventDefault();
+        return;
+      }
       event.preventDefault();
       void state.undoLast();
     };
@@ -316,6 +340,7 @@ export function MainWindow() {
       />
 
       <ToastStack />
+      <UndoBar />
       <TaskContextModal />
       {chatSearchPresence.mounted ? (
         <ChatSearchModal
@@ -332,6 +357,7 @@ export function MainWindow() {
           onTransitionEnd={palettePresence.onTransitionEnd}
         />
       ) : null}
+      {feedbackManagerOpen ? <FeedbackManagerModal /> : null}
     </div>
   );
 }

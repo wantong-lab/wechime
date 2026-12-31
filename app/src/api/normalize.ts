@@ -11,7 +11,15 @@ import type {
   CoreHostStatus,
   DailyDigest,
   DecryptResult,
+  DismissContextMessage,
+  DismissFeedbackItem,
+  DismissFeedbackListResponse,
+  DismissFeedbackRecapturePreview,
+  DismissFeedbackRecaptureResult,
+  DismissFeedbackTalk,
   DismissTaskResult,
+  TaskDismissContextPreview,
+  DeleteDismissFeedbackResult,
   ExtractStrictness,
   HealthResponse,
   ImportLegacyResult,
@@ -22,6 +30,7 @@ import type {
   WechatImageKeyResult,
   Task,
   TaskListResponse,
+  UndoDismissOperationResult,
   TaskPriority,
   TaskStats,
   TaskStatus,
@@ -243,6 +252,9 @@ export function normalizeTask(rawInput: unknown): Task {
     sourceTime: nullableScalar(pick(raw, 'source_time', 'sourceTime')),
     sourceAccount: nullableStr(pick(raw, 'source_account', 'sourceAccount')),
     deadlineDate: nullableStr(pick(raw, 'deadline_date', 'deadlineDate')),
+    originSourceSeq: Math.max(0, Math.round(num(pick(raw, 'origin_source_seq', 'originSourceSeq'), 0))),
+    originSourceTime: Math.max(0, Math.round(num(pick(raw, 'origin_source_time', 'originSourceTime'), 0))),
+    taskRevision: str(pick(raw, 'task_revision', 'taskRevision'), ''),
     createdAt: normalizeIso(pick(raw, 'created_at', 'createdAt', 'created')),
     updatedAt: normalizeIso(pick(raw, 'updated_at', 'updatedAt', 'updated')),
     completedAt: normalizeIso(pick(raw, 'completed_at', 'completedAt', 'done_at', 'finished_at')),
@@ -283,6 +295,16 @@ export function normalizeTaskList(rawInput: unknown): TaskListResponse {
   };
 }
 
+export function normalizeCapabilities(value: unknown): Record<string, number> {
+  const raw = asRecord(value);
+  const out: Record<string, number> = {};
+  for (const [key, entry] of Object.entries(raw)) {
+    const n = num(entry, Number.NaN);
+    if (Number.isFinite(n)) out[key] = n;
+  }
+  return out;
+}
+
 export function normalizeHealth(rawInput: unknown): HealthResponse {
   const raw = asRecord(rawInput);
   const deferredRaw = pick(raw, 'deferred_sessions', 'deferredSessions');
@@ -295,6 +317,7 @@ export function normalizeHealth(rawInput: unknown): HealthResponse {
     decryptedDbs: num(pick(raw, 'decrypted_dbs', 'decryptedDbs', 'decrypted'), 0),
     keysCount: num(pick(raw, 'keys_count', 'keysCount', 'keys'), 0),
     lastSync: normalizeIso(pick(raw, 'last_sync', 'lastSync')),
+    capabilities: normalizeCapabilities(raw.capabilities),
     syncRunning: bool(pick(raw, 'sync_running', 'syncRunning'), false),
     ...(deferredRaw !== undefined
       ? { deferredSessions: Math.max(0, Math.round(num(deferredRaw, 0))) }
@@ -455,6 +478,9 @@ export function normalizeConfig(rawInput: unknown): CoreConfig {
       DEFAULT_REMINDERS_LIST_NAME,
     attachmentExtractEnabled: bool(pick(raw, 'attachment_extract_enabled', 'attachmentExtractEnabled'), true),
     selfRoleProfile: normalizeSelfRoleProfile(pick(raw, 'self_role_profile', 'selfRoleProfile')),
+    ...(str(pick(raw, 'wechat_account', 'wechatAccount'), '').trim()
+      ? { wechatAccount: str(pick(raw, 'wechat_account', 'wechatAccount'), '').trim() }
+      : {}),
   };
 }
 
@@ -1071,5 +1097,157 @@ export function normalizeHostStatus(rawInput: unknown): CoreHostStatus {
     mcpBinaryPath,
     mcpBinaryAvailable,
     mcpSocketArg,
+  };
+}
+
+function normalizeDismissContextMessage(rawInput: unknown): DismissContextMessage {
+  const raw = asRecord(rawInput);
+  const role = str(pick(raw, 'role', 'sender', 'sender_id', 'senderId'), '').trim();
+  const sender = str(pick(raw, 'sender', 'role'), role).trim();
+  const senderName = str(pick(raw, 'sender_name', 'senderName'), sender).trim();
+  const isSelfRaw = pick(raw, 'is_self', 'isSelf');
+  const isSelf = isSelfRaw !== undefined ? bool(isSelfRaw, role === 'self') : role === 'self';
+  const time = num(pick(raw, 'time', 'timestamp', 'ts'), 0);
+  const timeIso = normalizeIso(pick(raw, 'time_iso', 'timeIso')) ?? (time > 0 ? normalizeIso(time) : null);
+  const message: DismissContextMessage = {
+    role: role || (isSelf ? 'self' : 'other_1'),
+    sender: sender || role,
+    senderName: senderName || sender || role,
+    isSelf,
+    isAnchor: bool(pick(raw, 'is_anchor', 'isAnchor', 'anchor'), false),
+    content: str(pick(raw, 'content', 'text', 'body'), ''),
+    seq: num(pick(raw, 'seq', 'source_seq'), 0),
+    time: Number.isFinite(time) ? time : 0,
+    msgType: num(pick(raw, 'msg_type', 'msgType'), 1),
+  };
+  if (timeIso) message.timeIso = timeIso;
+  const appMsgType = pick(raw, 'app_msg_type', 'appMsgType');
+  if (appMsgType !== undefined && appMsgType !== null && appMsgType !== '') {
+    const n = num(appMsgType, 0);
+    if (Number.isFinite(n)) message.appMsgType = n;
+  }
+  return message;
+}
+
+export function normalizeDismissContextMessages(value: unknown): DismissContextMessage[] {
+  if (!Array.isArray(value)) return [];
+  return value.map((item) => normalizeDismissContextMessage(item));
+}
+
+export function normalizeTaskDismissContext(rawInput: unknown): TaskDismissContextPreview {
+  const raw = asRecord(rawInput);
+  return {
+    taskRevision: str(pick(raw, 'task_revision', 'taskRevision'), ''),
+    contextStatus: str(pick(raw, 'context_status', 'contextStatus'), 'unavailable'),
+    contextDigest: str(pick(raw, 'context_digest', 'contextDigest'), ''),
+    messages: normalizeDismissContextMessages(raw.messages),
+  };
+}
+
+export function normalizeDismissFeedbackItem(rawInput: unknown): DismissFeedbackItem {
+  const raw = asRecord(rawInput);
+  return {
+    id: str(raw.id, ''),
+    operationId: str(pick(raw, 'operation_id', 'operationId'), ''),
+    sourceTaskId: str(pick(raw, 'source_task_id', 'sourceTaskId'), ''),
+    sourceAccount: str(pick(raw, 'source_account', 'sourceAccount'), ''),
+    sourceTalker: str(pick(raw, 'source_talker', 'sourceTalker'), ''),
+    sourceTalkerName: str(pick(raw, 'source_talker_name', 'sourceTalkerName'), ''),
+    sourceSeq: num(pick(raw, 'source_seq', 'sourceSeq'), 0),
+    sourceTime: num(pick(raw, 'source_time', 'sourceTime'), 0),
+    taskTitle: str(pick(raw, 'task_title', 'taskTitle'), ''),
+    reason: str(raw.reason, ''),
+    scope: str(raw.scope, 'same_chat'),
+    contextStatus: str(pick(raw, 'context_status', 'contextStatus'), 'unavailable'),
+    contextVersion: num(pick(raw, 'context_version', 'contextVersion'), 0),
+    createdAt: num(pick(raw, 'created_at', 'createdAt'), 0),
+    updatedAt: num(pick(raw, 'updated_at', 'updatedAt'), 0),
+    expiresAt: num(pick(raw, 'expires_at', 'expiresAt'), 0),
+    revision: Math.max(1, Math.round(num(raw.revision, 1))),
+    messages: normalizeDismissContextMessages(raw.messages),
+    contextDigest: str(pick(raw, 'context_digest', 'contextDigest'), ''),
+  };
+}
+
+export function normalizeDismissFeedbackTalk(rawInput: unknown): DismissFeedbackTalk {
+  const raw = asRecord(rawInput);
+  return {
+    talker: str(pick(raw, 'talker', 'source_talker'), ''),
+    talkerName: str(pick(raw, 'talker_name', 'talkerName', 'source_talker_name'), ''),
+    count: Math.max(0, Math.round(num(raw.count, 0))),
+  };
+}
+
+export function normalizeDismissFeedbackList(rawInput: unknown): DismissFeedbackListResponse {
+  const raw = asRecord(rawInput);
+  const items = Array.isArray(raw.items) ? raw.items.map(normalizeDismissFeedbackItem) : [];
+  const talks = Array.isArray(raw.talks) ? raw.talks.map(normalizeDismissFeedbackTalk) : [];
+  return {
+    items,
+    total: Math.max(0, Math.round(num(raw.total, items.length))),
+    talks: talks.filter((talk) => talk.talker !== ''),
+    limit: Math.max(1, Math.round(num(raw.limit, 20))),
+    offset: Math.max(0, Math.round(num(raw.offset, 0))),
+  };
+}
+
+export function normalizeDismissFeedbackItemResponse(rawInput: unknown): DismissFeedbackItem {
+  const raw = asRecord(rawInput);
+  const item = isRecord(raw.item) ? raw.item : raw;
+  return normalizeDismissFeedbackItem(item);
+}
+
+export function normalizeDismissFeedbackRecapturePreview(rawInput: unknown): DismissFeedbackRecapturePreview {
+  const raw = asRecord(rawInput);
+  const source = isRecord(raw.preview) ? raw.preview : raw;
+  return {
+    ok: bool(raw.ok, true),
+    revision: Math.max(1, Math.round(num(source.revision ?? raw.revision, 1))),
+    contextStatus: str(pick(source, 'context_status', 'contextStatus'), 'unavailable'),
+    contextDigest: str(pick(source, 'context_digest', 'contextDigest'), ''),
+    messages: normalizeDismissContextMessages(source.messages),
+  };
+}
+
+export function normalizeDismissFeedbackRecaptureResult(rawInput: unknown): DismissFeedbackRecaptureResult {
+  const raw = asRecord(rawInput);
+  const item = normalizeDismissFeedbackItem(isRecord(raw.item) ? raw.item : raw);
+  return {
+    ok: bool(raw.ok, true),
+    item,
+    revision: Math.max(1, Math.round(num(raw.revision ?? item.revision, item.revision))),
+    contextStatus: str(pick(raw, 'context_status', 'contextStatus'), item.contextStatus),
+    contextDigest: str(pick(raw, 'context_digest', 'contextDigest'), item.contextDigest),
+    messages: raw.messages !== undefined ? normalizeDismissContextMessages(raw.messages) : item.messages,
+  };
+}
+
+export function normalizeDeleteDismissFeedbackResult(rawInput: unknown): DeleteDismissFeedbackResult {
+  const raw = asRecord(rawInput);
+  return {
+    ok: bool(raw.ok, true),
+    deleted: bool(raw.deleted, true),
+    id: str(raw.id, ''),
+  };
+}
+
+export function normalizeUndoDismissOperationResult(rawInput: unknown): UndoDismissOperationResult {
+  const raw = asRecord(rawInput);
+  const taskRaw = isRecord(raw.task) ? raw.task : null;
+  const taskRevision = str(pick(raw, 'task_revision', 'taskRevision'), '');
+  const task = taskRaw ? normalizeTask(taskRaw) : undefined;
+  if (task && !task.taskRevision && taskRevision) task.taskRevision = taskRevision;
+  return {
+    ok: bool(raw.ok, true),
+    operationState: 'undone',
+    alreadyUndone: bool(pick(raw, 'already_undone', 'alreadyUndone'), false),
+    restored: bool(raw.restored, false),
+    feedbackRemoved: bool(pick(raw, 'feedback_removed', 'feedbackRemoved'), false),
+    operationId: str(pick(raw, 'operation_id', 'operationId'), ''),
+    taskId: str(pick(raw, 'task_id', 'taskId'), ''),
+    feedbackId: str(pick(raw, 'feedback_id', 'feedbackId'), ''),
+    ...(task ? { task } : {}),
+    ...(taskRevision ? { taskRevision } : {}),
+    serverNow: num(pick(raw, 'server_now', 'serverNow'), 0),
   };
 }

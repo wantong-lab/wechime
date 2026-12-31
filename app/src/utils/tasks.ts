@@ -412,6 +412,9 @@ export function taskToRestoreInput(task: Task): TaskRestoreInput {
     status: task.status,
     platform: task.platform,
     source_type: task.platform === 'wechat' ? 'wechat' : 'manual',
+    id: task.id,
+    origin_source_seq: Math.max(0, Math.round(task.originSourceSeq ?? 0)),
+    origin_source_time: Math.max(0, Math.round(task.originSourceTime ?? 0)),
   };
   if (task.detail) snapshot.detail = task.detail;
   if (task.deadlineRaw !== null) snapshot.deadline_raw = task.deadlineRaw;
@@ -432,4 +435,13 @@ export function taskToRestoreInput(task: Task): TaskRestoreInput {
   const completedAt = toUnixSeconds(task.completedAt);
   if (completedAt !== null) snapshot.completed_at = completedAt;
   return snapshot;
+}
+
+/** A dismiss-feedback target must be a WeChat group chat task. */
+export function isWechatGroupTask(task: Pick<Task, 'platform' | 'chatId'> | null | undefined): boolean {
+  if (!task || task.platform !== 'wechat') return false;
+  const chatId = task.chatId?.trim() ?? '';
+  if (!chatId) return false;
+  // Mock preview group talks use `mock_chat_*`; real Core groups end in @chatroom.
+  return chatId.endsWith('@chatroom') || chatId.startsWith('mock_chat_');
 }

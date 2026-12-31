@@ -18,7 +18,6 @@ import {
 } from '../../utils/tasks';
 import { useClock } from '../common/useClock';
 import { ConnectionBanner } from '../common/ConnectionBanner';
-import { UndoBar } from '../common/UndoBar';
 import { KpiBar } from './KpiBar';
 import { TaskCard } from './TaskCard';
 import { TaskEditModal } from './TaskEditModal';
@@ -527,7 +526,6 @@ export function TaskWorkspace({ viewDirection = 'forward' }: TaskWorkspaceProps 
 
       {batchMode ? null : <QuickAddComposer creating={creatingTask} focusSignal={composerFocusTick} onCreate={handleCreate} />}
 
-      <UndoBar />
       {editPresence.mounted && editPresence.presentValue ? (
         <TaskEditModal
           task={editPresence.presentValue}

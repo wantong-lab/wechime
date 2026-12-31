@@ -15,6 +15,7 @@ export const TAURI_EVENT_TYPES: ReadonlyArray<readonly [string, CoreEventType]> 
   ['core:sync:progress', 'sync.progress'],
   ['core:sync:completed', 'sync.completed'],
   ['core:config:changed', 'config.changed'],
+  ['core:feedback:changed', 'feedback.changed'],
   ['core:connection', 'connection'],
   ['core:wechat:status', 'wechat.status'],
   ['core:window:visibility', 'window.visibility'],

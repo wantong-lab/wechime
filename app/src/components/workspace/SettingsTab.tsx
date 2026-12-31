@@ -7,6 +7,7 @@ import {
 } from '../../api/normalize';
 import type { ConfigUpdate, CoreConfig, ExtractStrictness, SyncRun } from '../../api/types';
 import { useAppStore, type SettingsSection } from '../../stores/appStore';
+import { supportsDismissFeedback } from '../../utils/feedback';
 import { Glyph, type GlyphName } from '../../themes/qq-2007/icons';
 import { formatDateTime, formatLatency, formatRelativeTime, maskWxid } from '../../utils/format';
 import {
@@ -122,6 +123,8 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
   const setSettingsSection = useAppStore((state) => state.setSettingsSection);
   const config = useAppStore((state) => state.config);
   const health = useAppStore((state) => state.health);
+  const feedbackTotal = useAppStore((state) => state.feedbackTotal);
+  const openFeedbackManager = useAppStore((state) => state.openFeedbackManager);
   const wechat = useAppStore((state) => state.wechat);
   const wechatBusy = useAppStore((state) => state.wechatBusy);
   const syncing = useAppStore((state) => state.syncing);
@@ -1049,8 +1052,20 @@ export function SettingsTab({ viewDirection = 'forward' }: SettingsTabProps = {}
                   listAriaLabel="自定义降噪关键词"
                   chipClass="qq-chip--keyword"
                   removeLabelPrefix="移除关键词："
-                  maxLength={40}
+                  maxLength={64}
                 />
+                {supportsDismissFeedback(health) ? (
+                  <div className="qq-feedback-manage-row">
+                    <span className="qq-feedback-manage-row__count">非待办记录 · {feedbackTotal} 条</span>
+                    <button
+                      type="button"
+                      className="qq-btn qq-btn--sm qq-btn--ghost qq-feedback-manage-row__btn"
+                      onClick={openFeedbackManager}
+                    >
+                      管理记录 ›
+                    </button>
+                  </div>
+                ) : null}
               </div>
             </div>
 

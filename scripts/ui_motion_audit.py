@@ -15,6 +15,10 @@ Chromium at 2x DPI, and fails non-zero on any regression across:
 6. Settings → System AI MCP setup card (collapsed + expanded prompt preview
    with a long injected path) in light + dark across 1160×740, 980×640 and
    390×844 with zero overflow/clipping and zero console errors.
+7. v2.0 dismiss feedback dialog (both folds expanded + long title/chat/reason),
+   independent feedback manager mount/clipping, dark button contrast, persistent
+   UndoBar timing/expiry, IME composition guard and reduced-motion audit across
+   1160×740, 980×640 and 390×844 in light + dark.
 
 Strict mode (default) requires every element and check. `--pre-merge` is ONLY
 for Worker #3's isolated branch check and explicitly skips three Worker #2
@@ -1330,6 +1334,1273 @@ def run_settings_mcp_audit(browser, base_url: str, report: dict, failures: list[
             ctx.close()
 
 
+
+# ---------------------------------------------------------------------------
+# 7. v2.0 dismiss feedback dialog / manager / UndoBar audit
+# ---------------------------------------------------------------------------
+
+FEEDBACK_VIEWPORTS = [
+    ("1160x740", 1160, 740),
+    ("980x640", 980, 640),
+    ("390x844", 390, 844),
+]
+
+LONG_FEEDBACK_TITLE = "超长标题审计：" + "跨部门协同项目进度同步与验收材料准备及后续跟进事项安排" * 5
+LONG_FEEDBACK_CHAT = "超长群名审计：" + "匿名测试群聊名称重复排列" * 8
+LONG_FEEDBACK_SNIPPET = "超长聊天片段审计：" + "这是一条用于验证匿名聊天片段自动换行的匿名测试内容。" * 6
+LONG_FEEDBACK_REASON = "超长原因审计：" + "这里的理由只用于验证自动换行和按钮不溢出。" * 60
+FEEDBACK_REASON_160 = ("审计原因报价和合同由销售负责😀无需我跟进纯背景通知" * 12)[:160]
+FEEDBACK_KEYWORD_64 = ("审计关键词😀" * 12)[:64]
+
+
+DISMISS_LAYOUT_JS = r"""() => {
+  const rect = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      left: Math.round(r.left * 100) / 100,
+      right: Math.round(r.right * 100) / 100,
+      top: Math.round(r.top * 100) / 100,
+      bottom: Math.round(r.bottom * 100) / 100,
+      width: Math.round(r.width * 100) / 100,
+      height: Math.round(r.height * 100) / 100,
+    };
+  };
+  const modal = document.querySelector('.qq-dismiss-modal');
+  if (!modal) return { found: false };
+  const body = modal.querySelector('.qq-dismiss-modal__body');
+  const header = modal.querySelector('.qq-dialog__titlebar');
+  const footer = modal.querySelector('.qq-dialog__foot');
+  const title = modal.querySelector('.qq-dismiss-task__title');
+  const meta = modal.querySelector('.qq-dismiss-task__meta');
+  const metaSpan = meta ? meta.querySelector('span') : null;
+  const snippetText = modal.querySelector('.qq-dismiss-snippet__text');
+  const chips = Array.from(modal.querySelectorAll('.qq-dismiss-chip'));
+  const folds = Array.from(modal.querySelectorAll('.qq-dismiss-fold')).map((fold) => {
+    const trigger = fold.querySelector('.qq-dismiss-fold__trigger');
+    const panel = fold.querySelector('.qq-dismiss-fold__panel');
+    const pcs = panel ? getComputedStyle(panel) : null;
+    return {
+      triggerText: trigger ? (trigger.textContent || '').trim() : '',
+      expanded: trigger ? trigger.getAttribute('aria-expanded') : null,
+      trigger: rect(trigger),
+      panel: rect(panel),
+      panelScrollWidth: panel ? panel.scrollWidth : 0,
+      panelClientWidth: panel ? panel.clientWidth : 0,
+      panelOverflowX: pcs ? pcs.overflowX : '',
+    };
+  });
+  const controls = Array.from(modal.querySelectorAll('button, input, textarea'))
+    .filter((el) => {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+    })
+    .map((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        tag: el.tagName,
+        text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 40),
+        ariaLabel: el.getAttribute('aria-label') || '',
+        rect: rect(el),
+        clipped: el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth + 2 && cs.overflowX !== 'visible',
+        disabled: el.disabled === true,
+      };
+    });
+  const scrollInfo = { scrollHeight: 0, clientHeight: 0, scrollWidth: 0, clientWidth: 0, overflowY: '', overflowX: '', scrollTopMoved: 0, scrollStable: true };
+  if (body) {
+    const cs = getComputedStyle(body);
+    scrollInfo.scrollHeight = body.scrollHeight;
+    scrollInfo.clientHeight = body.clientHeight;
+    scrollInfo.scrollWidth = body.scrollWidth;
+    scrollInfo.clientWidth = body.clientWidth;
+    scrollInfo.overflowY = cs.overflowY;
+    scrollInfo.overflowX = cs.overflowX;
+    const hTop = header ? header.getBoundingClientRect().top : 0;
+    const fTop = footer ? footer.getBoundingClientRect().top : 0;
+    body.scrollTop = body.scrollHeight;
+    scrollInfo.scrollTopMoved = body.scrollTop;
+    const hAfter = header ? header.getBoundingClientRect().top : 0;
+    const fAfter = footer ? footer.getBoundingClientRect().top : 0;
+    scrollInfo.scrollStable = Math.abs(hAfter - hTop) < 0.75 && Math.abs(fAfter - fTop) < 0.75;
+    body.scrollTop = 0;
+  }
+  const wrap = (el) => el ? {
+    rect: rect(el),
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+    text: (el.textContent || '').slice(0, 80),
+  } : null;
+  return {
+    found: true,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+    modal: rect(modal),
+    modalScrollWidth: modal.scrollWidth,
+    modalClientWidth: modal.clientWidth,
+    header: rect(header),
+    footer: rect(footer),
+    body: rect(body),
+    scroll: scrollInfo,
+    title: wrap(title),
+    meta: wrap(meta),
+    metaSpan: wrap(metaSpan),
+    snippet: wrap(snippetText),
+    chips: chips.map((chip) => ({
+      text: (chip.textContent || '').trim(),
+      rect: rect(chip),
+      clipped: chip.scrollWidth > chip.clientWidth + 2 && getComputedStyle(chip).overflowX !== 'visible',
+    })),
+    folds,
+    controls,
+    activeId: document.activeElement ? document.activeElement.id : '',
+  };
+}"""
+
+
+MANAGER_LAYOUT_JS = r"""() => {
+  const rect = (el) => {
+    if (!el) return null;
+    const r = el.getBoundingClientRect();
+    return {
+      left: Math.round(r.left * 100) / 100,
+      right: Math.round(r.right * 100) / 100,
+      top: Math.round(r.top * 100) / 100,
+      bottom: Math.round(r.bottom * 100) / 100,
+      width: Math.round(r.width * 100) / 100,
+      height: Math.round(r.height * 100) / 100,
+    };
+  };
+  const modal = document.querySelector('.qq-feedback-manager');
+  if (!modal) return { found: false };
+  const body = modal.querySelector('.qq-feedback-manager__body');
+  const bar = modal.querySelector('.qq-feedback-manager__bar');
+  const header = modal.querySelector('.qq-dialog__titlebar');
+  const footer = modal.querySelector('.qq-feedback-manager__foot');
+  const row = modal.querySelector('.qq-feedback-row');
+  const main = row ? row.querySelector('.qq-feedback-row__main') : null;
+  const actions = row ? row.querySelector('.qq-feedback-row__actions') : null;
+  const title = row ? row.querySelector('.qq-feedback-row__title') : null;
+  const group = row ? row.querySelector('.qq-feedback-row__group') : null;
+  const reason = row ? row.querySelector('.qq-feedback-row__reason') : null;
+  const search = modal.querySelector('.qq-feedback-search');
+  const groupFilter = modal.querySelector('.qq-feedback-group-filter');
+  const controls = Array.from(modal.querySelectorAll('button, input, textarea, select'))
+    .filter((el) => {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return r.width > 0 && r.height > 0 && cs.display !== 'none' && cs.visibility !== 'hidden';
+    })
+    .map((el) => {
+      const cs = getComputedStyle(el);
+      return {
+        tag: el.tagName,
+        text: (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || '').trim().slice(0, 40),
+        rect: rect(el),
+        clipped: el.tagName === 'BUTTON' && el.scrollWidth > el.clientWidth + 2 && cs.overflowX !== 'visible',
+        disabled: el.disabled === true,
+      };
+    });
+  const ancestors = [];
+  let cur = modal.parentElement;
+  while (cur && cur !== document.documentElement) {
+    const cs = getComputedStyle(cur);
+    ancestors.push({
+      tag: cur.tagName,
+      cls: typeof cur.className === 'string' ? cur.className : '',
+      overflow: cs.overflow,
+      overflowX: cs.overflowX,
+      overflowY: cs.overflowY,
+      transform: cs.transform,
+      contain: cs.contain,
+      clipPath: cs.clipPath,
+      filter: cs.filter,
+      perspective: cs.perspective,
+      rect: rect(cur),
+    });
+    cur = cur.parentElement;
+  }
+  const scrollInfo = { scrollHeight: 0, clientHeight: 0, scrollWidth: 0, clientWidth: 0, overflowY: '', overflowX: '', scrollTopMoved: 0, scrollStable: true };
+  if (body) {
+    const cs = getComputedStyle(body);
+    scrollInfo.scrollHeight = body.scrollHeight;
+    scrollInfo.clientHeight = body.clientHeight;
+    scrollInfo.scrollWidth = body.scrollWidth;
+    scrollInfo.clientWidth = body.clientWidth;
+    scrollInfo.overflowY = cs.overflowY;
+    scrollInfo.overflowX = cs.overflowX;
+    const hTop = header ? header.getBoundingClientRect().top : 0;
+    const fTop = footer ? footer.getBoundingClientRect().top : 0;
+    body.scrollTop = body.scrollHeight;
+    scrollInfo.scrollTopMoved = body.scrollTop;
+    const hAfter = header ? header.getBoundingClientRect().top : 0;
+    const fAfter = footer ? footer.getBoundingClientRect().top : 0;
+    scrollInfo.scrollStable = Math.abs(hAfter - hTop) < 0.75 && Math.abs(fAfter - fTop) < 0.75;
+    body.scrollTop = 0;
+  }
+  const wrap = (el) => el ? {
+    rect: rect(el),
+    scrollWidth: el.scrollWidth,
+    clientWidth: el.clientWidth,
+    scrollHeight: el.scrollHeight,
+    clientHeight: el.clientHeight,
+    text: (el.textContent || '').slice(0, 80),
+  } : null;
+  const buttons = controls.filter((c) => c.tag === 'BUTTON').map((c) => c.text);
+  return {
+    found: true,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    docOverflow: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+    bodyOverflow: document.body.scrollWidth - document.body.clientWidth,
+    modal: rect(modal),
+    header: rect(header),
+    footer: rect(footer),
+    bar: rect(bar),
+    body: rect(body),
+    scroll: scrollInfo,
+    search: rect(search),
+    groupFilter: rect(groupFilter),
+    row: wrap(row),
+    main: wrap(main),
+    actions: wrap(actions),
+    title: wrap(title),
+    group: wrap(group),
+    reason: wrap(reason),
+    controls,
+    buttons,
+    ancestors,
+    insideSettings: Boolean(modal.closest('.qq-settings, .qq-settings__scroll')),
+    settingsAncestor: Boolean(modal.closest('.qq-settings, .qq-settings__scroll')),
+  };
+}"""
+
+
+BUTTON_CONTRAST_JS = r"""(selector) => {
+  const root = document.querySelector(selector);
+  if (!root) return { found: false, buttons: [] };
+  const parseColors = (text) => {
+    const out = [];
+    const re = /rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([\d.]+))?\s*\)/g;
+    let m;
+    while ((m = re.exec(text || ''))) {
+      out.push([Number(m[1]), Number(m[2]), Number(m[3]), m[4] === undefined ? 1 : Number(m[4])]);
+    }
+    return out;
+  };
+  const effectiveBackgrounds = (el) => {
+    let cur = el;
+    while (cur && cur.nodeType === 1) {
+      const cs = getComputedStyle(cur);
+      const gradient = parseColors(cs.backgroundImage).filter((c) => c[3] > 0.1);
+      if (gradient.length) return gradient.map((c) => [c[0], c[1], c[2]]);
+      const solid = parseColors(cs.backgroundColor).filter((c) => c[3] > 0.5);
+      if (solid.length) return [[solid[0][0], solid[0][1], solid[0][2]]];
+      cur = cur.parentElement;
+    }
+    return [[255, 255, 255]];
+  };
+  const buttons = Array.from(root.querySelectorAll('button'))
+    .filter((btn) => {
+      const r = btn.getBoundingClientRect();
+      if (r.width <= 0 || r.height <= 0 || btn.disabled) return false;
+      const cs = getComputedStyle(btn);
+      return cs.display !== 'none' && cs.visibility !== 'hidden';
+    })
+    .map((btn) => {
+      const text = (btn.innerText || '').trim();
+      if (!text) return null;
+      const cs = getComputedStyle(btn);
+      const fg = parseColors(cs.color)[0] || [0, 0, 0, 1];
+      return {
+        text: text.slice(0, 30),
+        cls: typeof btn.className === 'string' ? btn.className : '',
+        fg: [fg[0], fg[1], fg[2]],
+        bgs: effectiveBackgrounds(btn),
+        fontSize: parseFloat(cs.fontSize) || 12,
+        fontWeight: parseInt(cs.fontWeight, 10) || 400,
+      };
+    })
+    .filter(Boolean);
+  return { found: true, buttons };
+}"""
+
+
+UNDO_BAR_JS = r"""() => {
+  const bar = document.querySelector('.qq-undo-bar');
+  if (!bar) return { found: false };
+  const timer = bar.querySelector('.qq-undo-bar__timer');
+  const btn = bar.querySelector('.qq-undo-bar__btn');
+  const close = bar.querySelector('.qq-undo-bar__close');
+  const label = bar.querySelector('.qq-undo-bar__label');
+  const r = bar.getBoundingClientRect();
+  const tr = timer ? timer.getBoundingClientRect() : null;
+  const cs = timer ? getComputedStyle(timer) : null;
+  const parseSec = (s) => {
+    const text = (s || '').trim();
+    if (text.endsWith('ms')) return parseFloat(text) / 1000;
+    if (text.endsWith('s')) return parseFloat(text);
+    return parseFloat(text) || 0;
+  };
+  const parseMs = (s) => {
+    const text = (s || '').trim();
+    if (text.endsWith('ms')) return parseFloat(text);
+    if (text.endsWith('s')) return parseFloat(text) * 1000;
+    return parseFloat(text) || 0;
+  };
+  return {
+    found: true,
+    viewport: { w: window.innerWidth, h: window.innerHeight },
+    rect: { left: r.left, right: r.right, top: r.top, bottom: r.bottom, width: r.width, height: r.height },
+    label: label ? (label.textContent || '').trim() : '',
+    buttonText: btn ? (btn.textContent || '').trim() : '',
+    opId: bar.getAttribute('data-op-id') || '',
+    conflict: bar.getAttribute('data-conflict') || '',
+    timer: timer ? {
+      animationName: cs.animationName,
+      computedDurationMs: parseSec(cs.animationDuration) * 1000,
+      computedDelayMs: parseSec(cs.animationDelay) * 1000,
+      inlineDurationMs: parseMs(timer.style.animationDuration),
+      inlineDelayMs: parseMs(timer.style.animationDelay),
+      rect: { left: tr.left, right: tr.right, top: tr.top, bottom: tr.bottom, width: tr.width, height: tr.height },
+      transform: cs.transform,
+    } : null,
+    closeRect: close ? (() => { const c = close.getBoundingClientRect(); return { left: c.left, right: c.right, top: c.top, bottom: c.bottom }; })() : null,
+    toastCount: document.querySelectorAll('.qq-toast').length,
+    toastTexts: Array.from(document.querySelectorAll('.qq-toast')).map((el) => (el.textContent || '').trim()),
+  };
+}"""
+
+
+def _parse_duration_ms(value: str) -> float | None:
+    text = (value or "").strip().lower()
+    if not text:
+        return None
+    try:
+        if text.endswith("ms"):
+            return float(text[:-2])
+        if text.endswith("s"):
+            return float(text[:-1]) * 1000.0
+        return float(text) * 1000.0
+    except ValueError:
+        return None
+
+
+def _srgb_channel(value: float) -> float:
+    c = value / 255.0
+    return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _contrast_ratio(fg: list[int], bg: list[int]) -> float:
+    l1 = 0.2126 * _srgb_channel(fg[0]) + 0.7152 * _srgb_channel(fg[1]) + 0.0722 * _srgb_channel(fg[2])
+    l2 = 0.2126 * _srgb_channel(bg[0]) + 0.7152 * _srgb_channel(bg[1]) + 0.0722 * _srgb_channel(bg[2])
+    hi, lo = max(l1, l2), min(l1, l2)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _check_feedback_button_contrast(
+    page,
+    selector: str,
+    label: str,
+    scheme: str,
+    failures: list[str],
+) -> list[dict]:
+    data = page.evaluate(BUTTON_CONTRAST_JS, selector)
+    if not data.get("found"):
+        failures.append(f"{label}: contrast root {selector} missing")
+        return []
+    rows: list[dict] = []
+    for button in data.get("buttons") or []:
+        fg = button.get("fg") or [0, 0, 0]
+        bgs = button.get("bgs") or [[255, 255, 255]]
+        ratio = min(_contrast_ratio(fg, bg) for bg in bgs)
+        font_size = float(button.get("fontSize") or 12)
+        weight = int(button.get("fontWeight") or 400)
+        large = font_size >= 18 or (font_size >= 14 and weight >= 700)
+        required = 3.0 if large else 4.5
+        passed = ratio + 0.02 >= required
+        entry = {
+            "text": button.get("text"),
+            "cls": button.get("cls"),
+            "ratio": round(ratio, 2),
+            "required": required,
+            "passed": passed,
+        }
+        rows.append(entry)
+        if scheme == "dark" and not passed:
+            failures.append(
+                f"{label}: dark button contrast too low for {entry['text']!r} "
+                f"({ratio:.2f} < {required}, cls={entry['cls']})"
+            )
+    if not rows:
+        failures.append(f"{label}: no visible text buttons for contrast check")
+    return rows
+
+
+def _inside_rect(inner: dict, outer: dict, tolerance: float = 2.0) -> bool:
+    return (
+        inner["left"] >= outer["left"] - tolerance
+        and inner["right"] <= outer["right"] + tolerance
+        and inner["top"] >= outer["top"] - tolerance
+        and inner["bottom"] <= outer["bottom"] + tolerance
+    )
+
+
+def _check_dismiss_layout(layout: dict, label: str, scheme: str, failures: list[str], contrast: list[dict]) -> None:
+    if not layout.get("found"):
+        failures.append(f"{label}: dismiss modal missing")
+        return
+    vw = layout["viewport"]["w"]
+    vh = layout["viewport"]["h"]
+    modal = layout["modal"]
+    if layout["docOverflow"] > 0 or layout["bodyOverflow"] > 0:
+        failures.append(f"{label}: document overflow doc={layout['docOverflow']} body={layout['bodyOverflow']}")
+    if modal["left"] < -1 or modal["right"] > vw + 1 or modal["top"] < -1 or modal["bottom"] > vh + 1:
+        failures.append(f"{label}: dismiss modal outside viewport {modal} in {vw}x{vh}")
+    if vw <= 420 and (modal["left"] < 7 or modal["right"] > vw - 7):
+        failures.append(f"{label}: dismiss modal lacks 8px side margins at {vw}px ({modal['left']}..{modal['right']})")
+    if layout["modalScrollWidth"] > layout["modalClientWidth"] + 1:
+        failures.append(
+            f"{label}: dismiss modal horizontal overflow ({layout['modalScrollWidth']} > {layout['modalClientWidth']})"
+        )
+    header = layout.get("header")
+    footer = layout.get("footer")
+    body = layout.get("body")
+    if not header or not footer or not body:
+        failures.append(f"{label}: dismiss modal chrome missing (header/footer/body)")
+        return
+    if not _inside_rect(header, modal) or not _inside_rect(footer, modal):
+        failures.append(f"{label}: dismiss header/footer outside modal")
+    if header["bottom"] > body["top"] + 1.5:
+        failures.append(f"{label}: dismiss header overlaps body ({header['bottom']} > {body['top']})")
+    if body["bottom"] > footer["top"] + 1.5:
+        failures.append(f"{label}: dismiss body overlaps footer ({body['bottom']} > {footer['top']})")
+    if footer["bottom"] > modal["bottom"] + 1.5:
+        failures.append(f"{label}: dismiss footer below modal ({footer['bottom']} > {modal['bottom']})")
+    scroll = layout["scroll"]
+    if scroll["overflowY"] not in ("auto", "scroll"):
+        failures.append(f"{label}: dismiss body overflow-y={scroll['overflowY']!r}")
+    if scroll["scrollWidth"] > scroll["clientWidth"] + 2:
+        failures.append(f"{label}: dismiss body horizontal overflow ({scroll['scrollWidth']} > {scroll['clientWidth']})")
+    if scroll["scrollHeight"] <= scroll["clientHeight"] + 1:
+        failures.append(
+            f"{label}: dismiss body did not enter local-scroll mode with both folds expanded "
+            f"({scroll['scrollHeight']} <= {scroll['clientHeight']})"
+        )
+    if scroll["scrollTopMoved"] <= 0:
+        failures.append(f"{label}: dismiss body could not scroll locally")
+    if not scroll["scrollStable"]:
+        failures.append(f"{label}: scrolling dismiss body moved fixed header/footer")
+
+    title = layout.get("title")
+    meta = layout.get("meta")
+    meta_span = layout.get("metaSpan")
+    snippet = layout.get("snippet")
+    for name, node in (("title", title), ("meta", meta), ("metaSpan", meta_span), ("snippet", snippet)):
+        if not node:
+            failures.append(f"{label}: long {name} element missing")
+            continue
+        if node["rect"]["width"] <= 0:
+            failures.append(f"{label}: long {name} has zero width")
+        if node["scrollWidth"] > node["clientWidth"] + 2:
+            failures.append(
+                f"{label}: long {name} overflows horizontally ({node['scrollWidth']} > {node['clientWidth']})"
+            )
+        if node["rect"]["right"] > modal["right"] + 1 or node["rect"]["left"] < modal["left"] - 1:
+            failures.append(f"{label}: long {name} leaves modal bounds")
+    if title and title["rect"]["height"] <= 22:
+        failures.append(f"{label}: long title did not wrap (height={title['rect']['height']})")
+    if snippet and snippet["rect"]["height"] <= 18:
+        failures.append(f"{label}: long snippet did not wrap (height={snippet['rect']['height']})")
+
+    chips = layout.get("chips") or []
+    if len(chips) != 3:
+        failures.append(f"{label}: expected 3 reason chips, got {len(chips)}")
+    for chip in chips:
+        if chip["text"] not in ("他人负责的分工", "无需我跟进", "纯背景/通知"):
+            failures.append(f"{label}: unexpected chip text {chip['text']!r}")
+        if chip["clipped"]:
+            failures.append(f"{label}: chip clipped {chip['text']!r}")
+        if chip["rect"]["left"] < modal["left"] - 1 or chip["rect"]["right"] > modal["right"] + 1:
+            failures.append(f"{label}: chip outside modal {chip['text']!r}")
+
+    folds = layout.get("folds") or []
+    if len(folds) != 2:
+        failures.append(f"{label}: expected 2 dismiss folds, got {len(folds)}")
+    else:
+        chat, more = folds[0], folds[1]
+        if chat["expanded"] != "true" or more["expanded"] != "true":
+            failures.append(f"{label}: both folds must be expanded together ({chat['expanded']}, {more['expanded']})")
+        if not chat["triggerText"].startswith("▾ 关联聊天 · ") or "条" not in chat["triggerText"]:
+            failures.append(f"{label}: chat fold label missing count ({chat['triggerText']!r})")
+        if not more["triggerText"].startswith("▾ 更多降噪选项"):
+            failures.append(f"{label}: more fold label unexpected ({more['triggerText']!r})")
+        for index, fold in enumerate(folds):
+            if not fold["panel"] or fold["panel"]["width"] <= 0:
+                failures.append(f"{label}: fold {index} panel missing")
+            elif fold["panelScrollWidth"] > fold["panelClientWidth"] + 2:
+                failures.append(
+                    f"{label}: fold {index} panel horizontal overflow "
+                    f"({fold['panelScrollWidth']} > {fold['panelClientWidth']})"
+                )
+
+    for control in layout.get("controls") or []:
+        if control["clipped"]:
+            failures.append(f"{label}: clipped dismiss control {control['text']!r}")
+        if control["rect"]["left"] < modal["left"] - 1 or control["rect"]["right"] > modal["right"] + 1:
+            failures.append(f"{label}: dismiss control outside modal {control['text']!r}")
+        if control["rect"]["right"] > vw + 1 or control["rect"]["left"] < -1:
+            failures.append(f"{label}: dismiss control horizontally offscreen {control['text']!r}")
+    close_buttons = [c for c in layout.get("controls") or [] if c.get("ariaLabel") == "关闭非待办窗口"]
+    if not close_buttons:
+        failures.append(f"{label}: dismiss close button missing")
+    else:
+        close = close_buttons[0]["rect"]
+        if close["right"] > modal["right"] + 1 or modal["right"] - close["right"] > 14:
+            failures.append(f"{label}: dismiss close button not right aligned ({close['right']} vs {modal['right']})")
+        if close["left"] < modal["left"] + modal["width"] * 0.6:
+            failures.append(f"{label}: dismiss close button not in header right area")
+    if scheme == "dark" and not contrast:
+        failures.append(f"{label}: dark dismiss contrast results missing")
+
+
+def _check_manager_layout(layout: dict, label: str, scheme: str, failures: list[str], contrast: list[dict]) -> None:
+    if not layout.get("found"):
+        failures.append(f"{label}: feedback manager missing")
+        return
+    vw = layout["viewport"]["w"]
+    vh = layout["viewport"]["h"]
+    modal = layout["modal"]
+    if layout["docOverflow"] > 0 or layout["bodyOverflow"] > 0:
+        failures.append(f"{label}: manager document overflow doc={layout['docOverflow']} body={layout['bodyOverflow']}")
+    if layout.get("insideSettings") or layout.get("settingsAncestor"):
+        failures.append(f"{label}: feedback manager mounted inside settings scroll/transform container")
+    if modal["left"] < -1 or modal["right"] > vw + 1 or modal["top"] < -1 or modal["bottom"] > vh + 1:
+        failures.append(f"{label}: manager outside viewport {modal} in {vw}x{vh}")
+    if vw <= 420 and (modal["left"] < 7 or modal["right"] > vw - 7):
+        failures.append(f"{label}: manager lacks 8px side margins at {vw}px ({modal['left']}..{modal['right']})")
+    for ancestor in layout.get("ancestors") or []:
+        if ancestor["transform"] not in ("none", ""):
+            failures.append(f"{label}: manager ancestor transform clips/hijacks ({ancestor['cls']})")
+        if ancestor["contain"] not in ("none", "") or ancestor["clipPath"] not in ("none", "") or ancestor["filter"] not in ("none", "") or ancestor["perspective"] not in ("none", ""):
+            failures.append(f"{label}: manager ancestor containing/clipping property ({ancestor['cls']})")
+        clips = any(
+            value in ("hidden", "clip", "auto", "scroll")
+            for value in (ancestor["overflow"], ancestor["overflowX"], ancestor["overflowY"])
+        )
+        # The untransformed root app shell uses overflow hidden for window
+        # chrome; the fixed backdrop/modal live in the viewport containing
+        # block and are not clipped by it (transformed ancestors are rejected
+        # above). Settings/scroll clipping is rejected via insideSettings.
+        is_root_shell = "qq-main-app" in (ancestor.get("cls") or "")
+        if clips and not is_root_shell and not _inside_rect(modal, ancestor["rect"], tolerance=1.5):
+            failures.append(
+                f"{label}: manager clipped by ancestor {ancestor['cls']!r} "
+                f"({modal['left']}..{modal['right']} vs {ancestor['rect']['left']}..{ancestor['rect']['right']})"
+            )
+    header = layout.get("header")
+    footer = layout.get("footer")
+    body = layout.get("body")
+    bar = layout.get("bar")
+    if not header or not footer or not body or not bar:
+        failures.append(f"{label}: manager chrome missing")
+        return
+    if not _inside_rect(header, modal) or not _inside_rect(footer, modal) or not _inside_rect(bar, modal):
+        failures.append(f"{label}: manager header/bar/footer outside modal")
+    if header["bottom"] > bar["top"] + 1.5 or bar["bottom"] > body["top"] + 1.5:
+        failures.append(f"{label}: manager toolbar overlaps body")
+    if body["bottom"] > footer["top"] + 1.5 or footer["bottom"] > modal["bottom"] + 1.5:
+        failures.append(f"{label}: manager footer overlaps/clips body ({body['bottom']} > {footer['top']})")
+    scroll = layout["scroll"]
+    if scroll["overflowY"] not in ("auto", "scroll"):
+        failures.append(f"{label}: manager body overflow-y={scroll['overflowY']!r}")
+    if scroll["scrollWidth"] > scroll["clientWidth"] + 2:
+        failures.append(f"{label}: manager body horizontal overflow ({scroll['scrollWidth']} > {scroll['clientWidth']})")
+    if scroll["scrollHeight"] <= scroll["clientHeight"] + 1:
+        failures.append(
+            f"{label}: manager body did not scroll locally ({scroll['scrollHeight']} <= {scroll['clientHeight']})"
+        )
+    if scroll["scrollTopMoved"] <= 0:
+        failures.append(f"{label}: manager body could not scroll locally")
+    if not scroll["scrollStable"]:
+        failures.append(f"{label}: scrolling manager body moved header/footer")
+
+    for control in layout.get("controls") or []:
+        if control["clipped"]:
+            failures.append(f"{label}: clipped manager control {control['text']!r}")
+        if control["rect"]["left"] < modal["left"] - 1 or control["rect"]["right"] > modal["right"] + 1:
+            failures.append(f"{label}: manager control outside modal {control['text']!r}")
+        if control["rect"]["right"] > vw + 1 or control["rect"]["left"] < -1:
+            failures.append(f"{label}: manager control horizontally offscreen {control['text']!r}")
+    search = layout.get("search")
+    group_filter = layout.get("groupFilter")
+    if not search or not group_filter:
+        failures.append(f"{label}: manager search/group filter missing")
+    else:
+        for item in (search, group_filter):
+            if item["left"] < modal["left"] - 1 or item["right"] > modal["right"] + 1:
+                failures.append(f"{label}: manager filter control outside modal")
+            if item["right"] > vw + 1:
+                failures.append(f"{label}: manager filter control offscreen")
+
+    row = layout.get("row")
+    main = layout.get("main")
+    actions = layout.get("actions")
+    if not row or not main or not actions:
+        failures.append(f"{label}: feedback row missing")
+    else:
+        if row["scrollWidth"] > row["clientWidth"] + 2:
+            failures.append(f"{label}: feedback row horizontal overflow ({row['scrollWidth']} > {row['clientWidth']})")
+        if not _inside_rect(actions["rect"], row["rect"], tolerance=2):
+            failures.append(f"{label}: feedback actions outside row")
+        if actions["scrollWidth"] > actions["clientWidth"] + 2:
+            failures.append(
+                f"{label}: feedback actions overflow ({actions['scrollWidth']} > {actions['clientWidth']})"
+            )
+        if vw <= 420:
+            if actions["rect"]["top"] < main["rect"]["bottom"] - 1:
+                failures.append(f"{label}: narrow manager actions did not wrap below content")
+            if abs(actions["rect"]["width"] - row["rect"]["width"]) > 24:
+                failures.append(f"{label}: narrow manager actions not full-width ({actions['rect']['width']} vs {row['rect']['width']})")
+        for name, node in (("title", layout.get("title")), ("group", layout.get("group")), ("reason", layout.get("reason"))):
+            if not node:
+                failures.append(f"{label}: feedback {name} missing")
+                continue
+            if node["scrollWidth"] > node["clientWidth"] + 2:
+                failures.append(
+                    f"{label}: feedback {name} overflows horizontally ({node['scrollWidth']} > {node['clientWidth']})"
+                )
+            if node["rect"]["right"] > row["rect"]["right"] + 1 or node["rect"]["left"] < row["rect"]["left"] - 1:
+                failures.append(f"{label}: feedback {name} leaves row bounds")
+    buttons = layout.get("buttons") or []
+    if "重新关联聊天" not in buttons:
+        failures.append(f"{label}: manager recapture action missing for reason_only record")
+    if scheme == "dark" and not contrast:
+        failures.append(f"{label}: dark manager contrast results missing")
+
+
+def _feedback_ime_check(page, label: str, report: dict, failures: list[str]) -> None:
+    result: dict = {"label": label}
+    report["feedback_ime"] = result
+    dismiss = page.locator(".qq-dismiss-modal")
+    reason = page.locator("#dismiss-reason")
+    result["initial_focus"] = page.evaluate(
+        "() => document.activeElement ? (document.activeElement.id || document.activeElement.tagName) : ''"
+    )
+    if result["initial_focus"] != "dismiss-reason":
+        failures.append(f"{label}: initial focus is {result['initial_focus']!r}, expected dismiss-reason")
+
+    reason.fill("组合输入测试")
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#dismiss-reason');
+          if (el) el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ce' }));
+        }"""
+    )
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(180)
+    still_open_plain = dismiss.count() == 1 and dismiss.is_visible()
+    page.keyboard.press("Meta+Enter")
+    page.wait_for_timeout(260)
+    still_open_meta = dismiss.count() == 1 and dismiss.is_visible()
+    result["composition_plain_enter_blocked"] = still_open_plain
+    result["composition_meta_enter_blocked"] = still_open_meta
+    if not still_open_plain:
+        failures.append(f"{label}: Enter during IME composition submitted/closed the dialog")
+    if not still_open_meta:
+        failures.append(f"{label}: Cmd+Enter during IME composition submitted/closed the dialog")
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#dismiss-reason');
+          if (el) el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'ce' }));
+        }"""
+    )
+    page.wait_for_timeout(60)
+
+    reason.fill("第一行")
+    reason.focus()
+    page.keyboard.press("Enter")
+    page.keyboard.type("第二行")
+    page.wait_for_timeout(120)
+    value_after_enter = reason.input_value()
+    result["plain_enter_value"] = value_after_enter
+    result["plain_enter_stayed_open"] = dismiss.count() == 1 and dismiss.is_visible()
+    if value_after_enter != "第一行\n第二行" or not result["plain_enter_stayed_open"]:
+        failures.append(f"{label}: plain Enter did not insert newline (value={value_after_enter!r})")
+
+    page.locator(".qq-dismiss-fold__trigger").nth(1).click()
+    keyword = page.locator("#dismiss-noise-keyword")
+    keyword.fill("组合关键词")
+    keyword.focus()
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#dismiss-noise-keyword');
+          if (el) el.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true, data: 'ce' }));
+        }"""
+    )
+    page.keyboard.press("Enter")
+    page.wait_for_timeout(220)
+    keyword_stayed_open = dismiss.count() == 1 and dismiss.is_visible()
+    keyword_value = keyword.input_value()
+    result["keyword_composition_enter_blocked"] = keyword_stayed_open and keyword_value == "组合关键词"
+    if not keyword_stayed_open:
+        failures.append(f"{label}: Enter during keyword IME composition submitted the form")
+    if keyword_value != "组合关键词":
+        failures.append(f"{label}: keyword input changed during composition ({keyword_value!r})")
+    page.evaluate(
+        """() => {
+          const el = document.querySelector('#dismiss-noise-keyword');
+          if (el) el.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true, data: 'ce' }));
+        }"""
+    )
+    page.wait_for_timeout(60)
+
+    reason.focus()
+    page.keyboard.press("Meta+Enter")
+    page.wait_for_selector(".qq-undo-bar", state="visible", timeout=6000)
+    observed_at = time.time()
+    undo = page.evaluate(UNDO_BAR_JS)
+    timer = undo.get("timer") or {}
+    result["meta_enter_submitted"] = bool(undo.get("found"))
+    result["undo_timer_duration_ms"] = timer.get("inlineDurationMs")
+    result["undo_timer_observed_delay_ms"] = timer.get("inlineDelayMs")
+    if not undo.get("found"):
+        failures.append(f"{label}: Cmd+Enter did not submit the dismiss form")
+        return
+    if abs(float(timer.get("inlineDurationMs") or 0) - 8000.0) > 1.0:
+        failures.append(f"{label}: UndoBar duration expected 8000ms, got {timer.get('inlineDurationMs')}")
+    try:
+        page.wait_for_selector(".qq-undo-bar", state="detached", timeout=10000)
+    except Exception as exc:
+        failures.append(f"{label}: UndoBar did not expire within timeout: {exc}")
+        return
+    elapsed = (time.time() - observed_at) * 1000.0
+    observed_delay = abs(float(timer.get("inlineDelayMs") or 0))
+    total_ms = elapsed + observed_delay
+    result["undo_expire_elapsed_ms"] = round(elapsed)
+    result["undo_expire_total_ms"] = round(total_ms)
+    if total_ms < 7000 or total_ms > 9500:
+        failures.append(f"{label}: UndoBar visible window off expected 8000ms (total={total_ms:.0f}ms)")
+    toast_texts = page.evaluate("() => Array.from(document.querySelectorAll('.qq-toast')).map(e => (e.textContent||'').trim())")
+    trailing = [text for text in toast_texts if "已标记为非待办" in text]
+    if trailing:
+        failures.append(f"{label}: redundant dismiss toast after countdown ({trailing})")
+
+
+def run_feedback_audit(browser, base_url: str, report: dict, failures: list[str]) -> None:
+    print("ui_motion_audit: [7/7] dismiss feedback dialog / manager / UndoBar audit")
+    results: list[dict] = []
+    report["feedback_ui"] = results
+    for scheme in ("light", "dark"):
+        for name, width, height in FEEDBACK_VIEWPORTS:
+            label = f"feedback:{scheme}:{name}"
+            ctx = browser.new_context(device_scale_factor=2, color_scheme=scheme)
+            try:
+                page = _open_page(
+                    ctx,
+                    base_url,
+                    "#/main",
+                    width,
+                    height,
+                    label,
+                    report["console_errors"],
+                    report["page_errors"],
+                    wait_selector=".qq-task-card",
+                )
+                page.wait_for_timeout(220)
+                noise_btn = page.locator('.qq-task-card[data-platform="wechat"] .qq-card-action--noise').first
+                if noise_btn.count() == 0:
+                    failures.append(f"{label}: no WeChat task dismiss button found")
+                    page.close()
+                    continue
+                noise_btn.click()
+                page.wait_for_selector('.qq-dismiss-modal[data-mode="v2"]', state="visible", timeout=5000)
+                page.wait_for_timeout(260)
+
+                pre = page.evaluate(
+                    """() => {
+                      const modal = document.querySelector('.qq-dismiss-modal');
+                      if (!modal) return { found: false };
+                      const triggers = Array.from(modal.querySelectorAll('.qq-dismiss-fold__trigger')).map((el) => (el.textContent || '').trim());
+                      const chips = Array.from(modal.querySelectorAll('.qq-dismiss-chip')).map((el) => (el.textContent || '').trim());
+                      const ta = modal.querySelector('#dismiss-reason');
+                      const label = modal.querySelector('label[for="dismiss-reason"]');
+                      return {
+                        found: true,
+                        triggers,
+                        chips,
+                        hasChatFoldBeforeReason: Boolean(modal.querySelector('.qq-dismiss-fold__trigger') && triggers.some((t) => t.includes('关联聊天'))),
+                        placeholder: ta ? ta.getAttribute('placeholder') : '',
+                        rows: ta ? ta.getAttribute('rows') : '',
+                        reasonLabel: label ? (label.textContent || '').trim() : '',
+                        activeId: document.activeElement ? document.activeElement.id : '',
+                      };
+                    }"""
+                )
+                if not pre.get("found"):
+                    failures.append(f"{label}: dismiss modal disappeared before checks")
+                    page.close()
+                    continue
+                if pre.get("activeId") != "dismiss-reason":
+                    failures.append(f"{label}: default focus not on reason textarea ({pre.get('activeId')!r})")
+                if pre.get("reasonLabel") != "原因（可选，供 AI 参考）":
+                    failures.append(f"{label}: reason label mismatch {pre.get('reasonLabel')!r}")
+                if pre.get("placeholder") != "例如：报价和合同由销售负责，我只负责技术方案":
+                    failures.append(f"{label}: reason placeholder mismatch {pre.get('placeholder')!r}")
+                if pre.get("rows") != "3":
+                    failures.append(f"{label}: reason textarea rows expected 3, got {pre.get('rows')!r}")
+                if sorted(pre.get("chips") or []) != sorted(["他人负责的分工", "无需我跟进", "纯背景/通知"]):
+                    failures.append(f"{label}: reason chips mismatch {pre.get('chips')!r}")
+                if pre.get("hasChatFoldBeforeReason"):
+                    failures.append(f"{label}: chat fold should stay hidden before reason is filled")
+                if (pre.get("triggers") or []) != ["▸ 更多降噪选项"]:
+                    failures.append(f"{label}: more fold should default collapsed ({pre.get('triggers')!r})")
+
+                reason = page.locator("#dismiss-reason")
+                reason.fill(FEEDBACK_REASON_160)
+                page.wait_for_timeout(140)
+                filled = page.evaluate(
+                    """() => {
+                      const ta = document.querySelector('#dismiss-reason');
+                      const counter = document.querySelector('.qq-dismiss-modal .qq-form-counter');
+                      const triggers = Array.from(document.querySelectorAll('.qq-dismiss-modal .qq-dismiss-fold__trigger')).map((el) => (el.textContent || '').trim());
+                      return {
+                        value: ta ? ta.value : '',
+                        codePoints: ta ? Array.from(ta.value).length : 0,
+                        counter: counter ? (counter.textContent || '').trim() : '',
+                        triggers,
+                      };
+                    }"""
+                )
+                if filled["codePoints"] != 160 or filled["counter"] != "160/160":
+                    failures.append(
+                        f"{label}: 160 code-point reason mishandled (len={filled['codePoints']}, counter={filled['counter']!r})"
+                    )
+                if filled["triggers"] != ["▸ 关联聊天", "▸ 更多降噪选项"]:
+                    failures.append(f"{label}: collapse labels before expansion mismatch ({filled['triggers']!r})")
+
+                page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(0).click()
+                page.wait_for_function(
+                    """() => {
+                      const t = document.querySelectorAll('.qq-dismiss-modal .qq-dismiss-fold__trigger')[0];
+                      return Boolean(t && /^▾ 关联聊天 · \\d+ 条$/.test((t.textContent || '').trim()));
+                    }""",
+                    timeout=5000,
+                )
+                page.wait_for_selector(".qq-dismiss-modal .qq-dismiss-snippet", state="visible", timeout=4000)
+                page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(1).click()
+                page.wait_for_timeout(140)
+                keyword_input = page.locator("#dismiss-noise-keyword")
+                keyword_input.fill(FEEDBACK_KEYWORD_64)
+                page.wait_for_timeout(80)
+                keyword_len = page.evaluate(
+                    "() => Array.from(document.querySelector('#dismiss-noise-keyword').value).length"
+                )
+                if keyword_len != 64:
+                    failures.append(f"{label}: keyword code-point clamp failed (len={keyword_len})")
+                more_panel = page.locator(".qq-dismiss-modal .qq-dismiss-fold").nth(1)
+                more_panel.locator('input[type="checkbox"]').first.check()
+                page.wait_for_timeout(80)
+                page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(1).click()
+                page.wait_for_timeout(100)
+                summary = page.evaluate(
+                    """() => {
+                      const triggers = Array.from(document.querySelectorAll('.qq-dismiss-modal .qq-dismiss-fold__trigger')).map((el) => (el.textContent || '').trim());
+                      const expanded = Array.from(document.querySelectorAll('.qq-dismiss-modal .qq-dismiss-fold__trigger')).map((el) => el.getAttribute('aria-expanded'));
+                      return { triggers, expanded };
+                    }"""
+                )
+                expected_summary = "▸ 更多降噪选项 · 将屏蔽会话 · 将添加关键词"
+                if summary["triggers"][1] != expected_summary:
+                    failures.append(f"{label}: collapsed more-options summary mismatch {summary['triggers'][1]!r}")
+                if summary["expanded"][0] != "true" or summary["expanded"][1] != "false":
+                    failures.append(f"{label}: fold state after summary check unexpected ({summary['expanded']})")
+                page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(1).click()
+                page.wait_for_timeout(120)
+
+                # Inject long anonymized title/chat/snippet text to stress wrapping in the real dialog.
+                page.evaluate(
+                    """(payload) => {
+                      const modal = document.querySelector('.qq-dismiss-modal');
+                      if (!modal) return;
+                      const title = modal.querySelector('.qq-dismiss-task__title');
+                      if (title) { title.textContent = payload.title; title.setAttribute('title', payload.title); }
+                      const metaSpan = modal.querySelector('.qq-dismiss-task__meta span');
+                      if (metaSpan) metaSpan.textContent = '来源会话：' + payload.chat;
+                      const snippet = modal.querySelector('.qq-dismiss-snippet__text');
+                      if (snippet) snippet.textContent = payload.snippet;
+                    }""",
+                    {"title": LONG_FEEDBACK_TITLE, "chat": LONG_FEEDBACK_CHAT, "snippet": LONG_FEEDBACK_SNIPPET},
+                )
+                page.wait_for_timeout(120)
+                modal_layout = page.evaluate(DISMISS_LAYOUT_JS)
+                modal_contrast = _check_feedback_button_contrast(
+                    page, ".qq-dismiss-modal", f"{label}:dismiss-contrast", scheme, failures
+                )
+                _check_dismiss_layout(modal_layout, f"{label}:dismiss", scheme, failures, modal_contrast)
+                modal_dom = _audit_dom(page, f"{label}:dismiss")
+                if modal_dom["docOverflow"] > 0 or modal_dom["bodyOverflow"] > 0:
+                    failures.append(
+                        f"{label}: dismiss page overflow doc={modal_dom['docOverflow']} body={modal_dom['bodyOverflow']}"
+                    )
+                if modal_dom["clippedButtons"]:
+                    failures.append(f"{label}: dismiss clippedButtons={modal_dom['clippedButtons'][:2]}")
+                if modal_dom["offscreen"]:
+                    failures.append(f"{label}: dismiss offscreen={modal_dom['offscreen'][:2]}")
+
+                # Switch the dialog to reason-only before submit so the manager row exercises recapture.
+                reason_only_cb = page.locator(".qq-dismiss-modal .qq-dismiss-check", has_text="仅保存原因").locator('input[type="checkbox"]')
+                if reason_only_cb.count() == 0:
+                    failures.append(f"{label}: reason-only checkbox missing in chat fold")
+                else:
+                    reason_only_cb.first.check()
+                    page.wait_for_timeout(100)
+
+                page.locator('.qq-dismiss-modal button[type="submit"]').click()
+                page.wait_for_selector('.qq-dismiss-modal', state="detached", timeout=6000)
+                page.wait_for_selector('.qq-undo-bar', state="visible", timeout=6000)
+                page.wait_for_timeout(120)
+                undo = page.evaluate(UNDO_BAR_JS)
+                undo_timer = undo.get("timer") or {}
+                if not undo.get("found"):
+                    failures.append(f"{label}: UndoBar not shown after dismiss")
+                else:
+                    if undo.get("toastCount", 0) != 0 or any("已标记为非待办" in t for t in undo.get("toastTexts") or []):
+                        failures.append(f"{label}: duplicate toast shown alongside UndoBar ({undo.get('toastTexts')})")
+                    if undo.get("buttonText") != "撤销 (⌘Z)":
+                        failures.append(f"{label}: UndoBar button label unexpected {undo.get('buttonText')!r}")
+                    if undo.get("conflict") != "false":
+                        failures.append(f"{label}: fresh UndoBar marked conflict")
+                    if undo.get("opId") in ("", None):
+                        failures.append(f"{label}: UndoBar lacks op id")
+                    urect = undo.get("rect") or {}
+                    if urect.get("left", 0) < -1 or urect.get("right", 0) > width + 1:
+                        failures.append(f"{label}: UndoBar horizontally offscreen")
+                    if "qq-undo-countdown" not in (undo_timer.get("animationName") or ""):
+                        failures.append(f"{label}: UndoBar timer animation missing ({undo_timer.get('animationName')!r})")
+                    inline_dur = float(undo_timer.get("inlineDurationMs") or 0)
+                    computed_dur = float(undo_timer.get("computedDurationMs") or 0)
+                    inline_delay = float(undo_timer.get("inlineDelayMs") or 0)
+                    computed_delay = float(undo_timer.get("computedDelayMs") or 0)
+                    if not (0 < inline_dur <= 8000 + 1):
+                        failures.append(f"{label}: UndoBar inline duration out of range ({inline_dur}ms)")
+                    if abs(computed_dur - inline_dur) > 25:
+                        failures.append(f"{label}: UndoBar computed duration {computed_dur}ms != inline {inline_dur}ms")
+                    if inline_delay > 0 or computed_delay > 0:
+                        failures.append(f"{label}: UndoBar animation delay not negative ({inline_delay}, {computed_delay})")
+                    trect = undo_timer.get("rect") or {}
+                    if trect.get("width", 0) <= 0 or trect.get("left", 0) < urect.get("left", 0) - 1 or trect.get("right", 0) > urect.get("right", 0) + 1:
+                        failures.append(f"{label}: UndoBar timer bar outside bar bounds")
+                    if undo_timer.get("transform") in (None, "", "none"):
+                        failures.append(f"{label}: UndoBar timer not animated via transform")
+
+                page.locator('.qq-toolbar__item[data-action="sync-settings"]').first.click()
+                page.wait_for_selector(".qq-settings", state="visible", timeout=5000)
+                page.wait_for_timeout(220)
+                page.locator('[data-settings-tab="ai"]').first.click()
+                page.wait_for_timeout(260)
+                entry_text = page.evaluate(
+                    """() => {
+                      const row = document.querySelector('.qq-feedback-manage-row');
+                      const btn = row ? row.querySelector('.qq-feedback-manage-row__btn') : null;
+                      const undo = document.querySelector('.qq-undo-bar');
+                      return {
+                        row: row ? (row.textContent || '').trim() : '',
+                        btn: btn ? (btn.textContent || '').trim() : '',
+                        undoPresent: Boolean(undo),
+                        undoOp: undo ? undo.getAttribute('data-op-id') || '' : '',
+                      };
+                    }"""
+                )
+                if "非待办记录 · 1 条" not in entry_text["row"] or entry_text["btn"] != "管理记录 ›":
+                    failures.append(f"{label}: settings feedback entry mismatch ({entry_text['row']!r})")
+                if not entry_text["undoPresent"]:
+                    failures.append(f"{label}: UndoBar lost after navigating to Settings")
+                elif undo.get("found") and entry_text["undoOp"] != undo.get("opId"):
+                    failures.append(f"{label}: UndoBar op changed across Settings navigation")
+
+                page.locator(".qq-feedback-manage-row__btn").click()
+                page.wait_for_selector(".qq-feedback-manager", state="visible", timeout=5000)
+                page.wait_for_selector(".qq-feedback-row", state="visible", timeout=5000)
+                page.wait_for_timeout(260)
+                page.evaluate(
+                    """(payload) => {
+                      const row = document.querySelector('.qq-feedback-row');
+                      if (!row) return;
+                      const title = row.querySelector('.qq-feedback-row__title');
+                      const group = row.querySelector('.qq-feedback-row__group');
+                      const reason = row.querySelector('.qq-feedback-row__reason');
+                      if (title) title.textContent = payload.title;
+                      if (group) group.textContent = payload.chat;
+                      if (reason) reason.textContent = payload.reason;
+                    }""",
+                    {"title": LONG_FEEDBACK_TITLE, "chat": LONG_FEEDBACK_CHAT, "reason": LONG_FEEDBACK_REASON},
+                )
+                page.wait_for_timeout(120)
+                manager_layout = page.evaluate(MANAGER_LAYOUT_JS)
+                manager_contrast = _check_feedback_button_contrast(
+                    page, ".qq-feedback-manager", f"{label}:manager-contrast", scheme, failures
+                )
+                _check_manager_layout(manager_layout, f"{label}:manager", scheme, failures, manager_contrast)
+                manager_dom = _audit_dom(page, f"{label}:manager")
+                if manager_dom["docOverflow"] > 0 or manager_dom["bodyOverflow"] > 0:
+                    failures.append(
+                        f"{label}: manager page overflow doc={manager_dom['docOverflow']} body={manager_dom['bodyOverflow']}"
+                    )
+                if manager_dom["clippedButtons"]:
+                    failures.append(f"{label}: manager clippedButtons={manager_dom['clippedButtons'][:2]}")
+                if manager_dom["offscreen"]:
+                    failures.append(f"{label}: manager offscreen={manager_dom['offscreen'][:2]}")
+
+                results.append(
+                    {
+                        "label": label,
+                        "scheme": scheme,
+                        "viewport": name,
+                        "dismiss": {
+                            "modal": modal_layout.get("modal"),
+                            "bodyScroll": modal_layout.get("scroll"),
+                            "foldTriggers": [f.get("triggerText") for f in modal_layout.get("folds") or []],
+                            "contrastMin": min([c["ratio"] for c in modal_contrast] or [0]),
+                        },
+                        "undo": {
+                            "found": undo.get("found"),
+                            "durationMs": undo_timer.get("inlineDurationMs"),
+                            "computedDurationMs": undo_timer.get("computedDurationMs"),
+                            "delayMs": undo_timer.get("inlineDelayMs"),
+                        },
+                        "manager": {
+                            "modal": manager_layout.get("modal"),
+                            "bodyScroll": manager_layout.get("scroll"),
+                            "buttons": manager_layout.get("buttons"),
+                            "contrastMin": min([c["ratio"] for c in manager_contrast] or [0]),
+                            "insideSettings": manager_layout.get("insideSettings"),
+                        },
+                    }
+                )
+                print(
+                    f"ui_motion_audit: {label} -> dismiss-scroll={modal_layout.get('scroll', {}).get('scrollHeight')}/{modal_layout.get('scroll', {}).get('clientHeight')} "
+                    f"undo={undo_timer.get('inlineDurationMs')}ms manager-scroll={manager_layout.get('scroll', {}).get('scrollHeight')}/{manager_layout.get('scroll', {}).get('clientHeight')} "
+                    f"contrast={min([c['ratio'] for c in modal_contrast + manager_contrast] or [0]):.2f}"
+                )
+
+                page.keyboard.press("Escape")
+                page.wait_for_selector(".qq-feedback-manager", state="detached", timeout=4000)
+                page.wait_for_timeout(120)
+                focus_after = page.evaluate(
+                    """() => {
+                      const el = document.activeElement;
+                      return el ? { tag: el.tagName, cls: typeof el.className === 'string' ? el.className : '', text: (el.textContent || '').trim() } : null;
+                    }"""
+                )
+                results[-1]["focusRestored"] = focus_after
+                if not focus_after or "qq-feedback-manage-row__btn" not in (focus_after.get("cls") or ""):
+                    failures.append(f"{label}: focus not returned to management entry after closing manager ({focus_after})")
+                page.close()
+            except Exception as exc:
+                failures.append(f"{label}: {type(exc).__name__}: {exc}")
+                print(f"ui_motion_audit: {label} FAILED: {exc}")
+            finally:
+                ctx.close()
+
+
+def run_feedback_ime_audit(browser, base_url: str, report: dict, failures: list[str]) -> None:
+    print("ui_motion_audit: IME guard + UndoBar expiry audit")
+    ctx = browser.new_context(device_scale_factor=2, color_scheme="light")
+    try:
+        page = _open_page(
+            ctx,
+            base_url,
+            "#/main",
+            1160,
+            740,
+            "feedback_ime",
+            report["console_errors"],
+            report["page_errors"],
+            wait_selector=".qq-task-card",
+        )
+        page.wait_for_timeout(200)
+        page.locator('.qq-task-card[data-platform="wechat"] .qq-card-action--noise').first.click()
+        page.wait_for_selector('.qq-dismiss-modal[data-mode="v2"]', state="visible", timeout=5000)
+        page.wait_for_timeout(200)
+        _feedback_ime_check(page, "feedback_ime", report, failures)
+        page.close()
+    except Exception as exc:
+        failures.append(f"feedback_ime: {type(exc).__name__}: {exc}")
+        print(f"ui_motion_audit: feedback_ime FAILED: {exc}")
+    finally:
+        ctx.close()
+
+
+def run_feedback_reduced_motion(browser, base_url: str, report: dict, failures: list[str]) -> None:
+    print("ui_motion_audit: v2 feedback reduced-motion audit")
+    result: dict = {}
+    report["feedback_reduced_motion"] = result
+    ctx = browser.new_context(device_scale_factor=2, reduced_motion="reduce", color_scheme="light")
+    try:
+        page = _open_page(
+            ctx,
+            base_url,
+            "#/main",
+            980,
+            640,
+            "feedback_reduced_motion",
+            report["console_errors"],
+            report["page_errors"],
+            wait_selector=".qq-task-card",
+        )
+        page.wait_for_timeout(200)
+        page.locator('.qq-task-card[data-platform="wechat"] .qq-card-action--noise').first.click()
+        page.wait_for_selector('.qq-dismiss-modal[data-mode="v2"]', state="visible", timeout=5000)
+        page.locator("#dismiss-reason").fill("减弱动效测试")
+        page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(0).click()
+        page.wait_for_selector(".qq-dismiss-modal .qq-dismiss-snippet", state="visible", timeout=4000)
+        page.locator(".qq-dismiss-modal .qq-dismiss-fold__trigger").nth(1).click()
+        page.wait_for_timeout(180)
+        modal_styles = page.evaluate(
+            """() => {
+              const read = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const cs = getComputedStyle(el);
+                return {
+                  transitionDuration: cs.transitionDuration,
+                  transitionProperty: cs.transitionProperty,
+                  animationDuration: cs.animationDuration,
+                  animationName: cs.animationName,
+                };
+              };
+              return {
+                matches: window.matchMedia('(prefers-reduced-motion: reduce)').matches,
+                backdrop: read('.qq-dialog-backdrop'),
+                modal: read('.qq-dismiss-modal'),
+                chip: read('.qq-dismiss-chip'),
+                fold: read('.qq-dismiss-fold__trigger'),
+              };
+            }"""
+        )
+        result["media_matches"] = modal_styles.get("matches")
+        result["modal_durations"] = modal_styles
+        if not modal_styles.get("matches"):
+            failures.append("feedback_reduced_motion: reduced-motion media query did not match")
+        for key in ("backdrop", "modal", "chip", "fold"):
+            entry = modal_styles.get(key) or {}
+            td = max(_durations(entry.get("transitionDuration", "0s")))
+            ad = max(_durations(entry.get("animationDuration", "0s")))
+            if td > 0.09:
+                failures.append(f"feedback_reduced_motion: {key} transitionDuration too long ({entry.get('transitionDuration')})")
+            if ad > 0.09:
+                failures.append(f"feedback_reduced_motion: {key} animationDuration too long ({entry.get('animationDuration')})")
+        modal_dom = _audit_dom(page, "feedback_reduced_motion:dismiss")
+        if modal_dom["docOverflow"] > 0 or modal_dom["bodyOverflow"] > 0:
+            failures.append(
+                f"feedback_reduced_motion: dismiss overflow doc={modal_dom['docOverflow']} body={modal_dom['bodyOverflow']}"
+            )
+        if modal_dom["clippedButtons"]:
+            failures.append(f"feedback_reduced_motion: dismiss clippedButtons={len(modal_dom['clippedButtons'])}")
+        if modal_dom["offscreen"]:
+            failures.append(f"feedback_reduced_motion: dismiss offscreen={len(modal_dom['offscreen'])}")
+
+        page.locator('.qq-dismiss-modal button[type="submit"]').click()
+        page.wait_for_selector(".qq-undo-bar", state="visible", timeout=6000)
+        page.wait_for_timeout(100)
+        undo_styles = page.evaluate(
+            """() => {
+              const read = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const cs = getComputedStyle(el);
+                return { transitionDuration: cs.transitionDuration, animationDuration: cs.animationDuration };
+              };
+              return {
+                timer: read('.qq-undo-bar__timer'),
+                btn: read('.qq-undo-bar__btn'),
+                close: read('.qq-undo-bar__close'),
+                bar: read('.qq-undo-bar'),
+              };
+            }"""
+        )
+        result["undo_durations"] = undo_styles
+        timer_entry = undo_styles.get("timer") or {}
+        if max(_durations(timer_entry.get("animationDuration", "0s"))) > 0.09:
+            failures.append(
+                f"feedback_reduced_motion: UndoBar timer animationDuration too long ({timer_entry.get('animationDuration')})"
+            )
+        for key in ("btn", "close"):
+            entry = undo_styles.get(key) or {}
+            if max(_durations(entry.get("transitionDuration", "0s"))) > 0.09:
+                failures.append(
+                    f"feedback_reduced_motion: UndoBar {key} transitionDuration too long ({entry.get('transitionDuration')})"
+                )
+
+        page.locator('.qq-toolbar__item[data-action="sync-settings"]').first.click()
+        page.wait_for_selector(".qq-settings", state="visible", timeout=5000)
+        page.wait_for_timeout(150)
+        page.locator('[data-settings-tab="ai"]').first.click()
+        page.wait_for_timeout(200)
+        entry_btn = page.evaluate(
+            """() => {
+              const el = document.querySelector('.qq-feedback-manage-row__btn');
+              if (!el) return null;
+              const cs = getComputedStyle(el);
+              return { transitionDuration: cs.transitionDuration, animationDuration: cs.animationDuration };
+            }"""
+        )
+        result["entry_btn_durations"] = entry_btn
+        if entry_btn and max(_durations(entry_btn.get("transitionDuration", "0s"))) > 0.09:
+            failures.append(
+                f"feedback_reduced_motion: settings entry button transitionDuration too long ({entry_btn.get('transitionDuration')})"
+            )
+        page.locator(".qq-feedback-manage-row__btn").click()
+        page.wait_for_selector(".qq-feedback-manager", state="visible", timeout=5000)
+        page.wait_for_timeout(180)
+        manager_styles = page.evaluate(
+            """() => {
+              const read = (sel) => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                const cs = getComputedStyle(el);
+                return { transitionDuration: cs.transitionDuration, animationDuration: cs.animationDuration };
+              };
+              return {
+                modal: read('.qq-feedback-manager'),
+                btn: read('.qq-feedback-row__actions .qq-btn'),
+              };
+            }"""
+        )
+        result["manager_durations"] = manager_styles
+        for key in ("modal", "btn"):
+            entry = manager_styles.get(key) or {}
+            td = max(_durations(entry.get("transitionDuration", "0s")))
+            ad = max(_durations(entry.get("animationDuration", "0s")))
+            if td > 0.09 or ad > 0.09:
+                failures.append(
+                    f"feedback_reduced_motion: manager {key} duration too long (t={entry.get('transitionDuration')}, a={entry.get('animationDuration')})"
+                )
+        manager_dom = _audit_dom(page, "feedback_reduced_motion:manager")
+        if manager_dom["docOverflow"] > 0 or manager_dom["bodyOverflow"] > 0:
+            failures.append(
+                f"feedback_reduced_motion: manager overflow doc={manager_dom['docOverflow']} body={manager_dom['bodyOverflow']}"
+            )
+        if manager_dom["clippedButtons"]:
+            failures.append(f"feedback_reduced_motion: manager clippedButtons={len(manager_dom['clippedButtons'])}")
+        if manager_dom["offscreen"]:
+            failures.append(f"feedback_reduced_motion: manager offscreen={len(manager_dom['offscreen'])}")
+        print(
+            f"ui_motion_audit: feedback-reduced-motion -> matches={modal_styles.get('matches')} "
+            f"modalT={modal_styles.get('modal', {}).get('transitionDuration')} modalA={modal_styles.get('modal', {}).get('animationDuration')} "
+            f"undoTimerA={timer_entry.get('animationDuration')}"
+        )
+        page.close()
+    except Exception as exc:
+        failures.append(f"feedback_reduced_motion: {type(exc).__name__}: {exc}")
+        print(f"ui_motion_audit: feedback_reduced_motion FAILED: {exc}")
+    finally:
+        ctx.close()
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -1385,6 +2656,9 @@ def main() -> int:
         "matrix": [],
         "theme_guard": [],
         "mcp_settings": [],
+        "feedback_ui": [],
+        "feedback_ime": {},
+        "feedback_reduced_motion": {},
     }
     failures: list[str] = []
     try:
@@ -1450,6 +2724,21 @@ def main() -> int:
                 except Exception as exc:
                     failures.append(f"mcp_settings: {type(exc).__name__}: {exc}")
                     print(f"ui_motion_audit: mcp_settings FAILED: {exc}")
+                try:
+                    run_feedback_audit(browser, base_url, report, failures)
+                except Exception as exc:
+                    failures.append(f"feedback_ui: {type(exc).__name__}: {exc}")
+                    print(f"ui_motion_audit: feedback_ui FAILED: {exc}")
+                try:
+                    run_feedback_ime_audit(browser, base_url, report, failures)
+                except Exception as exc:
+                    failures.append(f"feedback_ime: {type(exc).__name__}: {exc}")
+                    print(f"ui_motion_audit: feedback_ime FAILED: {exc}")
+                try:
+                    run_feedback_reduced_motion(browser, base_url, report, failures)
+                except Exception as exc:
+                    failures.append(f"feedback_reduced_motion: {type(exc).__name__}: {exc}")
+                    print(f"ui_motion_audit: feedback_reduced_motion FAILED: {exc}")
             finally:
                 browser.close()
     finally:

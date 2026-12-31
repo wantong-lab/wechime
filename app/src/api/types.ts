@@ -42,10 +42,17 @@ export interface Task {
   sourceAccount?: string | null;
   /** Original calendar deadline date (`YYYY-MM-DD`) before relative re-parsing. */
   deadlineDate?: string | null;
+  /** Immutable original WeChat message anchors (0 = legacy unknown). */
+  originSourceSeq?: number | null;
+  originSourceTime?: number | null;
+  /** Server-computed task revision digest used for optimistic concurrency. */
+  taskRevision?: string | null;
   createdAt: string | null;
   updatedAt: string | null;
   completedAt: string | null;
 }
+
+export type CoreCapabilities = Record<string, number>;
 
 export interface HealthResponse {
   ok: boolean;
@@ -61,6 +68,8 @@ export interface HealthResponse {
   deferredSessions?: number;
   /** Active sessions deferred by the most recent sync run. */
   lastRunSessionsDeferred?: number;
+  /** Capability negotiation flags (e.g. dismiss_feedback / dismiss_undo). */
+  capabilities?: CoreCapabilities;
 }
 
 /** Read-only `GET /v1/sync/coverage` snapshot. */
@@ -129,6 +138,176 @@ export interface DismissTaskResult {
   addedKeyword: string | null;
 }
 
+export type DismissContextMode = 'fresh' | 'preview_matched' | 'reason_only';
+
+export type DismissContextStatus =
+  | 'captured'
+  | 'anchor_missing'
+  | 'unavailable'
+  | 'unsupported'
+  | 'legacy_unverified'
+  | (string & {});
+
+/** One anonymized strict-context snippet (roles are `self` / `other_N`). */
+export interface DismissContextMessage {
+  role: string;
+  sender: string;
+  senderName: string;
+  isSelf: boolean;
+  isAnchor: boolean;
+  content: string;
+  seq: number;
+  time: number;
+  timeIso?: string;
+  msgType: number;
+  appMsgType?: number;
+}
+
+export interface TaskDismissContextPreview {
+  taskRevision: string;
+  contextStatus: DismissContextStatus;
+  contextDigest: string;
+  messages: DismissContextMessage[];
+}
+
+export interface DismissWithFeedbackInput {
+  request_id: string;
+  expected_task_revision: string;
+  reason: string;
+  context_mode: DismissContextMode;
+  include_legacy_context?: boolean;
+  expected_context_digest?: string;
+  mute_chat?: boolean;
+  noise_keyword?: string;
+}
+
+export interface DismissFeedbackSummary {
+  id: string;
+  revision: number;
+}
+
+export interface DismissUndoReceipt {
+  operationId: string;
+  expiresAt: number;
+  feedbackId: string;
+  feedbackRevision: number;
+}
+
+export interface CommittedDismissResult {
+  operationState: 'committed';
+  ok: true;
+  dismissed: true;
+  operationId: string;
+  taskId: string;
+  feedbackId: string;
+  feedback: DismissFeedbackSummary;
+  contextStatus: DismissContextStatus;
+  contextCount: number;
+  mutedChat: string | null;
+  addedKeyword: string | null;
+  configChanged: boolean;
+  undo: DismissUndoReceipt;
+  serverNow: number;
+}
+
+export interface UndoneDismissReplayResult {
+  operationState: 'undone';
+  ok: true;
+  alreadyUndone: true;
+  dismissed: false;
+  restored: false;
+  feedbackRemoved: false;
+  operationId: string;
+  taskId: string;
+  feedbackId: string;
+  serverNow: number;
+}
+
+export type DismissWithFeedbackResult = CommittedDismissResult | UndoneDismissReplayResult;
+
+export interface UndoDismissOperationInput {
+  keep_feedback?: boolean;
+}
+
+export interface UndoDismissOperationResult {
+  ok: boolean;
+  operationState: 'undone';
+  alreadyUndone: boolean;
+  restored: boolean;
+  feedbackRemoved: boolean;
+  operationId: string;
+  taskId: string;
+  feedbackId: string;
+  task?: Task;
+  taskRevision?: string;
+  serverNow: number;
+}
+
+export interface DismissFeedbackItem {
+  id: string;
+  operationId: string;
+  sourceTaskId: string;
+  sourceAccount: string;
+  sourceTalker: string;
+  sourceTalkerName: string;
+  sourceSeq: number;
+  sourceTime: number;
+  taskTitle: string;
+  reason: string;
+  scope: string;
+  contextStatus: DismissContextStatus;
+  contextVersion: number;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+  revision: number;
+  messages: DismissContextMessage[];
+  contextDigest: string;
+}
+
+export interface DismissFeedbackTalk {
+  talker: string;
+  talkerName: string;
+  count: number;
+}
+
+export interface DismissFeedbackListResponse {
+  items: DismissFeedbackItem[];
+  total: number;
+  talks: DismissFeedbackTalk[];
+  limit: number;
+  offset: number;
+}
+
+export interface DismissFeedbackRecapturePreview {
+  ok: boolean;
+  revision: number;
+  contextStatus: DismissContextStatus;
+  contextDigest: string;
+  messages: DismissContextMessage[];
+}
+
+export interface DismissFeedbackRecaptureInput {
+  revision: number;
+  expected_context_digest: string;
+  include_legacy_context?: boolean;
+}
+
+export interface DismissFeedbackRecaptureResult {
+  ok: boolean;
+  item: DismissFeedbackItem;
+  revision: number;
+  contextStatus: DismissContextStatus;
+  contextDigest: string;
+  messages: DismissContextMessage[];
+}
+
+export interface DeleteDismissFeedbackResult {
+  ok: boolean;
+  deleted: boolean;
+  id: string;
+}
+
 /** Frozen `POST /v1/tasks/restore` request snapshot (used by Undo). */
 export interface TaskRestoreInput {
   title: string;
@@ -151,6 +330,13 @@ export interface TaskRestoreInput {
   completed_at?: number;
   /** Original `YYYY-MM-DD` deadline date. */
   deadline_date?: string;
+  /** Original snapshot task id (reused when free). */
+  id?: string;
+  /** Original immutable WeChat anchors. */
+  origin_source_seq?: number;
+  origin_source_time?: number;
+  /** Stable idempotency key bound per snapshot by Undo. */
+  request_id?: string;
 }
 
 export interface DailyDigestCounts {
@@ -232,6 +418,8 @@ export interface CoreConfig {
   attachmentExtractEnabled: boolean;
   /** User role / work-perspective profile used as prompt background data (<= 300 runes). */
   selfRoleProfile: string;
+  /** Canonical current WeChat account (present when the core exposes it). */
+  wechatAccount?: string;
 }
 
 export interface ConfigUpdate {
@@ -262,6 +450,7 @@ export interface ConfigUpdate {
   mentionOnlySessions?: string[];
   /** Serialized as `self_role_profile` on the `PUT /v1/config` wire contract. */
   selfRoleProfile?: string;
+  wechat_account?: string;
 }
 
 export interface ContextQuote {
@@ -521,6 +710,7 @@ export type CoreEventType =
   | 'sync.progress'
   | 'sync.completed'
   | 'config.changed'
+  | 'feedback.changed'
   | 'wechat.status'
   | 'window.visibility';
 
@@ -548,6 +738,12 @@ export interface SyncProgressPayload {
 export interface WindowVisibilityPayload {
   label: string;
   visible: boolean;
+}
+
+export interface FeedbackChangedPayload {
+  action: 'created' | 'updated' | 'deleted' | (string & {});
+  id: string;
+  revision: number;
 }
 
 /** Minimal transport injected into the Tauri client (for tests and browser fallback). */

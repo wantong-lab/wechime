@@ -85,7 +85,14 @@ export function TagInput({
         type="text"
         value={input}
         disabled={atCap}
-        onChange={(event) => onInputChange(event.target.value)}
+        onChange={(event) => {
+          const next = event.target.value;
+          onInputChange(
+            typeof maxLength === 'number' && maxLength > 0
+              ? Array.from(next).slice(0, maxLength).join('')
+              : next,
+          );
+        }}
         onKeyDown={handleKeyDown}
         onCompositionStart={() => {
           composingRef.current = true;
@@ -96,6 +103,18 @@ export function TagInput({
         placeholder={atCap ? capPlaceholder : placeholder}
         aria-label={ariaLabel}
         maxLength={maxLength}
+        onFocus={(event) => {
+          // Native maxlength counts UTF-16 code units and would cut emoji short;
+          // onChange enforces the Unicode code-point limit instead.
+          if (typeof maxLength === 'number' && maxLength > 0) {
+            event.currentTarget.removeAttribute('maxlength');
+          }
+        }}
+        onBlur={(event) => {
+          if (typeof maxLength === 'number' && maxLength > 0) {
+            event.currentTarget.setAttribute('maxlength', String(maxLength));
+          }
+        }}
         autoComplete="off"
         spellCheck={false}
       />

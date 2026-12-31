@@ -3,6 +3,7 @@ import {
   DEFAULT_REMINDERS_LIST_NAME,
   buildImageDataUrl,
   normalizeConfig,
+  normalizeDismissFeedbackItem,
   normalizeMentionOnlySessions,
   normalizeSelfAliases,
   normalizeSelfRoleProfile,
@@ -29,8 +30,18 @@ import type {
   DailyDigest,
   DailyDigestCounts,
   DecryptResult,
+  DismissContextMessage,
+  DismissFeedbackItem,
+  DismissFeedbackListResponse,
+  DismissFeedbackRecaptureInput,
+  DismissFeedbackRecapturePreview,
+  DismissFeedbackRecaptureResult,
+  DismissFeedbackTalk,
   DismissTaskInput,
   DismissTaskResult,
+  DismissWithFeedbackInput,
+  DismissWithFeedbackResult,
+  DeleteDismissFeedbackResult,
   HealthResponse,
   ImportLegacyResult,
   LlmTestResult,
@@ -44,10 +55,13 @@ import type {
   Task,
   TaskContextMessage,
   TaskContextResponse,
+  TaskDismissContextPreview,
   TaskListResponse,
   TaskPriority,
   TaskRestoreInput,
   TaskUrgency,
+  UndoDismissOperationInput,
+  UndoDismissOperationResult,
   UpdateTaskInput,
   WechatImage,
   WechatImageKeyResult,
@@ -68,6 +82,9 @@ import { formatDeadline } from '../utils/format';
 const STORAGE_KEY = 'wx-todo-studio:mock:v2';
 const BROADCAST_CHANNEL = 'wx-todo-studio:mock-events';
 const DAY_MS = 86_400_000;
+const MOCK_ACCOUNT = 'wxid_dm****mock';
+const FEEDBACK_EXPIRY_SECONDS = 180 * 24 * 60 * 60;
+const UNDO_WINDOW_SECONDS = 12;
 export const MOCK_MCP_BINARY_PATH = '/Applications/WeChime.app/Contents/MacOS/wx-todo-mcp';
 const MOCK_IMAGE_ID = 'a1b2c3d4e5f60718293a4b5c6d7e8f90';
 /** Tiny valid 160×96 PNG (QQ-style chat screenshot preview) for offline image preview. */
@@ -87,6 +104,21 @@ export interface MockOptions {
   broadcast?: boolean;
 }
 
+interface MockDismissOperationRecord {
+  id: string;
+  requestId: string;
+  taskId: string;
+  sourceAccount: string;
+  requestFingerprint: string;
+  taskSnapshot: Task | null;
+  feedbackId: string;
+  feedbackRevision: number;
+  state: 'committed' | 'undone';
+  createdAt: number;
+  undoExpiresAt: number;
+  result: Extract<DismissWithFeedbackResult, { operationState: 'committed' }> | null;
+}
+
 interface PersistedMockState {
   version: 2;
   tasks: Task[];
@@ -94,6 +126,11 @@ interface PersistedMockState {
   runs: SyncRun[];
   runSeq: number;
   lastSync: string | null;
+  feedback?: DismissFeedbackItem[];
+  operations?: MockDismissOperationRecord[];
+  restoreRequests?: Record<string, string>;
+  feedbackSeq?: number;
+  opSeq?: number;
 }
 
 type MockListener = (event: CoreEvent) => void;
@@ -304,6 +341,7 @@ function defaultConfig(): CoreConfig {
     remindersListName: DEFAULT_REMINDERS_LIST_NAME,
     attachmentExtractEnabled: true,
     selfRoleProfile: '',
+    wechatAccount: MOCK_ACCOUNT,
   };
 }
 
@@ -1123,7 +1161,7 @@ function seedTasks(now: Date): Task[] {
     },
   ];
 
-  return base.map((item) => {
+  return base.map((item, index) => {
     const deadline = item.deadline ?? null;
     const leadDays = keywordLeadDays(`${item.title} ${item.deadlineRaw ?? ''}`);
     const leadDeadlineMs = deadline && leadDays > 0 ? deadline.getTime() - leadDays * DAY_MS : null;
@@ -1133,7 +1171,11 @@ function seedTasks(now: Date): Task[] {
       if (deadline.getTime() < nowMs) urgency = 'expired';
       else if (leadDeadlineMs !== null && leadDeadlineMs <= nowMs) urgency = 'advance_pin';
     }
-    const createdAt = iso(atDay(now, item.createdAtOffset, 10, 30));
+    const createdDate = atDay(now, item.createdAtOffset, 10, 30);
+    const createdAt = iso(createdDate);
+    const isWechat = item.platform === 'wechat';
+    const sourceSeq = isWechat ? 5000 + index : null;
+    const sourceTime = isWechat ? Math.floor(createdDate.getTime() / 1000) : null;
     return {
       id: item.id,
       title: item.title,
@@ -1141,19 +1183,26 @@ function seedTasks(now: Date): Task[] {
       status: item.status ?? 'todo',
       priority: item.priority,
       platform: item.platform,
-      chatId: item.platform === 'wechat' ? `mock_chat_${item.chatName ?? 'group'}` : null,
+      chatId: isWechat ? `mock_chat_${item.chatName ?? 'group'}` : null,
       chatName: item.chatName ?? null,
+      rawChatName: item.chatName ?? null,
       senderName: item.senderName ?? null,
       deadline: deadline ? iso(deadline) : null,
       deadlineRaw: item.deadlineRaw ?? null,
       leadDays,
       leadDeadline: leadDeadlineMs === null ? null : iso(new Date(leadDeadlineMs)),
       urgency,
+      sourceMsgSeq: sourceSeq,
+      sourceTime,
+      sourceAccount: isWechat ? MOCK_ACCOUNT : null,
+      originSourceSeq: sourceSeq,
+      originSourceTime: sourceTime,
       createdAt,
       updatedAt: createdAt,
       completedAt: item.completedOffset !== undefined ? iso(atDay(now, item.completedOffset, 16, 0)) : null,
+      taskRevision: '',
     } satisfies Task;
-  });
+  }).map((task) => withRevision(task));
 }
 
 function seedRuns(now: Date): SyncRun[] {
@@ -1193,6 +1242,139 @@ function seedRuns(now: Date): SyncRun[] {
   ];
 }
 
+
+function hashHex64(input: string): string {
+  let out = '';
+  for (let seed = 0; seed < 4; seed += 1) {
+    let h1 = (0xdeadbeef ^ (seed * 0x9e3779b1)) >>> 0;
+    let h2 = (0x41c6ce57 ^ (seed * 0x85ebca6b)) >>> 0;
+    for (let i = 0; i < input.length; i += 1) {
+      const ch = input.charCodeAt(i);
+      h1 = Math.imul(h1 ^ ch, 2654435761);
+      h2 = Math.imul(h2 ^ ch, 1597334677);
+    }
+    h1 = Math.imul(h1 ^ (h1 >>> 16), 2246822507) ^ Math.imul(h2 ^ (h2 >>> 13), 3266489909);
+    h2 = Math.imul(h2 ^ (h2 >>> 16), 2246822507) ^ Math.imul(h1 ^ (h1 >>> 13), 3266489909);
+    out += (h1 >>> 0).toString(16).padStart(8, '0');
+    out += (h2 >>> 0).toString(16).padStart(8, '0');
+  }
+  return out.slice(0, 64);
+}
+
+function mockTaskRevision(task: Task): string {
+  const payload = JSON.stringify([
+    task.id,
+    task.title,
+    task.detail,
+    task.status,
+    task.priority,
+    task.platform,
+    task.chatId ?? null,
+    task.chatName ?? null,
+    task.senderName ?? null,
+    task.deadline ?? null,
+    task.deadlineRaw ?? null,
+    task.leadDays,
+    task.leadDeadline ?? null,
+    task.urgency ?? null,
+    task.sourceMsgSeq ?? null,
+    task.sourceTime ?? null,
+    task.sourceAccount ?? null,
+    task.deadlineDate ?? null,
+    task.originSourceSeq ?? 0,
+    task.originSourceTime ?? 0,
+    task.createdAt ?? null,
+    task.updatedAt ?? null,
+    task.completedAt ?? null,
+  ]);
+  return hashHex64(payload);
+}
+
+function withRevision(task: Task): Task {
+  return { ...task, taskRevision: mockTaskRevision(task) };
+}
+
+function stripRevision(task: Task): Task {
+  const copy = { ...task };
+  delete copy.taskRevision;
+  return copy;
+}
+
+function mockContextDigest(messages: readonly DismissContextMessage[]): string {
+  const canonical = JSON.stringify(
+    messages.map((message) => ({
+      role: message.role,
+      sender: message.sender,
+      sender_name: message.senderName,
+      is_self: message.isSelf,
+      is_anchor: message.isAnchor,
+      content: message.content,
+      seq: message.seq,
+      time: message.time,
+      ...(message.timeIso ? { time_iso: message.timeIso } : {}),
+      msg_type: message.msgType,
+      ...(message.appMsgType !== undefined ? { app_msg_type: message.appMsgType } : {}),
+    })),
+  );
+  return mockContextDigestFromString(canonical);
+}
+
+function mockContextDigestFromString(canonical: string): string {
+  return hashHex64(canonical);
+}
+
+const EMPTY_CONTEXT_DIGEST = mockContextDigest([]);
+
+function secondsOf(value: string | number | null | undefined, fallback: number): number {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return Math.floor(value > 1e12 ? value / 1000 : value);
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const trimmed = value.trim();
+    if (/^\d{10}$/.test(trimmed)) return Number(trimmed);
+    if (/^\d{13}$/.test(trimmed)) return Math.floor(Number(trimmed) / 1000);
+    const parsed = Date.parse(trimmed);
+    if (!Number.isNaN(parsed) && parsed > 0) return Math.floor(parsed / 1000);
+  }
+  return fallback;
+}
+
+function isMockGroupTalk(task: Task): boolean {
+  if (task.platform !== 'wechat') return false;
+  const talker = task.chatId?.trim() ?? '';
+  if (!talker) return false;
+  return talker.endsWith('@chatroom') || talker.startsWith('mock_chat_');
+}
+
+function buildStrictMockContext(task: Task, anchorSeq: number, anchorTime: number): DismissContextMessage[] {
+  const anchorContent = [task.title.trim(), task.detail.trim()].filter(Boolean).join('：') || '群聊消息';
+  const base = (offset: number, role: string, content: string, isAnchor: boolean): DismissContextMessage => {
+    const at = anchorTime + offset;
+    return {
+      role,
+      sender: role,
+      senderName: role,
+      isSelf: role === 'self',
+      isAnchor,
+      content,
+      seq: anchorSeq + Math.round(offset / 60),
+      time: at,
+      timeIso: new Date(at * 1000).toISOString(),
+      msgType: 1,
+    };
+  };
+  return [
+    base(-120, 'other_1', BEFORE_CONTEXT_LINES[0]!, false),
+    base(-60, 'other_2', BEFORE_CONTEXT_LINES[2]!, false),
+    base(0, 'other_1', anchorContent, true),
+    base(60, 'self', AFTER_CONTEXT_LINES[0]!, false),
+  ];
+}
+
+function isRecordOp(value: unknown): value is MockDismissOperationRecord {
+  return typeof value === 'object' && value !== null && typeof (value as { id?: unknown }).id === 'string';
+}
+
 function clone<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
@@ -1227,6 +1409,11 @@ export class MockCoreClient implements CoreClient {
   private attachDirPresent: boolean;
   private syncing = false;
   private disposed = false;
+  private feedbackItems: DismissFeedbackItem[] = [];
+  private operations: MockDismissOperationRecord[] = [];
+  private restoreRequests: Record<string, string> = {};
+  private feedbackSeq = 0;
+  private opSeq = 0;
   /** Lightweight in-memory mirror of last synced reminder states. */
   private readonly reminderMirror = new Map<string, 'active' | 'done'>();
 
@@ -1244,6 +1431,11 @@ export class MockCoreClient implements CoreClient {
       this.runs = restored.runs;
       this.runSeq = restored.runSeq;
       this.lastSync = restored.lastSync;
+      this.feedbackItems = restored.feedback ?? [];
+      this.operations = restored.operations ?? [];
+      this.restoreRequests = restored.restoreRequests ?? {};
+      this.feedbackSeq = restored.feedbackSeq ?? 0;
+      this.opSeq = restored.opSeq ?? 0;
       this.keyCount = 6;
       this.decryptedDbs = 4;
       this.imageKeySet = false;
@@ -1255,6 +1447,11 @@ export class MockCoreClient implements CoreClient {
       this.runs = seedRuns(this.startedAt);
       this.runSeq = 2;
       this.lastSync = this.runs[0]?.finishedAt ?? null;
+      this.feedbackItems = [];
+      this.operations = [];
+      this.restoreRequests = {};
+      this.feedbackSeq = 0;
+      this.opSeq = 0;
       this.keyCount = 6;
       this.decryptedDbs = 4;
       this.imageKeySet = false;
@@ -1320,12 +1517,94 @@ export class MockCoreClient implements CoreClient {
     this.imageKeyMasked = null;
     this.attachDirPresent = true;
     this.reminderMirror.clear();
+    this.feedbackItems = [];
+    this.operations = [];
+    this.restoreRequests = {};
+    this.feedbackSeq = 0;
+    this.opSeq = 0;
     this.save();
     try {
       if (typeof localStorage !== 'undefined') localStorage.removeItem(STORAGE_KEY);
     } catch {
       // ignore
     }
+  }
+
+  private currentAccount(): string {
+    return (this.config.wechatAccount ?? '').trim() || MOCK_ACCOUNT;
+  }
+
+  private requireFeedbackAccount(): string {
+    const account = this.currentAccount();
+    if (!account) throw new CoreApiError('当前微信账号不可用', 400, 'ACCOUNT_UNAVAILABLE');
+    return account;
+  }
+
+  private nextFeedbackId(): string {
+    this.feedbackSeq += 1;
+    return `fb_mock_${String(this.feedbackSeq).padStart(4, '0')}`;
+  }
+
+  private nextOperationId(): string {
+    this.opSeq += 1;
+    return `op_mock_${String(this.opSeq).padStart(4, '0')}`;
+  }
+
+  private getTaskOrThrow(id: string): Task {
+    const task = this.tasks.find((item) => item.id === id);
+    if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    return task;
+  }
+
+  private previewForTask(task: Task, account: string): TaskDismissContextPreview {
+    if (task.sourceAccount && task.sourceAccount.trim() !== account) {
+      throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    }
+    const revision = mockTaskRevision(task);
+    if (!isMockGroupTalk(task)) {
+      return { taskRevision: revision, contextStatus: 'unsupported', contextDigest: EMPTY_CONTEXT_DIGEST, messages: [] };
+    }
+    const originSeq = task.originSourceSeq ?? 0;
+    const originTime = task.originSourceTime ?? 0;
+    const legacy = originSeq === 0 && originTime === 0;
+    if (legacy) {
+      const oldSeq = typeof task.sourceMsgSeq === 'number' && Number.isFinite(task.sourceMsgSeq) ? task.sourceMsgSeq : 0;
+      const oldTime = secondsOf(task.sourceTime, 0);
+      if (oldSeq > 0 && oldTime > 0) {
+        const messages = buildStrictMockContext(task, oldSeq, oldTime);
+        return {
+          taskRevision: revision,
+          contextStatus: 'legacy_unverified',
+          contextDigest: mockContextDigest(messages),
+          messages,
+        };
+      }
+      return {
+        taskRevision: revision,
+        contextStatus: 'legacy_unverified',
+        contextDigest: EMPTY_CONTEXT_DIGEST,
+        messages: [],
+      };
+    }
+    const messages = buildStrictMockContext(task, originSeq, originTime);
+    return {
+      taskRevision: revision,
+      contextStatus: 'captured',
+      contextDigest: mockContextDigest(messages),
+      messages,
+    };
+  }
+
+  private feedbackView(item: DismissFeedbackItem): DismissFeedbackItem {
+    const copy = clone(item);
+    copy.contextDigest = copy.contextDigest || mockContextDigest(copy.messages);
+    copy.messages = copy.messages.map((message) => ({ ...message }));
+    return copy;
+  }
+
+  private activeFeedback(account: string): DismissFeedbackItem[] {
+    const nowSec = Math.floor(this.now().getTime() / 1000);
+    return this.feedbackItems.filter((item) => item.sourceAccount === account && item.expiresAt > nowSec);
   }
 
   private restore(): PersistedMockState | null {
@@ -1335,13 +1614,40 @@ export class MockCoreClient implements CoreClient {
       if (!raw) return null;
       const parsed = JSON.parse(raw) as Partial<PersistedMockState>;
       if (parsed.version !== 2 || !Array.isArray(parsed.tasks) || !parsed.config) return null;
+      const feedback = Array.isArray(parsed.feedback)
+        ? parsed.feedback.map((item) => normalizeDismissFeedbackItem(item)).filter((item) => item.id !== '')
+        : [];
+      const operations = Array.isArray(parsed.operations)
+        ? parsed.operations
+            .filter((op): op is MockDismissOperationRecord => isRecordOp(op))
+            .map((op) => ({
+              ...op,
+              taskSnapshot: op.taskSnapshot ? normalizeTask(op.taskSnapshot) : null,
+              result: op.result ?? null,
+            }))
+        : [];
+      const restoreRequests: Record<string, string> = {};
+      if (parsed.restoreRequests && typeof parsed.restoreRequests === 'object') {
+        for (const [key, value] of Object.entries(parsed.restoreRequests)) {
+          if (typeof value === 'string' && value.trim()) restoreRequests[key] = value;
+        }
+      }
       return {
         version: 2,
-        tasks: parsed.tasks.map((task) => normalizeTask(task)),
-        config: normalizeConfig(parsed.config),
+        tasks: parsed.tasks.map((task) => withRevision(normalizeTask(task))),
+        config: (() => {
+          const cfg = normalizeConfig(parsed.config);
+          if (!cfg.wechatAccount) cfg.wechatAccount = MOCK_ACCOUNT;
+          return cfg;
+        })(),
         runs: Array.isArray(parsed.runs) ? parsed.runs : [],
         runSeq: typeof parsed.runSeq === 'number' ? parsed.runSeq : 2,
         lastSync: typeof parsed.lastSync === 'string' ? parsed.lastSync : null,
+        feedback,
+        operations,
+        restoreRequests,
+        feedbackSeq: typeof parsed.feedbackSeq === 'number' ? parsed.feedbackSeq : feedback.length,
+        opSeq: typeof parsed.opSeq === 'number' ? parsed.opSeq : operations.length,
       };
     } catch {
       return null;
@@ -1356,6 +1662,11 @@ export class MockCoreClient implements CoreClient {
     this.runs = restored.runs;
     this.runSeq = Math.max(this.runSeq, restored.runSeq);
     this.lastSync = restored.lastSync;
+    this.feedbackItems = restored.feedback ?? this.feedbackItems;
+    this.operations = restored.operations ?? this.operations;
+    this.restoreRequests = restored.restoreRequests ?? this.restoreRequests;
+    this.feedbackSeq = Math.max(this.feedbackSeq, restored.feedbackSeq ?? 0);
+    this.opSeq = Math.max(this.opSeq, restored.opSeq ?? 0);
   }
 
   private save(): void {
@@ -1364,11 +1675,16 @@ export class MockCoreClient implements CoreClient {
       if (typeof localStorage === 'undefined') return;
       const state: PersistedMockState = {
         version: 2,
-        tasks: this.tasks,
+        tasks: this.tasks.map(stripRevision),
         config: this.config,
         runs: this.runs.slice(0, 30),
         runSeq: this.runSeq,
         lastSync: this.lastSync,
+        feedback: this.feedbackItems,
+        operations: this.operations,
+        restoreRequests: this.restoreRequests,
+        feedbackSeq: this.feedbackSeq,
+        opSeq: this.opSeq,
       };
       localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     } catch {
@@ -1461,11 +1777,12 @@ export class MockCoreClient implements CoreClient {
       ok: true,
       version: '1.9.0-mock',
       wechatReady: true,
-      accountWxid: 'wxid_dm****mock',
+      accountWxid: this.currentAccount(),
       decryptedDbs: this.decryptedDbs,
       keysCount: this.keyCount,
       lastSync: this.lastSync,
       syncRunning: this.syncing,
+      capabilities: { dismiss_feedback: 1, dismiss_undo: 1 },
     };
   }
 
@@ -1480,7 +1797,7 @@ export class MockCoreClient implements CoreClient {
     }
     result = sortTasks(result, params.sort ?? 'smart', this.now());
     const doneTotal = this.tasks.filter((task) => task.status === 'done').length;
-    return { tasks: clone(result), stats: computeStats(this.tasks), doneTotal };
+    return { tasks: result.map((task) => clone(withRevision(task))), stats: computeStats(this.tasks), doneTotal };
   }
 
   async createTask(input: CreateTaskInput): Promise<Task> {
@@ -1507,14 +1824,17 @@ export class MockCoreClient implements CoreClient {
       leadDays: fields.leadDays,
       leadDeadline: fields.leadDeadline,
       urgency: fields.urgency,
+      originSourceSeq: 0,
+      originSourceTime: 0,
       createdAt,
       updatedAt: createdAt,
       completedAt: null,
     };
-    this.tasks = [task, ...this.tasks];
+    this.tasks = [stripRevision(task), ...this.tasks];
     this.save();
-    this.emit('task.changed', { action: 'created', task: clone(task) });
-    return clone(task);
+    const created = withRevision(task);
+    this.emit('task.changed', { action: 'created', task: clone(created) });
+    return clone(created);
   }
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<Task> {
@@ -1549,10 +1869,12 @@ export class MockCoreClient implements CoreClient {
       next.urgency = fields.urgency;
     }
     next.updatedAt = iso(now);
-    this.tasks = this.tasks.map((task, i) => (i === index ? next : task));
+    const stored = stripRevision(next);
+    this.tasks = this.tasks.map((task, i) => (i === index ? stored : task));
     this.save();
-    this.emit('task.changed', { action: 'updated', task: clone(next) });
-    return clone(next);
+    const updated = withRevision(stored);
+    this.emit('task.changed', { action: 'updated', task: clone(updated) });
+    return clone(updated);
   }
 
   async deleteTask(id: string): Promise<void> {
@@ -1666,9 +1988,548 @@ export class MockCoreClient implements CoreClient {
     return { ok: true, dismissed: true, id, mutedChat, addedKeyword };
   }
 
+
+  async dismissTaskWithFeedback(id: string, input: DismissWithFeedbackInput): Promise<DismissWithFeedbackResult> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const requestId = (input.request_id ?? '').trim();
+    const expectedRevision = (input.expected_task_revision ?? '').trim();
+    const rawReason = (input.reason ?? '').trim();
+    const contextMode = (input.context_mode ?? '').trim().toLowerCase();
+    const expectedDigest = (input.expected_context_digest ?? '').trim();
+    const keyword = (input.noise_keyword ?? '').trim();
+    if (!requestId) throw new CoreApiError('request_id 不能为空', 400, 'BAD_REQUEST');
+    if (!expectedRevision) throw new CoreApiError('expected_task_revision 不能为空', 400, 'BAD_REQUEST');
+    const reasonPoints = Array.from(rawReason);
+    if (reasonPoints.length < 1 || reasonPoints.length > 160) {
+      throw new CoreApiError('原因长度需为 1..160 个字符', 400, 'BAD_REQUEST');
+    }
+    const reason = scrubDigestText(rawReason);
+    if (Array.from(reason).length > 160) throw new CoreApiError('原因长度需为 1..160 个字符', 400, 'BAD_REQUEST');
+    if (contextMode !== 'fresh' && contextMode !== 'preview_matched' && contextMode !== 'reason_only') {
+      throw new CoreApiError('context_mode 不合法', 400, 'INVALID_CONTEXT_MODE');
+    }
+    if (input.include_legacy_context === true && contextMode !== 'preview_matched') {
+      throw new CoreApiError('include_legacy_context 仅支持 preview_matched', 400, 'INVALID_CONTEXT_MODE');
+    }
+    if (contextMode === 'preview_matched' && !expectedDigest) {
+      throw new CoreApiError('preview_matched 需要 expected_context_digest', 400, 'INVALID_CONTEXT_MODE');
+    }
+    if (Array.from(keyword).length > 64) {
+      throw new CoreApiError('降噪关键词最多 64 个字符', 400, 'BAD_REQUEST');
+    }
+    const account = this.requireFeedbackAccount();
+    const fingerprint = JSON.stringify([
+      account,
+      id,
+      expectedRevision,
+      reason,
+      contextMode,
+      input.include_legacy_context === true,
+      expectedDigest,
+      input.mute_chat === true,
+      keyword,
+    ]);
+    const existing = this.operations.find((op) => op.requestId === requestId);
+    const nowSec = Math.floor(this.now().getTime() / 1000);
+    if (existing) {
+      if (existing.sourceAccount !== account || existing.requestFingerprint !== fingerprint) {
+        throw new CoreApiError('request_id 已用于不同请求', 409, 'IDEMPOTENCY_CONFLICT');
+      }
+      if (existing.state === 'undone') {
+        return {
+          operationState: 'undone',
+          ok: true,
+          alreadyUndone: true,
+          dismissed: false,
+          restored: false,
+          feedbackRemoved: false,
+          operationId: existing.id,
+          taskId: existing.taskId,
+          feedbackId: existing.feedbackId,
+          serverNow: nowSec,
+        };
+      }
+      if (existing.result) {
+        return { ...clone(existing.result), serverNow: nowSec };
+      }
+    }
+    const task = this.getTaskOrThrow(id);
+    if ((task.sourceAccount ?? '').trim() !== account) {
+      throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    }
+    if (!isMockGroupTalk(task)) {
+      throw new CoreApiError('仅支持微信群聊待办', 400, 'UNSUPPORTED_TASK');
+    }
+    if (mockTaskRevision(task) !== expectedRevision) {
+      throw new CoreApiError('待办已变化，请刷新后重试', 409, 'TASK_CHANGED');
+    }
+    const originSeq = task.originSourceSeq ?? 0;
+    const originTime = task.originSourceTime ?? 0;
+    const legacyTask = originSeq === 0 && originTime === 0;
+    let contextStatus = 'unavailable';
+    let contextMessages: DismissContextMessage[] = [];
+    let sourceSeq = originSeq;
+    let sourceTime = originTime;
+    if (legacyTask) sourceSeq = 0;
+    if (legacyTask) sourceTime = 0;
+    if (contextMode === 'reason_only') {
+      if (legacyTask) contextStatus = 'legacy_unverified';
+    } else if (contextMode === 'fresh') {
+      if (legacyTask) {
+        contextStatus = 'legacy_unverified';
+      } else {
+        const preview = this.previewForTask(task, account);
+        contextStatus = preview.contextStatus;
+        contextMessages = preview.messages;
+      }
+    } else {
+      const preview = this.previewForTask(task, account);
+      if (preview.contextDigest !== expectedDigest) {
+        throw new CoreApiError('关联聊天已变化，请重新确认', 409, 'CONTEXT_CHANGED', {
+          preview: {
+            task_revision: preview.taskRevision,
+            context_status: preview.contextStatus,
+            context_digest: preview.contextDigest,
+            messages: preview.messages,
+          },
+          task_revision: preview.taskRevision,
+          context_status: preview.contextStatus,
+          context_digest: preview.contextDigest,
+          messages: preview.messages,
+        });
+      }
+      if (legacyTask) {
+        contextStatus = 'legacy_unverified';
+        if (input.include_legacy_context === true) {
+          contextMessages = preview.messages;
+          sourceSeq = typeof task.sourceMsgSeq === 'number' ? task.sourceMsgSeq : 0;
+          sourceTime = secondsOf(task.sourceTime, 0);
+        } else {
+          contextMessages = [];
+          sourceSeq = 0;
+          sourceTime = 0;
+        }
+      } else {
+        contextStatus = preview.contextStatus;
+        contextMessages = preview.messages;
+      }
+    }
+    const contextDigest = mockContextDigest(contextMessages);
+    const nowMs = this.now().getTime();
+    const nowSeconds = Math.floor(nowMs / 1000);
+    const nextConfig: CoreConfig = { ...this.config };
+    let mutedChat: string | null = null;
+    let addedKeyword: string | null = null;
+    let configChanged = false;
+    if (input.mute_chat === true) {
+      const chatName = task.chatName?.trim() || task.chatId?.trim() || '';
+      if (chatName && !nextConfig.ignoreSessions.some((entry) => entry.trim().toLowerCase() === chatName.toLowerCase())) {
+        nextConfig.ignoreSessions = [...nextConfig.ignoreSessions, chatName];
+        mutedChat = chatName;
+        configChanged = true;
+      }
+    }
+    if (keyword) {
+      if (!nextConfig.noiseKeywords.some((entry) => entry.trim().toLowerCase() === keyword.toLowerCase())) {
+        nextConfig.noiseKeywords = [...nextConfig.noiseKeywords, keyword];
+        addedKeyword = keyword;
+        configChanged = true;
+      }
+    }
+    const feedbackId = this.nextFeedbackId();
+    const operationId = this.nextOperationId();
+    const title = scrubDigestText(task.title).slice(0, 120) || '（未命名待办）';
+    const item: DismissFeedbackItem = {
+      id: feedbackId,
+      operationId,
+      sourceTaskId: task.id,
+      sourceAccount: account,
+      sourceTalker: task.chatId?.trim() ?? '',
+      sourceTalkerName: task.chatName?.trim() ?? '',
+      sourceSeq,
+      sourceTime,
+      taskTitle: title,
+      reason,
+      scope: 'same_chat',
+      contextStatus,
+      contextVersion: 1,
+      createdAt: nowSeconds,
+      updatedAt: nowSeconds,
+      expiresAt: nowSeconds + FEEDBACK_EXPIRY_SECONDS,
+      revision: 1,
+      messages: clone(contextMessages),
+      contextDigest,
+    };
+    const undoExpiresAt = nowSeconds + UNDO_WINDOW_SECONDS;
+    const result: Extract<DismissWithFeedbackResult, { operationState: 'committed' }> = {
+      operationState: 'committed',
+      ok: true,
+      dismissed: true,
+      operationId,
+      taskId: task.id,
+      feedbackId,
+      feedback: { id: feedbackId, revision: 1 },
+      contextStatus,
+      contextCount: contextMessages.length,
+      mutedChat,
+      addedKeyword,
+      configChanged,
+      undo: {
+        operationId,
+        expiresAt: undoExpiresAt,
+        feedbackId,
+        feedbackRevision: 1,
+      },
+      serverNow: nowSeconds,
+    };
+    const snapshot = stripRevision(task);
+    this.tasks = this.tasks.filter((itemTask) => itemTask.id !== task.id);
+    this.feedbackItems = [item, ...this.feedbackItems];
+    this.operations = [
+      {
+        id: operationId,
+        requestId,
+        taskId: task.id,
+        sourceAccount: account,
+        requestFingerprint: fingerprint,
+        taskSnapshot: snapshot,
+        feedbackId,
+        feedbackRevision: 1,
+        state: 'committed',
+        createdAt: nowSeconds,
+        undoExpiresAt,
+        result: clone(result),
+      },
+      ...this.operations,
+    ];
+    if (configChanged) this.config = nextConfig;
+    this.save();
+    this.emit('task.changed', { action: 'deleted', id: task.id, dismissed: true });
+    if (configChanged) this.emit('config.changed', clone(this.config));
+    this.emit('feedback.changed', { action: 'created', id: feedbackId, revision: 1 });
+    return clone(result);
+  }
+
+  async undoDismissOperation(
+    operationId: string,
+    input: UndoDismissOperationInput = {},
+  ): Promise<UndoDismissOperationResult> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const op = this.operations.find((item) => item.id === operationId);
+    if (!op || op.sourceAccount !== account) {
+      throw new CoreApiError('未找到撤销记录', 404, 'NOT_FOUND');
+    }
+    const nowSec = Math.floor(this.now().getTime() / 1000);
+    if (op.state === 'undone') {
+      return {
+        ok: true,
+        operationState: 'undone',
+        alreadyUndone: true,
+        restored: false,
+        feedbackRemoved: false,
+        operationId: op.id,
+        taskId: op.taskId,
+        feedbackId: op.feedbackId,
+        serverNow: nowSec,
+      };
+    }
+    if (nowSec >= op.undoExpiresAt) {
+      throw new CoreApiError('撤销窗口已过期', 410, 'UNDO_EXPIRED');
+    }
+    if (this.tasks.some((task) => task.id === op.taskId)) {
+      throw new CoreApiError('原待办 ID 已被占用', 409, 'TASK_CONFLICT');
+    }
+    if (!op.taskSnapshot) {
+      throw new CoreApiError('撤销快照不可用', 500, 'INTERNAL_ERROR');
+    }
+    let feedbackRemoved = false;
+    const fbIndex = this.feedbackItems.findIndex((item) => item.id === op.feedbackId);
+    if (fbIndex >= 0) {
+      const fb = this.feedbackItems[fbIndex]!;
+      if (fb.revision !== op.feedbackRevision && input.keep_feedback !== true) {
+        throw new CoreApiError('记录已修改', 409, 'FEEDBACK_CHANGED');
+      }
+      if (fb.revision === op.feedbackRevision) {
+        this.feedbackItems = this.feedbackItems.filter((item) => item.id !== op.feedbackId);
+        feedbackRemoved = true;
+      }
+    }
+    const restoredTask: Task = { ...clone(op.taskSnapshot), id: op.taskId };
+    this.tasks = [stripRevision(restoredTask), ...this.tasks];
+    op.state = 'undone';
+    op.taskSnapshot = null;
+    op.result = null;
+    this.save();
+    const restored = withRevision({ ...restoredTask, id: op.taskId });
+    this.emit('task.changed', { action: 'created', restored: true, task: clone(restored) });
+    if (feedbackRemoved) {
+      this.emit('feedback.changed', { action: 'deleted', id: op.feedbackId, revision: op.feedbackRevision });
+    }
+    return {
+      ok: true,
+      operationState: 'undone',
+      alreadyUndone: false,
+      restored: true,
+      feedbackRemoved,
+      operationId: op.id,
+      taskId: op.taskId,
+      feedbackId: op.feedbackId,
+      task: clone(restored),
+      taskRevision: restored.taskRevision ?? mockTaskRevision(restored),
+      serverNow: nowSec,
+    };
+  }
+
+  async getTaskDismissContext(id: string): Promise<TaskDismissContextPreview> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const task = this.getTaskOrThrow(id);
+    if ((task.sourceAccount ?? '').trim() !== account) {
+      throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
+    }
+    return clone(this.previewForTask(task, account));
+  }
+
+  async listDismissFeedback(
+    params: { limit?: number; offset?: number; talker?: string; q?: string } = {},
+  ): Promise<DismissFeedbackListResponse> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const limit = Math.min(50, Math.max(1, Math.round(params.limit ?? 20)));
+    const offset = Math.max(0, Math.round(params.offset ?? 0));
+    const talker = (params.talker ?? '').trim();
+    const q = (params.q ?? '').trim().toLowerCase();
+    const active = this.activeFeedback(account).sort(
+      (a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id),
+    );
+    const talkMap = new Map<string, { talker: string; talkerName: string; count: number; seen: boolean }>();
+    for (const item of active) {
+      const key = item.sourceTalker.trim();
+      if (!key) continue;
+      let entry = talkMap.get(key);
+      if (!entry) {
+        entry = { talker: key, talkerName: item.sourceTalkerName.trim(), count: 0, seen: false };
+        talkMap.set(key, entry);
+      }
+      if (!entry.seen && item.sourceTalkerName.trim()) {
+        entry.talkerName = item.sourceTalkerName.trim();
+        entry.seen = true;
+      }
+      entry.count += 1;
+    }
+    const talks: DismissFeedbackTalk[] = [...talkMap.values()]
+      .map(({ talker: key, talkerName, count }) => ({ talker: key, talkerName, count }))
+      .sort((a, b) => b.count - a.count || a.talker.localeCompare(b.talker));
+    const filtered = active.filter((item) => {
+      if (talker && item.sourceTalker !== talker) return false;
+      if (q) {
+        const haystack = `${item.taskTitle}\n${item.reason}\n${item.sourceTalkerName}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+    return {
+      items: filtered.slice(offset, offset + limit).map((item) => this.feedbackView(item)),
+      total: filtered.length,
+      talks,
+      limit,
+      offset,
+    };
+  }
+
+  async getDismissFeedback(id: string): Promise<DismissFeedbackItem> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const item = this.activeFeedback(account).find((entry) => entry.id === id);
+    if (!item) throw new CoreApiError('未找到该记录', 404, 'NOT_FOUND');
+    return this.feedbackView(item);
+  }
+
+  async updateDismissFeedback(
+    id: string,
+    input: { reason: string; revision: number },
+  ): Promise<DismissFeedbackItem> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const revision = Math.trunc(Number(input.revision));
+    if (!Number.isFinite(revision) || revision < 1) {
+      throw new CoreApiError('revision 不合法', 400, 'BAD_REQUEST');
+    }
+    const rawReason = (input.reason ?? '').trim();
+    const points = Array.from(rawReason);
+    if (points.length < 1 || points.length > 160) {
+      throw new CoreApiError('原因长度需为 1..160 个字符', 400, 'BAD_REQUEST');
+    }
+    const reason = scrubDigestText(rawReason);
+    if (Array.from(reason).length > 160) throw new CoreApiError('原因长度需为 1..160 个字符', 400, 'BAD_REQUEST');
+    const index = this.feedbackItems.findIndex(
+      (item) => item.id === id && item.sourceAccount === account && item.expiresAt > Math.floor(this.now().getTime() / 1000),
+    );
+    if (index < 0) throw new CoreApiError('未找到该记录', 404, 'NOT_FOUND');
+    const current = this.feedbackItems[index]!;
+    if (current.revision !== revision) throw new CoreApiError('记录已被修改', 409, 'FEEDBACK_CHANGED');
+    const nowSec = Math.floor(this.now().getTime() / 1000);
+    const updated: DismissFeedbackItem = {
+      ...current,
+      reason,
+      updatedAt: nowSec,
+      expiresAt: nowSec + FEEDBACK_EXPIRY_SECONDS,
+      revision: current.revision + 1,
+    };
+    this.feedbackItems = this.feedbackItems.map((item, i) => (i === index ? updated : item));
+    this.save();
+    this.emit('feedback.changed', { action: 'updated', id: updated.id, revision: updated.revision });
+    return this.feedbackView(updated);
+  }
+
+  async deleteDismissFeedback(id: string, revision: number): Promise<DeleteDismissFeedbackResult> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const rev = Math.trunc(Number(revision));
+    if (!Number.isFinite(rev) || rev < 1) {
+      throw new CoreApiError('revision 不合法', 400, 'BAD_REQUEST');
+    }
+    const item = this.activeFeedback(account).find((entry) => entry.id === id);
+    if (!item) throw new CoreApiError('未找到该记录', 404, 'NOT_FOUND');
+    if (item.revision !== rev) throw new CoreApiError('记录已被修改', 409, 'FEEDBACK_CHANGED');
+    this.feedbackItems = this.feedbackItems.filter(
+      (entry) => !(entry.id === id && entry.sourceAccount === account),
+    );
+    this.save();
+    this.emit('feedback.changed', { action: 'deleted', id, revision: item.revision });
+    return { ok: true, deleted: true, id };
+  }
+
+  private recapturePreviewFor(item: DismissFeedbackItem): DismissFeedbackRecapturePreview {
+    if (Math.trunc(item.sourceSeq) === 0 && Math.trunc(item.sourceTime) === 0) {
+      throw new CoreApiError('原消息锚点不可用', 400, 'ANCHOR_UNAVAILABLE');
+    }
+    const pseudoTask: Task = {
+      id: item.sourceTaskId || 'feedback_task',
+      title: item.taskTitle,
+      detail: '',
+      status: 'todo',
+      priority: 'normal',
+      platform: 'wechat',
+      chatId: item.sourceTalker,
+      chatName: item.sourceTalkerName,
+      senderName: null,
+      deadline: null,
+      deadlineRaw: null,
+      leadDays: 0,
+      leadDeadline: null,
+      urgency: null,
+      sourceMsgSeq: item.sourceSeq,
+      sourceTime: item.sourceTime,
+      sourceAccount: item.sourceAccount,
+      originSourceSeq: item.sourceSeq,
+      originSourceTime: item.sourceTime,
+      createdAt: null,
+      updatedAt: null,
+      completedAt: null,
+    };
+    const messages = buildStrictMockContext(pseudoTask, item.sourceSeq, item.sourceTime);
+    const legacy = item.contextStatus === 'legacy_unverified';
+    return {
+      ok: true,
+      revision: item.revision,
+      contextStatus: legacy ? 'legacy_unverified' : 'captured',
+      contextDigest: mockContextDigest(messages),
+      messages,
+    };
+  }
+
+  async getDismissFeedbackRecapturePreview(id: string): Promise<DismissFeedbackRecapturePreview> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const item = this.activeFeedback(account).find((entry) => entry.id === id);
+    if (!item) throw new CoreApiError('未找到该记录', 404, 'NOT_FOUND');
+    return clone(this.recapturePreviewFor(item));
+  }
+
+  async recaptureDismissFeedback(
+    id: string,
+    input: DismissFeedbackRecaptureInput,
+  ): Promise<DismissFeedbackRecaptureResult> {
+    await this.simulate();
+    this.assertNotDisposed();
+    const account = this.requireFeedbackAccount();
+    const revision = Math.trunc(Number(input.revision));
+    const expectedDigest = (input.expected_context_digest ?? '').trim();
+    if (!Number.isFinite(revision) || revision < 1) {
+      throw new CoreApiError('revision 不合法', 400, 'BAD_REQUEST');
+    }
+    if (!expectedDigest) {
+      throw new CoreApiError('expected_context_digest 不能为空', 400, 'EXPECTED_CONTEXT_DIGEST_REQUIRED');
+    }
+    const index = this.feedbackItems.findIndex(
+      (item) => item.id === id && item.sourceAccount === account && item.expiresAt > Math.floor(this.now().getTime() / 1000),
+    );
+    if (index < 0) throw new CoreApiError('未找到该记录', 404, 'NOT_FOUND');
+    const item = this.feedbackItems[index]!;
+    if (item.revision !== revision) throw new CoreApiError('记录已被修改', 409, 'FEEDBACK_CHANGED');
+    const preview = this.recapturePreviewFor(item);
+    const legacyRequired = item.contextStatus === 'legacy_unverified' || preview.contextStatus === 'legacy_unverified';
+    if (legacyRequired && input.include_legacy_context !== true) {
+      throw new CoreApiError('需要确认附带旧片段', 400, 'LEGACY_CONFIRM_REQUIRED');
+    }
+    if (preview.contextDigest !== expectedDigest) {
+      throw new CoreApiError('关联聊天已变化，请重新确认', 409, 'CONTEXT_CHANGED', {
+        preview: {
+          revision: item.revision,
+          context_status: preview.contextStatus,
+          context_digest: preview.contextDigest,
+          messages: preview.messages,
+        },
+        revision: item.revision,
+        context_status: preview.contextStatus,
+        context_digest: preview.contextDigest,
+        messages: preview.messages,
+      });
+    }
+    const nowSec = Math.floor(this.now().getTime() / 1000);
+    const updated: DismissFeedbackItem = {
+      ...item,
+      contextStatus: preview.contextStatus,
+      messages: clone(preview.messages),
+      contextDigest: preview.contextDigest,
+      updatedAt: nowSec,
+      expiresAt: nowSec + FEEDBACK_EXPIRY_SECONDS,
+      revision: item.revision + 1,
+    };
+    this.feedbackItems = this.feedbackItems.map((entry, i) => (i === index ? updated : entry));
+    this.save();
+    this.emit('feedback.changed', { action: 'updated', id: updated.id, revision: updated.revision });
+    return {
+      ok: true,
+      item: this.feedbackView(updated),
+      revision: updated.revision,
+      contextStatus: updated.contextStatus,
+      contextDigest: updated.contextDigest,
+      messages: clone(updated.messages),
+    };
+  }
+
   async restoreTask(snapshot: TaskRestoreInput): Promise<Task> {
     await this.simulate();
     this.assertNotDisposed();
+    const requestId = snapshot.request_id?.trim() ?? '';
+    if (requestId) {
+      const priorId = this.restoreRequests[requestId];
+      if (priorId) {
+        const existing = this.tasks.find((item) => item.id === priorId);
+        if (existing) return clone(withRevision(existing));
+      }
+    }
     const title = (snapshot?.title ?? '').trim();
     if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
     const now = this.now();
@@ -1692,6 +2553,14 @@ export class MockCoreClient implements CoreClient {
       typeof snapshot.source_time === 'number' && Number.isFinite(snapshot.source_time)
         ? snapshot.source_time
         : null;
+    const originSourceSeq =
+      typeof snapshot.origin_source_seq === 'number' && Number.isFinite(snapshot.origin_source_seq)
+        ? Math.max(0, Math.round(snapshot.origin_source_seq))
+        : 0;
+    const originSourceTime =
+      typeof snapshot.origin_source_time === 'number' && Number.isFinite(snapshot.origin_source_time)
+        ? Math.max(0, Math.round(snapshot.origin_source_time))
+        : 0;
     const completedAt =
       status === 'done'
         ? iso(
@@ -1702,8 +2571,13 @@ export class MockCoreClient implements CoreClient {
         : null;
     const sourceAccount = snapshot.source_account?.trim() || null;
     const deadlineDate = snapshot.deadline_date?.trim() || null;
+    const requestedId = snapshot.id?.trim() ?? '';
+    const requestedFree = requestedId !== '' && !this.tasks.some((item) => item.id === requestedId);
+    const taskId = requestedFree
+      ? requestedId
+      : `tsk_mock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const task: Task = {
-      id: `tsk_mock_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      id: taskId,
       title,
       detail: (snapshot.detail ?? '').trim(),
       status,
@@ -1711,6 +2585,7 @@ export class MockCoreClient implements CoreClient {
       platform,
       chatId: talker,
       chatName,
+      rawChatName: chatName,
       senderName,
       deadline: fields.deadline,
       deadlineRaw: fields.deadlineRaw,
@@ -1721,14 +2596,19 @@ export class MockCoreClient implements CoreClient {
       sourceTime,
       sourceAccount,
       deadlineDate,
+      originSourceSeq,
+      originSourceTime,
       createdAt,
       updatedAt: iso(now),
       completedAt,
     };
-    this.tasks = [task, ...this.tasks];
+    const stored = stripRevision(task);
+    this.tasks = [stored, ...this.tasks];
+    if (requestId) this.restoreRequests[requestId] = taskId;
     this.save();
-    this.emit('task.changed', { action: 'restored', task: clone(task) });
-    return clone(task);
+    const restored = withRevision(stored);
+    this.emit('task.changed', { action: 'restored', task: clone(restored) });
+    return clone(restored);
   }
 
   async getDailyDigest(): Promise<DailyDigest> {
@@ -1864,11 +2744,16 @@ export class MockCoreClient implements CoreClient {
       leadDays,
       leadDeadline: iso(new Date(deadline.getTime() - leadDays * DAY_MS)),
       urgency: 'normal',
+      sourceMsgSeq: 6001,
+      sourceTime: Math.floor(now.getTime() / 1000),
+      sourceAccount: MOCK_ACCOUNT,
+      originSourceSeq: 6001,
+      originSourceTime: Math.floor(now.getTime() / 1000),
       createdAt,
       updatedAt: createdAt,
       completedAt: null,
     };
-    this.tasks = [task, ...this.tasks];
+    this.tasks = [stripRevision(task), ...this.tasks];
     return 1;
   }
 
@@ -1902,7 +2787,7 @@ export class MockCoreClient implements CoreClient {
     return {
       wechatReady: true,
       installed: true,
-      accountWxid: 'wxid_dm****mock',
+      accountWxid: this.currentAccount(),
       dbDir: '~/Library/Containers/com.tencent.xinWeChat/…/wxid_dm****mock/db_storage',
       keysCount: this.keyCount,
       decryptedDbs: this.decryptedDbs,
@@ -2045,6 +2930,11 @@ export class MockCoreClient implements CoreClient {
     }
     if (update.selfRoleProfile !== undefined) {
       next.selfRoleProfile = normalizeSelfRoleProfile(update.selfRoleProfile);
+    }
+    if (update.wechat_account !== undefined) {
+      const account = update.wechat_account.trim();
+      if (account) next.wechatAccount = account;
+      else delete next.wechatAccount;
     }
     if (typeof update.api_key === 'string' && update.api_key.trim() !== '') {
       // Never persist or echo the raw key — only the masked preview is retained.
