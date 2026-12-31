@@ -425,7 +425,8 @@ func hasFeedbackFixtureConstraints(fx CaseFixture) bool {
 }
 
 func hasStructuredFixtureConstraints(fx CaseFixture) bool {
-	return len(fx.RequireSystem) > 0 || len(fx.ForbidSystem) > 0 ||
+	return len(fx.Require) > 0 ||
+		len(fx.RequireSystem) > 0 || len(fx.ForbidSystem) > 0 ||
 		len(fx.ForbidUser) > 0 || len(fx.Forbid) > 0 ||
 		len(fx.RequireDigestLines) > 0 || hasFeedbackFixtureConstraints(fx)
 }

@@ -1364,15 +1364,30 @@ func normalizeSessionPatterns(list []string) []string {
 	return out
 }
 
+func isStableSessionIDPattern(p string) bool {
+	return strings.HasPrefix(p, "wxid_") || strings.HasSuffix(p, "@chatroom") || strings.HasSuffix(p, "@openim")
+}
+
 func sessionMatchesAny(patterns []string, s wechat.Session) bool {
 	if len(patterns) == 0 {
 		return false
 	}
 	talker := strings.ToLower(strings.TrimSpace(s.Username))
 	name := strings.ToLower(strings.TrimSpace(s.DisplayName))
-	for _, p := range patterns {
-		if p == talker || (name != "" && p == name) ||
-			strings.Contains(talker, p) || (name != "" && strings.Contains(name, p)) {
+	for _, raw := range patterns {
+		p := strings.ToLower(strings.TrimSpace(raw))
+		if p == "" {
+			continue
+		}
+		if p == talker || (name != "" && p == name) {
+			return true
+		}
+		// Exact chat/account IDs must never substring-match other groups that
+		// share a suffix (e.g. ignoring one @chatroom muting all chatrooms).
+		if isStableSessionIDPattern(p) {
+			continue
+		}
+		if strings.Contains(talker, p) || (name != "" && strings.Contains(name, p)) {
 			return true
 		}
 	}
@@ -1744,7 +1759,7 @@ func (o *Orchestrator) processSession(
 	// model suggestions. resolve returns the exact native evidence line (or
 	// ok=false to veto the suggestion). It returns false when persistence
 	// failed and the caller must preserve the session watermark for retry.
-	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (DigestLineMeta, bool), batchEntries []DigestEntry) bool {
+	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (DigestLineMeta, bool), batchEntries []DigestEntry, lineIndex map[int]DigestLineMeta) bool {
 		for _, sug := range suggestions {
 			deadlineClearedByPollution := false
 			if batchPollution != nil {
@@ -1783,10 +1798,12 @@ func (o *Orchestrator) processSession(
 			deadlineRaw := scrubTaskOutputText(sug.Deadline)
 			var restoredDeadlineRef time.Time
 			if deadlineClearedByPollution && strings.TrimSpace(deadlineRaw) == "" {
-				// Re-derive the deadline from current visible original text (for
-				// example a relative "明天") instead of leaking the historical
-				// example's polluted date or silently dropping the real deadline.
-				deadlineRaw, restoredDeadlineRef = visibleDeadlineFromOriginal(evidence.Msg, batchEntries, now.Location(), 80)
+				// Re-derive the deadline from the current task's own native
+				// anchor/support lines only (never an unrelated same-batch
+				// message) instead of leaking the historical example's polluted
+				// date or silently dropping the real deadline.
+				supportEntries := deadlineSupportEntries(sug, evidence.Msg, lineIndex)
+				deadlineRaw, restoredDeadlineRef = visibleDeadlineFromOriginal(evidence.Msg, supportEntries, now.Location(), 80)
 			}
 			if r := []rune(deadlineRaw); len(r) > 80 {
 				deadlineRaw = string(r[:80])
@@ -2294,7 +2311,7 @@ func (o *Orchestrator) processSession(
 					return verifyPrivateTaskEvidence(sug, lineIndex, visibleActionable, imageGate)
 				}
 			}
-			if !processSuggestions(resp.Tasks, resolve, batch.Entries) {
+			if !processSuggestions(resp.Tasks, resolve, batch.Entries, lineIndex) {
 				return out
 			}
 		}
@@ -2741,10 +2758,111 @@ func sameEvidenceMessage(a, b wechat.Message) bool {
 	return true
 }
 
+// deadlineSupportEntries selects only the batch lines explicitly referenced by
+// the current suggestion (anchor + support), excluding overlap/noise/pure-error
+// images. Unrelated same-batch messages must never supply a restored deadline.
+func deadlineSupportEntries(sug llm.TaskSuggestion, nativeMsg wechat.Message, index map[int]DigestLineMeta) []DigestEntry {
+	if len(index) == 0 {
+		return nil
+	}
+	out := make([]DigestEntry, 0, 1+len(sug.Support))
+	seen := make([]wechat.Message, 0, 2+len(sug.Support))
+	addLine := func(n int) {
+		if n <= 0 {
+			return
+		}
+		meta, ok := index[n]
+		if !ok || meta.IsOverlap || meta.Kind == ClassNoise || metaIsPureErrorImage(meta) {
+			return
+		}
+		if talker := strings.TrimSpace(meta.Msg.Talker); talker != "" && strings.TrimSpace(nativeMsg.Talker) != "" && talker != strings.TrimSpace(nativeMsg.Talker) {
+			return
+		}
+		for _, prev := range seen {
+			if sameEvidenceMessage(prev, meta.Msg) {
+				return
+			}
+		}
+		seen = append(seen, meta.Msg)
+		out = append(out, DigestEntry{Msg: meta.Msg})
+	}
+	addLine(sug.Anchor)
+	for _, n := range sug.Support {
+		addLine(n)
+	}
+	return out
+}
+
+// deadlineEvidenceExcerpt returns a bounded single-line excerpt that keeps the
+// trailing date/time evidence span (with a little following context for clock
+// time) so an 80-rune preview cap can never discard the real deadline.
+func deadlineEvidenceExcerpt(s string, maxRunes int) string {
+	s = strings.TrimSpace(s)
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	type span struct{ start, end int }
+	var dateSpans, timeSpans []span
+	collect := func(dst *[]span, re *regexp.Regexp) {
+		for _, loc := range re.FindAllStringIndex(s, -1) {
+			*dst = append(*dst, span{
+				start: len([]rune(s[:loc[0]])),
+				end:   len([]rune(s[:loc[1]])),
+			})
+		}
+	}
+	for _, re := range []*regexp.Regexp{isoDateRe, cnDateRe, mdDateRe, relativeTomorrow, relativeTodayRe, weekdayRe} {
+		collect(&dateSpans, re)
+	}
+	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
+		collect(&timeSpans, re)
+	}
+	spans := dateSpans
+	if len(spans) == 0 {
+		spans = timeSpans
+	}
+	if len(spans) == 0 {
+		return headTailPreview(s, maxRunes)
+	}
+	best := spans[0]
+	for _, sp := range spans {
+		if sp.start >= best.start {
+			best = sp
+		}
+	}
+	if best.end-best.start >= maxRunes {
+		return string(r[best.start : best.start+maxRunes])
+	}
+	windowEnd := best.end + maxRunes/4
+	if windowEnd > len(r) {
+		windowEnd = len(r)
+	}
+	remaining := maxRunes - (windowEnd - best.start)
+	if remaining < 0 {
+		windowEnd = best.start + maxRunes
+		remaining = 0
+	}
+	windowStart := best.start - remaining
+	if windowStart < 0 {
+		windowStart = 0
+	}
+	if windowEnd-windowStart < maxRunes && windowEnd < len(r) {
+		windowEnd += maxRunes - (windowEnd - windowStart)
+		if windowEnd > len(r) {
+			windowEnd = len(r)
+		}
+	}
+	return strings.TrimSpace(string(r[windowStart:windowEnd]))
+}
+
 // visibleDeadlineFromOriginal extracts a scrubbed, bounded deadline source
-// phrase from the current visible authored text (native evidence line first,
-// then other visible native lines carrying time evidence). It returns the
-// line's timestamp as the relative-date calendar reference.
+// phrase from the native evidence line first, then the task's own valid
+// anchor/support lines carrying time evidence. It returns the line's timestamp
+// as the relative-date calendar reference.
 func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry, loc *time.Location, maxRunes int) (string, time.Time) {
 	toLocal := func(unix int64) time.Time {
 		if unix <= 0 {
@@ -2773,7 +2891,7 @@ func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry
 		if cleaned == "" {
 			continue
 		}
-		return previewRunes(cleaned, maxRunes), toLocal(m.Time)
+		return deadlineEvidenceExcerpt(cleaned, maxRunes), toLocal(m.Time)
 	}
 	return "", time.Time{}
 }

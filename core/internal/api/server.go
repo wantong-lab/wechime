@@ -72,6 +72,11 @@ type Server struct {
 	serveDone   chan struct{}
 	shutdownErr error
 
+	// accountMu serializes account-switch config writes (PUT /v1/config) against
+	// dismiss/feedback critical sections so a concurrent account switch can never
+	// leave a handler committing/deleting old-account rows after its account check.
+	accountMu sync.RWMutex
+
 	// Process-local serialization shared by old/new dismiss routes and request
 	// idempotency (never held across process restarts).
 	requestLocks       keyedLocker
@@ -246,13 +251,23 @@ func (s *Server) Serve() error {
 		s.mu.Unlock()
 		return errors.New("api: call Listen before Serve")
 	}
+	if s.shutdown {
+		s.mu.Unlock()
+		return errors.New("api: server already shut down")
+	}
+	if s.serving {
+		s.mu.Unlock()
+		return errors.New("api: server already serving")
+	}
 	s.serving = true
-	s.mu.Unlock()
+	// Register and launch the maintenance goroutine while holding s.mu so a
+	// concurrent Shutdown cannot pass maintWG.Wait before this Add runs.
 	s.maintWG.Add(1)
 	go func() {
 		defer s.maintWG.Done()
 		s.dismissMaintenanceLoop()
 	}()
+	s.mu.Unlock()
 	err := srv.Serve(ln)
 	close(s.serveDone)
 	if errors.Is(err, http.ErrServerClosed) {

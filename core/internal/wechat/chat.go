@@ -343,11 +343,18 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 	if err := r.ensureRootReady(); err != nil {
 		return nil, err
 	}
-	if len(r.messageDBs()) == 0 {
-		return nil, ErrNotDecrypted
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	dbs, derr := r.messageDBsContext(ctx)
+	if derr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, derr
+	}
+	if len(dbs) == 0 {
+		return nil, ErrNotDecrypted
 	}
 	keyword := strings.TrimSpace(q.Q)
 	if rn := []rune(keyword); len(rn) > maxChatSearchKeywordRunes {
@@ -702,6 +709,9 @@ func (r *Reader) SearchMessages(ctx context.Context, q ChatSearchQuery) (*ChatSe
 // GetChatHistory returns either the anchored context window around anchor_seq
 // (before/after clamped to 0..30) or a chronological time-range/latest window.
 func (r *Reader) GetChatHistory(ctx context.Context, talkerID string, opts ChatHistoryOptions) (*ChatHistoryResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return nil, ErrInvalidTalker

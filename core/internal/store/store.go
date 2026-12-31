@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
@@ -183,25 +184,66 @@ func (s *Store) ensureOpen() error {
 	return nil
 }
 
+// discardPinnedConn forces the connection pool to drop a connection whose
+// transaction state could not be proven clean after a failed rollback.
+func discardPinnedConn(conn *sql.Conn) {
+	if conn == nil {
+		return
+	}
+	_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+	_ = conn.Close()
+}
+
 // withWriteTx serializes all write transactions within the process.
+//
+// It pins one *sql.Conn and begins the transaction on it. database/sql marks a
+// Tx done before calling driver.Commit, so when SQLite rejects COMMIT (for
+// example a deferred foreign-key violation) Tx.Rollback returns ErrTxDone
+// while the underlying connection is still inside an open transaction with
+// uncommitted rows. Those rows must never leak to later reads/retries, so we
+// explicitly issue ROLLBACK on the pinned connection (and discard the
+// connection if that rollback cannot be confirmed).
 func (s *Store) withWriteTx(ctx context.Context, fn func(*sql.Tx) error) error {
 	if err := s.ensureOpen(); err != nil {
 		return err
+	}
+	if ctx == nil {
+		ctx = context.Background()
 	}
 	s.writeMu.Lock()
 	defer s.writeMu.Unlock()
 	if s.closed.Load() {
 		return ErrClosed
 	}
-	tx, err := s.db.BeginTx(ctx, nil)
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("store: begin write tx: %w", err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("store: begin write tx: %w", err)
 	}
 	if err := fn(tx); err != nil {
-		_ = tx.Rollback()
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			discardPinnedConn(conn)
+		}
 		return err
 	}
 	if err := tx.Commit(); err != nil {
+		rolledBack := false
+		if rerr := tx.Rollback(); rerr == nil {
+			rolledBack = true
+		} else if errors.Is(rerr, sql.ErrTxDone) {
+			// COMMIT was attempted and failed: SQLite leaves the transaction
+			// open on this connection. Roll it back explicitly.
+			if _, execErr := conn.ExecContext(context.Background(), "ROLLBACK"); execErr == nil {
+				rolledBack = true
+			}
+		}
+		if !rolledBack {
+			discardPinnedConn(conn)
+		}
 		return fmt.Errorf("store: commit write tx: %w", err)
 	}
 	return nil

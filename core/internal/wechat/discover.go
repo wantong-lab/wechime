@@ -1,6 +1,7 @@
 package wechat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -89,17 +90,85 @@ func isSkippedPathPart(name string) bool {
 	return strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".factory")
 }
 
+func normalizeContext(ctx context.Context) context.Context {
+	if ctx == nil {
+		return context.Background()
+	}
+	return ctx
+}
+
+// readDirContext runs os.ReadDir and returns promptly when ctx is cancelled,
+// so strict 800ms reads are not held hostage by a stalled filesystem.
+func readDirContext(ctx context.Context, dir string) ([]os.DirEntry, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if ctx.Done() == nil {
+		return os.ReadDir(dir)
+	}
+	type result struct {
+		entries []os.DirEntry
+		err     error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		entries, err := os.ReadDir(dir)
+		ch <- result{entries: entries, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.entries, res.err
+	}
+}
+
 // DiscoverAccounts enumerates WeChat accounts under root (empty root uses
 // DefaultAccountsRoot). A missing root yields an empty slice and nil error.
 func DiscoverAccounts(root string) ([]Account, error) {
+	return DiscoverAccountsContext(context.Background(), root)
+}
+
+// DiscoverAccountsContext is DiscoverAccounts with cancellation support for
+// all directory traversal. It stops promptly when ctx is cancelled.
+func DiscoverAccountsContext(ctx context.Context, root string) ([]Account, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		accounts []Account
+		err      error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		accounts, err := discoverAccountsSync(ctx, root)
+		ch <- result{accounts: accounts, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.accounts, res.err
+	}
+}
+
+func discoverAccountsSync(ctx context.Context, root string) ([]Account, error) {
 	if strings.TrimSpace(root) == "" {
 		root = DefaultAccountsRoot()
 	}
 	if root == "" {
 		return []Account{}, nil
 	}
-	entries, err := os.ReadDir(root)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	entries, err := readDirContext(ctx, root)
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		if os.IsNotExist(err) {
 			return []Account{}, nil
 		}
@@ -107,11 +176,17 @@ func DiscoverAccounts(root string) ([]Account, error) {
 	}
 	out := make([]Account, 0, len(entries))
 	for _, ent := range entries {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if !ent.IsDir() || isSkippedPathPart(ent.Name()) {
 			continue
 		}
 		accDir := filepath.Join(root, ent.Name())
 		dbStorage := filepath.Join(accDir, "db_storage")
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		info, err := os.Stat(dbStorage)
 		if err != nil || !info.IsDir() {
 			continue
@@ -122,7 +197,10 @@ func DiscoverAccounts(root string) ([]Account, error) {
 			AccountDir:   accDir,
 			DBStorageDir: dbStorage,
 		}
-		_ = filepath.WalkDir(dbStorage, func(path string, d fs.DirEntry, walkErr error) error {
+		walkErr := filepath.WalkDir(dbStorage, func(path string, d fs.DirEntry, walkErr error) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
 			if walkErr != nil {
 				return nil
 			}
@@ -150,7 +228,15 @@ func DiscoverAccounts(root string) ([]Account, error) {
 			}
 			return nil
 		})
+		if walkErr != nil {
+			if cerr := ctx.Err(); cerr != nil {
+				return nil, cerr
+			}
+		}
 		out = append(out, acc)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool {
 		if out[i].SizeBytes != out[j].SizeBytes {
@@ -163,8 +249,16 @@ func DiscoverAccounts(root string) ([]Account, error) {
 
 // PickAccount returns the account with wxid, or the largest account when wxid is empty.
 func PickAccount(root, wxid string) (*Account, error) {
-	accounts, err := DiscoverAccounts(root)
+	return PickAccountContext(context.Background(), root, wxid)
+}
+
+// PickAccountContext is PickAccount with cancellation support.
+func PickAccountContext(ctx context.Context, root, wxid string) (*Account, error) {
+	accounts, err := DiscoverAccountsContext(ctx, root)
 	if err != nil {
+		return nil, err
+	}
+	if err := normalizeContext(ctx).Err(); err != nil {
 		return nil, err
 	}
 	if len(accounts) == 0 {
@@ -186,6 +280,33 @@ func PickAccount(root, wxid string) (*Account, error) {
 // ListCoreDBs returns sorted core database metadata under dbStorageDir,
 // skipping *.factory directories and non-core files.
 func ListCoreDBs(dbStorageDir string) ([]DBFile, error) {
+	return ListCoreDBsContext(context.Background(), dbStorageDir)
+}
+
+// ListCoreDBsContext is ListCoreDBs with cancellation-aware traversal.
+func ListCoreDBsContext(ctx context.Context, dbStorageDir string) ([]DBFile, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	type result struct {
+		dbs []DBFile
+		err error
+	}
+	ch := make(chan result, 1)
+	go func() {
+		dbs, err := listCoreDBsSync(ctx, dbStorageDir)
+		ch <- result{dbs: dbs, err: err}
+	}()
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		return res.dbs, res.err
+	}
+}
+
+func listCoreDBsSync(ctx context.Context, dbStorageDir string) ([]DBFile, error) {
 	info, err := os.Stat(dbStorageDir)
 	if err != nil {
 		if os.IsNotExist(err) {
@@ -198,6 +319,9 @@ func ListCoreDBs(dbStorageDir string) ([]DBFile, error) {
 	}
 	var out []DBFile
 	err = filepath.WalkDir(dbStorageDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if cerr := ctx.Err(); cerr != nil {
+			return cerr
+		}
 		if walkErr != nil {
 			// Skip transient or unreadable entries rather than aborting all discovery.
 			if d != nil && d.IsDir() {
@@ -235,7 +359,13 @@ func ListCoreDBs(dbStorageDir string) ([]DBFile, error) {
 		return nil
 	})
 	if err != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		return nil, fmt.Errorf("wechat: list core databases: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Rel < out[j].Rel })
 	return out, nil

@@ -250,6 +250,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 
 	// Decode each field with concrete typed variables.
 	var strVal string
+	wechatAccountPresent := false
 	if _, present, err := decodeField(raw, []string{"llm_backend", "backend"}, &strVal); err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -310,6 +311,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	} else if present {
+		wechatAccountPresent = true
 		v := strVal
 		addMutator(func(c *config.Config) { c.WeChatAccount = v })
 	}
@@ -545,6 +547,14 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusInternalServerError, "save API key failed")
 			return
 		}
+	}
+	// Serialize an account-switch config write with every dismiss/feedback
+	// critical section holding the read side of accountMu. Held through the
+	// view snapshot and config.changed publish so no old-account operation can
+	// interleave with the switch.
+	if wechatAccountPresent {
+		s.accountMu.Lock()
+		defer s.accountMu.Unlock()
 	}
 	if _, err := s.opts.Config.Update(func(c *config.Config) error {
 		for _, fn := range mutators {

@@ -238,9 +238,10 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 			if fx.ExpectMatches != nil && selectorCount != *fx.ExpectMatches {
 				addTag(&out.Tags, fmt.Sprintf("fixture_match_count_mismatch_%d", i))
 			}
-			if (hasStructuredFixtureConstraints(fx) || hasFixtureImageConstraints(fx)) &&
-				fx.ExpectMatches != nil && *fx.ExpectMatches > 0 &&
-				selectorCount > 0 && matchedCount < selectorCount {
+			hasAssertions := hasStructuredFixtureConstraints(fx) || hasFixtureImageConstraints(fx)
+			if hasAssertions && fx.ExpectMatches != nil &&
+				(matchedCount != *fx.ExpectMatches ||
+					(*fx.ExpectMatches > 0 && selectorCount > 0 && matchedCount < selectorCount)) {
 				addTag(&out.Tags, fmt.Sprintf("fixture_requirements_mismatch_%d", i))
 			}
 		}

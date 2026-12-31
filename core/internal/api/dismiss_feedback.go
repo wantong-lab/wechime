@@ -58,6 +58,17 @@ func writeCoded(w http.ResponseWriter, status int, code, message string) {
 	writeJSON(w, status, map[string]any{"ok": false, "code": code, "error": message})
 }
 
+func accountMismatchCodedErr(active string) *apiCodedError {
+	if active == "" {
+		return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+	}
+	return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+}
+
+func (s *Server) writeAccountMismatch(w http.ResponseWriter, active string) {
+	writeAPIError(w, accountMismatchCodedErr(active))
+}
+
 func attachTaskRevision(t *store.Task) string {
 	if t == nil {
 		return ""
@@ -399,39 +410,44 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	fingerprint := requestFingerprint(currentAccount, taskID, req, cleanReason, req.NoiseKeyword)
-	now := s.opts.Now()
-	nowSeconds := now.Unix()
 
 	// Step 2: per-request_id lock and global request_id lookup (no account
 	// filter) BEFORE any dynamic validation.
 	unlockRequest := s.requestLocks.lock(req.RequestID)
 	defer unlockRequest()
+	// Hold the account read lock across the authoritative receipt replay so a
+	// concurrent PUT /v1/config account switch cannot interleave here.
+	s.accountMu.RLock()
 	if lockedAccount := s.currentFeedbackAccount(r.Context()); lockedAccount != currentAccount {
-		if lockedAccount == "" {
-			writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
-		} else {
-			writeCoded(w, http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
-		}
+		s.accountMu.RUnlock()
+		s.writeAccountMismatch(w, lockedAccount)
 		return
 	}
 	if existing, err := s.opts.Store.GetDismissOperationByRequestID(r.Context(), req.RequestID); err == nil {
 		if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
+			s.accountMu.RUnlock()
 			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
 			return
 		}
-		resp, _ := replayDismissOperation(existing, nowSeconds)
+		// Sample server_now only after acquiring the lock.
+		serverNow := s.opts.Now().Unix()
+		resp, _ := replayDismissOperation(existing, serverNow)
+		s.accountMu.RUnlock()
 		writeJSON(w, http.StatusOK, resp)
 		return
 	} else if !errors.Is(err, store.ErrNotFound) {
+		s.accountMu.RUnlock()
 		writeCoded(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to read dismiss operation")
 		return
 	}
+	s.accountMu.RUnlock()
 
 	// Step 3: config journal precheck, keyword validation, task checks.
+	precheckNow := s.opts.Now().Unix()
 	configAlreadyApplied := false
 	var appliedOp config.AppliedDismissConfigOp
 	hasConfigRequest := req.MuteChat || req.NoiseKeyword != ""
-	if found, ok := s.opts.Config.Current().FindAppliedDismissConfigOp(req.RequestID, nowSeconds); ok {
+	if found, ok := s.opts.Config.Current().FindAppliedDismissConfigOp(req.RequestID, precheckNow); ok {
 		if found.SourceAccount != currentAccount || found.RequestFingerprint != fingerprint {
 			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
 			return
@@ -570,12 +586,13 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	// then idempotently apply config writes inside one atomic config update.
 	unlockTask := s.taskLocks.lock(taskID)
 	defer unlockTask()
+	// Critical section: config journal write, SQLite commit and response
+	// publication all happen under the account read lock, so account switch
+	// through PUT /v1/config waits and can never interleave mid-transaction.
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
 	if lockedAccount := s.currentFeedbackAccount(r.Context()); lockedAccount != currentAccount {
-		if lockedAccount == "" {
-			writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
-		} else {
-			writeCoded(w, http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
-		}
+		s.writeAccountMismatch(w, lockedAccount)
 		return
 	}
 	task, err = s.opts.Store.GetTask(r.Context(), taskID)
@@ -628,17 +645,15 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		before := s.opts.Config.Current()
 		newOp := config.AppliedDismissConfigOp{
 			RequestID: req.RequestID, SourceAccount: currentAccount, RequestFingerprint: fingerprint,
-			AppliedAt: nowSeconds,
 		}
 		appliedByConcurrent := false
 		updated, uerr := s.opts.Config.Update(func(c *config.Config) error {
+			applyNow := s.opts.Now().Unix()
 			if active := strings.TrimSpace(c.WeChatAccount); active != currentAccount {
-				if active == "" {
-					return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
-				}
-				return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+				return accountMismatchCodedErr(active)
 			}
-			if existing, ok := c.FindAppliedDismissConfigOp(req.RequestID, nowSeconds); ok {
+			newOp.AppliedAt = applyNow
+			if existing, ok := c.FindAppliedDismissConfigOp(req.RequestID, applyNow); ok {
 				if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 					return config.ErrDismissConfigOpConflict
 				}
@@ -654,7 +669,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 				c.NoiseKeywords = append(c.NoiseKeywords, keyword)
 				newOp.AddedKeyword = keyword
 			}
-			if err := c.RecordAppliedDismissConfigOp(newOp, nowSeconds, completedIDs); err != nil {
+			if err := c.RecordAppliedDismissConfigOp(newOp, applyNow, completedIDs); err != nil {
 				return err
 			}
 			return nil
@@ -694,21 +709,25 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	receipt := dismissReceipt{
 		TaskID: taskID, ContextStatus: contextStatus, ContextCount: len(contextMessages),
 		MutedChat: mutedChatResult, AddedKeyword: addedKeywordResult,
-		ConfigChanged: configChangedResult, UndoExpiresAt: nowSeconds + store.DismissUndoWindowSeconds,
+		ConfigChanged: configChangedResult,
 	}
 	var replayOp *store.DismissOperation
+	commitNow := int64(0)
 	txErr := s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		// Sample the commit-time clock only after the write lock is held so a
+		// lock wait can never produce an already-expired Undo window.
+		commitNow = s.opts.Now().Unix()
 		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
-			if active == "" {
-				return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
-			}
-			return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+			return accountMismatchCodedErr(active)
 		}
 		if existing, err := store.GetDismissOperationByRequestIDTx(r.Context(), tx, req.RequestID); err == nil {
 			if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 				return codedErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
 			}
 			replayOp = existing
+			if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+				return accountMismatchCodedErr(active)
+			}
 			return nil
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to read dismiss operation")
@@ -740,8 +759,8 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			TaskTitle: title, Reason: cleanReason, Scope: store.FeedbackScopeSameChat,
 			ContextJSON: contextJSON, ContextStatus: contextStatus,
 			ContextVersion: store.FeedbackContextVersion,
-			CreatedAt:      nowSeconds, UpdatedAt: nowSeconds,
-			ExpiresAt: nowSeconds + store.FeedbackExpirySeconds, Revision: 1,
+			CreatedAt:      commitNow, UpdatedAt: commitNow,
+			ExpiresAt: commitNow + store.FeedbackExpirySeconds, Revision: 1,
 		}
 		if err := store.InsertDismissFeedbackTx(r.Context(), tx, fb); err != nil {
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to save dismiss feedback")
@@ -752,13 +771,14 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		receipt.OperationID = operationID
 		receipt.FeedbackID = feedbackID
+		receipt.UndoExpiresAt = commitNow + store.DismissUndoWindowSeconds
 		resultRaw, _ := json.Marshal(receipt)
 		op := store.DismissOperation{
 			ID: operationID, RequestID: req.RequestID, TaskID: taskID,
 			SourceAccount: currentAccount, RequestFingerprint: fingerprint,
 			TaskSnapshotJSON: snapshotJSON, FeedbackID: feedbackID, FeedbackRevision: 1,
 			State: store.DismissOperationCommitted, ResultJSON: string(resultRaw),
-			CreatedAt: nowSeconds, UndoExpiresAt: receipt.UndoExpiresAt,
+			CreatedAt: commitNow, UndoExpiresAt: receipt.UndoExpiresAt,
 		}
 		if err := store.InsertDismissOperationTx(r.Context(), tx, op); err != nil {
 			if errors.Is(err, store.ErrRequestConflict) {
@@ -772,6 +792,9 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		if rows != 1 {
 			return codedErr(http.StatusConflict, "TASK_CHANGED", "task changed; reload before dismissing")
+		}
+		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+			return accountMismatchCodedErr(active)
 		}
 		return nil
 	})
@@ -807,12 +830,8 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	if replayOp != nil {
-		if replayOp.State == store.DismissOperationUndone {
-			writeJSON(w, http.StatusOK, undoneDismissResponse(replayOp, true, nowSeconds))
-		} else {
-			resp, _ := replayDismissOperation(replayOp, nowSeconds)
-			writeJSON(w, http.StatusOK, resp)
-		}
+		resp, _ := replayDismissOperation(replayOp, commitNow)
+		writeJSON(w, http.StatusOK, resp)
 		return
 	}
 	if configVisibleChanged {
@@ -820,10 +839,10 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			s.hub.Publish("config.changed", view)
 		}
 	}
-	s.maybeMaintainDismissData(r.Context(), nowSeconds)
+	s.maybeMaintainDismissData(r.Context(), commitNow)
 	s.hub.Publish("task.changed", map[string]any{"action": "deleted", "id": taskID, "dismissed": true})
 	s.hub.Publish("feedback.changed", map[string]any{"action": "created", "id": feedbackID, "revision": 1})
-	writeJSON(w, http.StatusOK, committedDismissResponse(operationID, taskID, feedbackID, 1, receipt, nowSeconds))
+	writeJSON(w, http.StatusOK, committedDismissResponse(operationID, taskID, feedbackID, 1, receipt, commitNow))
 }
 
 func containsFold(list []string, want string) bool {
@@ -871,6 +890,8 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 	nowSeconds := int64(0)
 	unlock := s.requestLocks.lock("undo:" + opID)
 	defer unlock()
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
 	alreadyUndone := false
 	restored := store.Task{}
 	feedbackRemoved := false
@@ -882,10 +903,7 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		// operation valid.
 		nowSeconds = s.opts.Now().Unix()
 		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
-			if active == "" {
-				return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
-			}
-			return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+			return accountMismatchCodedErr(active)
 		}
 		op, err := store.GetDismissOperationByIDTx(r.Context(), tx, opID)
 		if err != nil {
@@ -900,6 +918,9 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		opCopy = *op
 		if op.State == store.DismissOperationUndone {
 			alreadyUndone = true
+			if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+				return accountMismatchCodedErr(active)
+			}
 			return nil
 		}
 		if nowSeconds >= op.UndoExpiresAt {
@@ -914,6 +935,9 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		snapshotTask, err := store.ParseTaskSnapshot(op.TaskSnapshotJSON)
 		if err != nil {
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "dismiss task snapshot is unavailable")
+		}
+		if snapAccount := strings.TrimSpace(snapshotTask.SourceAccount); snapAccount != "" && snapAccount != currentAccount {
+			return codedErr(http.StatusNotFound, "NOT_FOUND", "dismiss task snapshot is unavailable")
 		}
 		// Active dedup conflict.
 		if snapshotTask.DedupHash != "" && !strings.EqualFold(strings.TrimSpace(snapshotTask.Status), "done") {
@@ -931,6 +955,9 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		// Feedback consistency + atomic removal.
 		fb, ferr := store.GetDismissFeedbackAnyTx(r.Context(), tx, op.FeedbackID)
 		if ferr == nil && fb != nil {
+			if strings.TrimSpace(fb.SourceAccount) != currentAccount {
+				return codedErr(http.StatusNotFound, "NOT_FOUND", "dismiss feedback not found")
+			}
 			if fb.Revision != op.FeedbackRevision && !req.KeepFeedback {
 				return codedErr(http.StatusConflict, "FEEDBACK_CHANGED", "dismiss feedback was modified")
 			}
@@ -955,6 +982,9 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		restored = created
 		if err := store.MarkDismissOperationUndoneTx(r.Context(), tx, op.ID); err != nil {
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to update dismiss operation")
+		}
+		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+			return accountMismatchCodedErr(active)
 		}
 		return nil
 	})
@@ -1136,9 +1166,19 @@ func (s *Server) handlePatchDismissFeedback(w http.ResponseWriter, r *http.Reque
 		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "reason must be 1..160 characters")
 		return
 	}
-	nowSeconds := s.opts.Now().Unix()
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
+	if active := s.currentFeedbackAccount(r.Context()); active != account {
+		s.writeAccountMismatch(w, active)
+		return
+	}
+	nowSeconds := int64(0)
 	var updated store.DismissFeedback
 	err := s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		nowSeconds = s.opts.Now().Unix()
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
+		}
 		current, err := store.CheckDismissFeedbackRevisionTx(r.Context(), tx, id, account, nowSeconds, req.Revision)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -1159,6 +1199,9 @@ func (s *Server) handlePatchDismissFeedback(w http.ResponseWriter, r *http.Reque
 				return codedErr(http.StatusConflict, "FEEDBACK_CHANGED", "dismiss feedback was modified")
 			}
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to update dismiss feedback")
+		}
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
 		}
 		return nil
 	})
@@ -1201,9 +1244,19 @@ func (s *Server) handleDeleteDismissFeedback(w http.ResponseWriter, r *http.Requ
 		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "revision must be >= 1")
 		return
 	}
-	nowSeconds := s.opts.Now().Unix()
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
+	if active := s.currentFeedbackAccount(r.Context()); active != account {
+		s.writeAccountMismatch(w, active)
+		return
+	}
+	nowSeconds := int64(0)
 	var deleted store.DismissFeedback
 	err := s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		nowSeconds = s.opts.Now().Unix()
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
+		}
 		current, err := store.DeleteDismissFeedbackWithRevisionTx(r.Context(), tx, id, account, nowSeconds, req.Revision)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -1215,6 +1268,9 @@ func (s *Server) handleDeleteDismissFeedback(w http.ResponseWriter, r *http.Requ
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to delete dismiss feedback")
 		}
 		deleted = current
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
+		}
 		return nil
 	})
 	if err != nil {
@@ -1268,6 +1324,12 @@ func (s *Server) handleDismissFeedbackRecapturePreview(w http.ResponseWriter, r 
 	account := s.currentFeedbackAccount(r.Context())
 	if account == "" {
 		writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+		return
+	}
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
+	if active := s.currentFeedbackAccount(r.Context()); active != account {
+		s.writeAccountMismatch(w, active)
 		return
 	}
 	fb, err := s.opts.Store.GetDismissFeedback(r.Context(), id, account, s.opts.Now().Unix())
@@ -1324,6 +1386,12 @@ func (s *Server) handleDismissFeedbackRecapture(w http.ResponseWriter, r *http.R
 		writeCoded(w, http.StatusBadRequest, "EXPECTED_CONTEXT_DIGEST_REQUIRED", "expected_context_digest is required")
 		return
 	}
+	s.accountMu.RLock()
+	defer s.accountMu.RUnlock()
+	if active := s.currentFeedbackAccount(r.Context()); active != account {
+		s.writeAccountMismatch(w, active)
+		return
+	}
 	nowSeconds := s.opts.Now().Unix()
 	fb, err := s.opts.Store.GetDismissFeedback(r.Context(), id, account, nowSeconds)
 	if err != nil {
@@ -1370,6 +1438,10 @@ func (s *Server) handleDismissFeedbackRecapture(w http.ResponseWriter, r *http.R
 	contextJSON := wechat.CanonicalContextJSON(messages)
 	var updated store.DismissFeedback
 	err = s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		nowSeconds = s.opts.Now().Unix()
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
+		}
 		if _, err := store.CheckDismissFeedbackRevisionTx(r.Context(), tx, id, account, nowSeconds, req.Revision); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
 				return codedErr(http.StatusNotFound, "NOT_FOUND", "dismiss feedback not found")
@@ -1388,6 +1460,9 @@ func (s *Server) handleDismissFeedbackRecapture(w http.ResponseWriter, r *http.R
 				return codedErr(http.StatusConflict, "FEEDBACK_CHANGED", "dismiss feedback was modified")
 			}
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to update dismiss feedback")
+		}
+		if active := s.currentFeedbackAccount(r.Context()); active != account {
+			return accountMismatchCodedErr(active)
 		}
 		return nil
 	})

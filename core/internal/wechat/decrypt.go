@@ -215,12 +215,28 @@ func (s *Service) DecryptedRoot() string { return s.decryptedRoot }
 
 // Accounts discovers accounts under the configured root.
 func (s *Service) Accounts() ([]Account, error) {
-	return DiscoverAccounts(s.wechatRoot)
+	return s.AccountsContext(context.Background())
+}
+
+// AccountsContext discovers accounts under the configured root with ctx.
+func (s *Service) AccountsContext(ctx context.Context) ([]Account, error) {
+	if s == nil {
+		return []Account{}, nil
+	}
+	return DiscoverAccountsContext(ctx, s.wechatRoot)
 }
 
 // ResolveAccount returns the requested account (or the largest when empty).
 func (s *Service) ResolveAccount(wxid string) (*Account, error) {
-	return PickAccount(s.wechatRoot, wxid)
+	return s.ResolveAccountContext(context.Background(), wxid)
+}
+
+// ResolveAccountContext resolves an account while honoring ctx cancellation.
+func (s *Service) ResolveAccountContext(ctx context.Context, wxid string) (*Account, error) {
+	if s == nil {
+		return nil, ErrNoAccounts
+	}
+	return PickAccountContext(ctx, s.wechatRoot, wxid)
 }
 
 // NewReader returns a reader rooted at the account's decrypted directory,
@@ -250,7 +266,12 @@ func (s *Service) finalizePlainInstall(plainPath string) {
 
 // ReaderFor resolves wxid (or primary account when empty) and returns its reader.
 func (s *Service) ReaderFor(wxid string) (*Reader, *Account, error) {
-	acc, err := s.ResolveAccount(wxid)
+	return s.ReaderForContext(context.Background(), wxid)
+}
+
+// ReaderForContext is ReaderFor with cancellation-aware account resolution.
+func (s *Service) ReaderForContext(ctx context.Context, wxid string) (*Reader, *Account, error) {
+	acc, err := s.ResolveAccountContext(ctx, wxid)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -259,7 +280,7 @@ func (s *Service) ReaderFor(wxid string) (*Reader, *Account, error) {
 
 // ListSessions lists sessions for the resolved account.
 func (s *Service) ListSessions(ctx context.Context, wxid string) ([]Session, error) {
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -268,7 +289,7 @@ func (s *Service) ListSessions(ctx context.Context, wxid string) ([]Session, err
 
 // GetMessages reads messages for a talker in the resolved account.
 func (s *Service) GetMessages(ctx context.Context, wxid, talker string, q MessageQuery) ([]Message, error) {
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -278,7 +299,7 @@ func (s *Service) GetMessages(ctx context.Context, wxid, talker string, q Messag
 // HasMessages reports whether talker has at least one message matching q in
 // the resolved account without decoding message payloads.
 func (s *Service) HasMessages(ctx context.Context, wxid, talker string, q MessageQuery) (bool, error) {
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return false, err
 	}
@@ -288,7 +309,7 @@ func (s *Service) HasMessages(ctx context.Context, wxid, talker string, q Messag
 // GetMessagesBeforeWatermark reads read-only pre-watermark context messages
 // for a talker in the resolved account.
 func (s *Service) GetMessagesBeforeWatermark(ctx context.Context, wxid, talker string, wmTS, wmSeq, minTS int64, limit int) ([]Message, error) {
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -303,7 +324,7 @@ func (s *Service) DecryptAccount(ctx context.Context, wxid string, opts DecryptO
 	if wxid == "" {
 		wxid = opts.Wxid
 	}
-	acc, err := s.ResolveAccount(wxid)
+	acc, err := s.ResolveAccountContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -342,7 +363,7 @@ func (s *Service) DecryptAccount(ctx context.Context, wxid string, opts DecryptO
 	}
 	crossKeys := uniqueKeyCandidates(normKeys)
 
-	allDBs, err := ListCoreDBs(acc.DBStorageDir)
+	allDBs, err := ListCoreDBsContext(ctx, acc.DBStorageDir)
 	if err != nil {
 		return nil, err
 	}

@@ -14,13 +14,13 @@ import (
 
 var (
 	apiKeyPattern = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{4,}`)
-	bearerPattern = regexp.MustCompile(`(?i)\b(Bearer)[ \t]+[A-Za-z0-9._~+/=-]{6,}`)
+	bearerPattern = regexp.MustCompile(`(?i)\b(Bearer)\s+[A-Za-z0-9._~+/=-]{6,}`)
 
 	// Labelled credential rules shared with the image-summary sanitizer:
 	// remote-assist codes, verification codes and temporary passwords
 	// (including signed/parenthesised labels). Values may be letter/number
 	// tokens or space/hyphen separated groups.
-	credentialPattern = regexp.MustCompile(`(?i)(?:(?:签名)?(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|(?:短信)?验证码|校验码|动态(?:码|密码)|一次性(?:密码|口令)|临时(?:登录)?(?:密码|口令)|提取码|登录码|签名密码|签名口令|签名)\s*(?:[（(][^）)\r\n]{0,24}[）)])?\s*(?:是|为)?\s*[:：]?\s*)(?:[A-Za-z0-9!@#$%^&*_\-+=./]+(?:[ \t]+[A-Za-z0-9!@#$%^&*_\-+=./]+){0,3})`)
+	credentialPattern = regexp.MustCompile(`(?i)(?:(?:签名)?(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|(?:短信)?验证码|校验码|动态(?:码|密码)|一次性(?:密码|口令)|临时(?:登录)?(?:密码|口令)|提取码|登录码|签名密码|签名口令|签名)\s*(?:[（(][^）)\r\n]{0,24}[）)])?\s*(?:是|为)?\s*[:：]?\s*)(?:[A-Za-z0-9!@#$%^&*()_\-+=\[\]{}|\\:;"'<>,.?/~]+(?:[ \t]+[A-Za-z0-9!@#$%^&*()_\-+=\[\]{}|\\:;"'<>,.?/~]+){0,3})`)
 	// Phone values accept ASCII digits only; hyphen/space separated variants
 	// such as 138-0013-8000 and 138 0013 8000 are matched as one number.
 	phonePattern    = regexp.MustCompile(`(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d){8}`)
@@ -127,14 +127,18 @@ func ScrubChatText(raw string) string {
 	b.Grow(len(s))
 	lastSpace := false
 	for _, r := range s {
-		if r == '\ufeff' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
-			continue
-		}
+		// Convert whitespace (including tab/line separators) to a single space
+		// before dropping control/format characters so tokens separated by a
+		// tab (e.g. "Bearer\t...") can never concatenate into an unscrubbable
+		// token.
 		if unicode.IsSpace(r) || unicode.In(r, unicode.Zs) {
 			if !lastSpace {
 				b.WriteByte(' ')
 				lastSpace = true
 			}
+			continue
+		}
+		if r == '\ufeff' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
 		b.WriteRune(r)

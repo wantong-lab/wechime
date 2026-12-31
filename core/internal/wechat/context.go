@@ -134,10 +134,74 @@ func strictAllowedAuthoredBody(m Message) (string, bool) {
 	return cleaned, true
 }
 
-// strictPlaceholderOnly reports whether s consists solely of bracketed
+// strictWeChatPlaceholders is the exact allowlist of WeChat-rendered media /
+// system placeholders that carry no sender-authored text. Arbitrary bracketed
+// words such as "[紧急] 今天交周报" are real authored task text and must never
+// be rejected by the strict reader.
+var strictWeChatPlaceholders = map[string]struct{}{
+	"[图片]":      {},
+	"[语音]":      {},
+	"[视频]":      {},
+	"[表情]":      {},
+	"[动画表情]":    {},
+	"[引用消息]":    {},
+	"[应用消息]":    {},
+	"[文件]":      {},
+	"[链接]":      {},
+	"[小程序]":     {},
+	"[位置]":      {},
+	"[名片]":      {},
+	"[转账]":      {},
+	"[红包]":      {},
+	"[合并转发]":    {},
+	"[聊天记录]":    {},
+	"[语音/视频通话]": {},
+	"[语音通话]":    {},
+	"[视频通话]":    {},
+	"[通话]":      {},
+	"[视频号]":     {},
+	"[动态卡片]":    {},
+	"[系统消息]":    {},
+	"[撤回了一条消息]": {},
+	"[群成员变更]":   {},
+	"[群置顶消息]":   {},
+	"[支付通知]":    {},
+	"[拍一拍]":     {},
+}
+
+// strictWeChatPlaceholder reports whether one bracketed token is a known
+// WeChat media/system rendering placeholder (including duration variants such
+// as "[语音 12秒]" / "[视频 5秒]").
+func strictWeChatPlaceholder(tok string) bool {
+	if _, ok := strictWeChatPlaceholders[tok]; ok {
+		return true
+	}
+	for _, prefix := range []string{"[语音 ", "[视频 "} {
+		if strings.HasPrefix(tok, prefix) && strings.HasSuffix(tok, "秒]") {
+			mid := strings.TrimSuffix(strings.TrimPrefix(tok, prefix), "秒]")
+			if mid == "" {
+				continue
+			}
+			allDigits := true
+			for _, r := range mid {
+				if r < '0' || r > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// strictPlaceholderOnly reports whether s consists solely of exact WeChat
 // rendering placeholders such as "[引用消息]" / "[图片]" / "[应用消息]". Quote
 // replies whose sender-authored body is empty must never fall back to such a
-// placeholder and be treated as authored text.
+// placeholder and be treated as authored text. Real task text that merely
+// starts with or contains brackets (e.g. "[紧急] 今天交周报") is preserved.
 func strictPlaceholderOnly(s string) bool {
 	s = strings.TrimSpace(s)
 	if s == "" {
@@ -149,6 +213,10 @@ func strictPlaceholderOnly(s string) bool {
 		}
 		end := strings.IndexByte(s, ']')
 		if end <= 1 || end > 80 {
+			return false
+		}
+		tok := s[:end+1]
+		if !strictWeChatPlaceholder(tok) {
 			return false
 		}
 		s = strings.TrimSpace(s[end+1:])
@@ -164,6 +232,9 @@ func (r *Reader) GetStrictContext(ctx context.Context, talkerID string, sourceSe
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	if ctx.Err() != nil {
+		return strictUnavailableResult(), nil
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return strictUnavailableResult(), ErrInvalidTalker
@@ -176,8 +247,8 @@ func (r *Reader) GetStrictContext(ctx context.Context, talkerID string, sourceSe
 		shardCache:  r.shardCache,
 		cacheLoaded: true,
 	}
-	msgDBs := rc.messageDBs()
-	if len(msgDBs) == 0 {
+	msgDBs, dbErr := rc.messageDBsContext(ctx)
+	if dbErr != nil || ctx.Err() != nil || len(msgDBs) == 0 {
 		return strictUnavailableResult(), nil
 	}
 	table := "Msg_" + md5Hex(talkerID)
@@ -549,13 +620,22 @@ func (r *Reader) GetContextAround(ctx context.Context, talkerID string, sourceSe
 }
 
 func (r *Reader) getContextAround(ctx context.Context, talkerID string, sourceSeq, sourceTime int64, before, after, maxWindow int) (*ContextResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return nil, ErrInvalidTalker
 	}
 	before = clampContextWindowTo(before, maxWindow)
 	after = clampContextWindowTo(after, maxWindow)
-	msgDBs := r.messageDBs()
+	msgDBs, dbErr := r.messageDBsContext(ctx)
+	if dbErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, ErrNotDecrypted
+	}
 	if len(msgDBs) == 0 {
 		return nil, ErrNotDecrypted
 	}
@@ -879,7 +959,7 @@ func (s *Service) GetStrictDismissContext(ctx context.Context, sourceAccount, ta
 	if s == nil {
 		return strictUnavailableResult(), nil
 	}
-	acc, err := s.ResolveAccount(account)
+	acc, err := s.ResolveAccountContext(strictCtx, account)
 	if err != nil || acc == nil || strings.TrimSpace(acc.Wxid) == "" {
 		return strictUnavailableResult(), nil
 	}
@@ -921,9 +1001,7 @@ func strictExpectedShardMissing(ctx context.Context, acc *Account, decRoot strin
 	if acc == nil {
 		return true
 	}
-	if ctx == nil {
-		ctx = context.Background()
-	}
+	ctx = normalizeContext(ctx)
 	if ctx.Err() != nil {
 		return true
 	}
@@ -936,59 +1014,84 @@ func strictExpectedShardMissing(ctx context.Context, acc *Account, decRoot strin
 	default:
 		return true
 	}
-	type readDirResult struct {
-		entries []os.DirEntry
-		err     error
-	}
-	ch := make(chan readDirResult, 1)
-	go func() {
-		entries, err := os.ReadDir(srcDir)
-		ch <- readDirResult{entries: entries, err: err}
-	}()
-	var res readDirResult
-	select {
-	case <-ctx.Done():
-		return true
-	case res = <-ch:
-	}
-	if res.err != nil || ctx.Err() != nil {
+	decDir := filepath.Join(decRoot, "message")
+	srcEntries, err := readDirContext(ctx, srcDir)
+	if err != nil || ctx.Err() != nil {
 		return true
 	}
-	foundShard := false
-	for _, ent := range res.entries {
+	decEntries, err := readDirContext(ctx, decDir)
+	if err != nil || ctx.Err() != nil {
+		return true
+	}
+	shardNames := func(entries []os.DirEntry) map[string]struct{} {
+		out := map[string]struct{}{}
+		for _, ent := range entries {
+			if ent.IsDir() || !messageDBNameRe.MatchString(ent.Name()) {
+				continue
+			}
+			out[ent.Name()] = struct{}{}
+		}
+		return out
+	}
+	srcShards := shardNames(srcEntries)
+	decShards := shardNames(decEntries)
+	// Bidirectional completeness: both encrypted and decrypted shard sets must
+	// be non-empty and identical. A disappeared encrypted shard with a stale
+	// plaintext copy (or an extra plaintext shard) must degrade the read rather
+	// than report "captured" from an incomplete snapshot.
+	if len(srcShards) == 0 || len(decShards) == 0 || len(srcShards) != len(decShards) {
+		return true
+	}
+	for name := range srcShards {
 		if ctx.Err() != nil {
 			return true
 		}
-		if ent.IsDir() || !messageDBNameRe.MatchString(ent.Name()) {
-			continue
-		}
-		foundShard = true
-		if !strictRegularReadable(filepath.Join(srcDir, ent.Name())) {
+		if _, ok := decShards[name]; !ok {
 			return true
 		}
-		if !strictRegularReadable(filepath.Join(decRoot, "message", ent.Name())) {
+		if !strictRegularReadable(ctx, filepath.Join(srcDir, name)) {
+			return true
+		}
+		if !strictRegularReadable(ctx, filepath.Join(decDir, name)) {
 			return true
 		}
 	}
-	if !foundShard {
-		// A message directory with zero expected encrypted shards cannot prove
-		// completeness; degrade rather than falsely reporting "captured".
-		return true
+	for name := range decShards {
+		if _, ok := srcShards[name]; !ok {
+			return true
+		}
 	}
 	return false
 }
 
-func strictRegularReadable(path string) bool {
-	fi, err := os.Stat(path)
-	if err != nil || !fi.Mode().IsRegular() {
+func strictRegularReadable(ctx context.Context, path string) bool {
+	ctx = normalizeContext(ctx)
+	if ctx.Err() != nil {
 		return false
 	}
-	f, err := os.Open(path)
-	if err != nil {
-		return false
+	check := func() bool {
+		fi, err := os.Stat(path)
+		if err != nil || !fi.Mode().IsRegular() {
+			return false
+		}
+		f, err := os.Open(path)
+		if err != nil {
+			return false
+		}
+		_ = f.Close()
+		return true
 	}
-	_ = f.Close()
-	return true
+	if ctx.Done() == nil {
+		return check()
+	}
+	ch := make(chan bool, 1)
+	go func() { ch <- check() }()
+	select {
+	case <-ctx.Done():
+		return false
+	case ok := <-ch:
+		return ok
+	}
 }
 
 func (s *Service) annotateContextImages(ctx context.Context, acc *Account, talkerID string, res *ContextResult) {

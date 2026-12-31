@@ -785,24 +785,66 @@ func extractFeedbackDateTimeKeys(text string, ref time.Time) map[string]struct{}
 var (
 	feedbackRoleTokenRe              = regexp.MustCompile(`^(?:self|other_?\d+)$`)
 	feedbackASCIIIDTokenRe           = regexp.MustCompile(`[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*`)
-	feedbackPrefixedIDTokenRe        = regexp.MustCompile(`(?i)(?:订单号?|单号|编号|项目号?|工单号?|合同号?|任务号?|需求号?|#)\s*[-_:：]?\s*([A-Za-z]{0,12}[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
-	feedbackEnglishPrefixedIDTokenRe = regexp.MustCompile(`(?i)\b(?:PRJ|ORD|CVE|NO|ID)\b\s*[-_:：]?\s*([A-Za-z]{0,12}[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
+	feedbackISODateTimeSpanRe        = regexp.MustCompile(`(?i)\b(?:19|20)\d{2}[-/](?:0?[1-9]|1[0-2])[-/](?:0?[1-9]|[12]\d|3[01])(?:[t ]\d{1,2}:\d{2}(?::\d{2})?(?:\.\d+)?(?:z|[+-]\d{2}:?\d{2})?)?\b`)
+	feedbackISODateLikeRe            = regexp.MustCompile(`^(?:19|20)\d{2}[-_/](?:0?[1-9]|1[0-2])[-_/](?:0?[1-9]|[12]\d|3[01])(?:t\d{1,2}(?::\d{2}){0,2})?$`)
+	feedbackPrefixedIDTokenRe        = regexp.MustCompile(`(?i)(?:订单号?|单号|编号|项目号?|工单号?|合同号?|任务号?|需求号?|#)\s*[-_.:：]?\s*([A-Za-z]{0,12}[-_.]?[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
+	feedbackEnglishPrefixedIDTokenRe = regexp.MustCompile(`(?i)\b(?:PRJ|ORD|CVE|NO|ID)\b\s*[-_.:：]?\s*([A-Za-z]{0,12}[-_.]?[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
 )
+
+// feedbackPrefixedCoreID extracts the unprefixed high-confidence core of a
+// prefixed historical/order identifier (e.g. ORD-20269988 -> 20269988) so a
+// model that strips the prefix cannot bypass history-only interception.
+func feedbackPrefixedCoreID(tok string) (string, bool) {
+	i := 0
+	for i < len(tok) && tok[i] >= 'a' && tok[i] <= 'z' {
+		i++
+	}
+	if i == 0 || i >= len(tok) {
+		return "", false
+	}
+	rest := strings.TrimLeft(tok[i:], "-_.")
+	if rest == "" || rest == tok || len(rest) < 6 {
+		return "", false
+	}
+	hasDigit := false
+	for j := 0; j < len(rest); j++ {
+		c := rest[j]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+			continue
+		}
+		if (c >= 'a' && c <= 'z') || c == '-' || c == '_' {
+			continue
+		}
+		return "", false
+	}
+	if !hasDigit || feedbackISODateLikeRe.MatchString(rest) {
+		return "", false
+	}
+	return rest, true
+}
 
 // extractFeedbackIdentifierTokens deliberately recognizes ONLY high-confidence
 // business/project/order/alphanumeric IDs. Single generic Chinese characters
 // such as "一" in "看一下" or "一份周报" must never become history-only IDs
-// that kill unrelated normal tasks or advance watermarks.
+// that kill unrelated normal tasks or advance watermarks. ISO dates and
+// datetimes are date evidence (extractFeedbackDateTimeKeys), never IDs.
 func extractFeedbackIdentifierTokens(text string) map[string]struct{} {
 	out := map[string]struct{}{}
 	add := func(raw string) {
 		tok := strings.ToLower(strings.TrimSpace(raw))
-		if tok == "" || feedbackRoleTokenRe.MatchString(tok) {
+		if tok == "" || feedbackRoleTokenRe.MatchString(tok) || feedbackISODateLikeRe.MatchString(tok) {
 			return
 		}
 		out[tok] = struct{}{}
+		if core, ok := feedbackPrefixedCoreID(tok); ok {
+			out[core] = struct{}{}
+		}
 	}
-	for _, tok := range feedbackASCIIIDTokenRe.FindAllString(text, -1) {
+	// Remove ISO date/datetime spans before identifier tokenization so a date
+	// such as 2026-12-31 or 2026/12/31 can never become a history-only ID.
+	stripped := feedbackISODateTimeSpanRe.ReplaceAllString(text, " ")
+	for _, tok := range feedbackASCIIIDTokenRe.FindAllString(stripped, -1) {
 		hasLetter, hasDigit := false, false
 		for _, r := range tok {
 			if isASCIILetter(r) {
@@ -812,16 +854,16 @@ func extractFeedbackIdentifierTokens(text string) map[string]struct{} {
 				hasDigit = true
 			}
 		}
-		if hasDigit && (hasLetter || strings.ContainsAny(tok, "-_")) {
+		if hasDigit && (hasLetter || strings.ContainsAny(tok, "-_") || len(tok) >= 6) {
 			add(tok)
 		}
 	}
-	for _, m := range feedbackPrefixedIDTokenRe.FindAllStringSubmatch(text, -1) {
+	for _, m := range feedbackPrefixedIDTokenRe.FindAllStringSubmatch(stripped, -1) {
 		if len(m) > 1 {
 			add(m[1])
 		}
 	}
-	for _, m := range feedbackEnglishPrefixedIDTokenRe.FindAllStringSubmatch(text, -1) {
+	for _, m := range feedbackEnglishPrefixedIDTokenRe.FindAllStringSubmatch(stripped, -1) {
 		if len(m) > 1 {
 			add(m[1])
 		}

@@ -154,13 +154,31 @@ type messageDB struct {
 }
 
 func (r *Reader) messageDBs() []messageDB {
+	out, _ := r.messageDBsContext(context.Background())
+	return out
+}
+
+// messageDBsContext scans message_<N>.db shard names with cancellation support.
+func (r *Reader) messageDBsContext(ctx context.Context) ([]messageDB, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	dir := filepath.Join(r.Root, "message")
-	entries, err := os.ReadDir(dir)
+	entries, err := readDirContext(ctx, dir)
 	if err != nil {
-		return nil
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		// Preserve legacy behavior: a missing/unreadable message directory is
+		// reported by callers as ErrNotDecrypted rather than a raw path error.
+		return nil, nil
 	}
 	var out []messageDB
 	for _, ent := range entries {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
 		if ent.IsDir() {
 			continue
 		}
@@ -181,7 +199,7 @@ func (r *Reader) messageDBs() []messageDB {
 		}
 		return out[i].rel < out[j].rel
 	})
-	return out
+	return out, nil
 }
 
 func openReadOnly(path string) (*sql.DB, error) {
@@ -1036,6 +1054,9 @@ func (r *Reader) ResolveTalker(ctx context.Context, token string) (id, name stri
 // reads session/session.db SessionTable with batch-loaded contact.db display
 // names and falls back to Name2Id across all message_<N>.db shards.
 func (r *Reader) ListSessions(ctx context.Context) ([]Session, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if fi, err := os.Stat(r.Root); err != nil {
 		if os.IsNotExist(err) {
 			return nil, ErrNotDecrypted
@@ -1050,8 +1071,14 @@ func (r *Reader) ListSessions(ctx context.Context) ([]Session, error) {
 		return nil, err
 	}
 	if len(sessions) == 0 {
-		if !hadSessionDB && len(r.messageDBs()) == 0 {
-			return nil, ErrNotDecrypted
+		if !hadSessionDB {
+			dbs, derr := r.messageDBsContext(ctx)
+			if derr != nil && ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			if len(dbs) == 0 {
+				return nil, ErrNotDecrypted
+			}
 		}
 		fallback, err := r.sessionsFromName2Id(ctx, contacts)
 		if err != nil {
@@ -1137,12 +1164,21 @@ func (r *Reader) sessionsFromSessionDB(ctx context.Context, contacts map[string]
 }
 
 func (r *Reader) sessionsFromName2Id(ctx context.Context, contacts map[string]contactEntry) ([]Session, error) {
-	dbs := r.messageDBs()
+	dbs, derr := r.messageDBsContext(ctx)
+	if derr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return []Session{}, nil
+	}
 	if len(dbs) == 0 {
 		return []Session{}, nil
 	}
 	talkers := map[string]struct{}{}
 	for _, mdb := range dbs {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		db, err := openReadOnly(mdb.path)
 		if err != nil {
 			continue
@@ -1193,7 +1229,14 @@ func (r *Reader) sessionsFromName2Id(ctx context.Context, contacts map[string]co
 func (r *Reader) maxMessageTime(ctx context.Context, talker string) int64 {
 	table := "Msg_" + md5Hex(talker)
 	var maxTS int64
-	for _, mdb := range r.messageDBs() {
+	dbs, derr := r.messageDBsContext(ctx)
+	if derr != nil {
+		return 0
+	}
+	for _, mdb := range dbs {
+		if ctx.Err() != nil {
+			return maxTS
+		}
 		db, err := openReadOnly(mdb.path)
 		if err != nil {
 			continue
@@ -1254,11 +1297,20 @@ func decodeContent(raw []byte) string {
 // GetMessages returns messages for talkerID across all message_<N>.db shards,
 // filtered by create_time/after_seq and ordered chronologically.
 func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuery) ([]Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return nil, ErrInvalidTalker
 	}
-	allDBs := r.messageDBs()
+	allDBs, dbErr := r.messageDBsContext(ctx)
+	if dbErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, dbErr
+	}
 	if len(allDBs) == 0 {
 		return nil, ErrNotDecrypted
 	}
@@ -1314,11 +1366,20 @@ func (r *Reader) GetMessages(ctx context.Context, talkerID string, q MessageQuer
 // leaf in O(1) when q.EndTime is unset; other layouts fall back to an exact
 // indexed WHERE probe matching GetMessages predicates.
 func (r *Reader) HasMessages(ctx context.Context, talkerID string, q MessageQuery) (bool, error) {
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return false, ErrInvalidTalker
 	}
-	allDBs := r.messageDBs()
+	allDBs, dbErr := r.messageDBsContext(ctx)
+	if dbErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return false, cerr
+		}
+		return false, dbErr
+	}
 	if len(allDBs) == 0 {
 		return false, ErrNotDecrypted
 	}
@@ -1451,6 +1512,9 @@ func shardHasMessageExact(ctx context.Context, db *sql.DB, table string, q Messa
 // sort_seq and small sort_seq tables; results are merged and sorted globally
 // ascending by (Time, Seq) before taking the trailing limit messages.
 func (r *Reader) GetMessagesBeforeWatermark(ctx context.Context, talkerID string, wmTS, wmSeq, minTS int64, limit int) ([]Message, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	talkerID = strings.TrimSpace(talkerID)
 	if talkerID == "" {
 		return nil, ErrInvalidTalker
@@ -1461,7 +1525,13 @@ func (r *Reader) GetMessagesBeforeWatermark(ctx context.Context, talkerID string
 	if minTS <= 0 {
 		minTS = wmTS - 72*3600
 	}
-	allDBs := r.messageDBs()
+	allDBs, dbErr := r.messageDBsContext(ctx)
+	if dbErr != nil {
+		if cerr := ctx.Err(); cerr != nil {
+			return nil, cerr
+		}
+		return nil, dbErr
+	}
 	if len(allDBs) == 0 {
 		return nil, ErrNotDecrypted
 	}
@@ -1596,8 +1666,8 @@ func (r *Reader) filterMessageDBsByTimeRange(ctx context.Context, dbs []messageD
 // can overlap [startTime, endTime] once, ordered newest shard first so search
 // can stop early on recent matches.
 func (r *Reader) shardsForRange(ctx context.Context, startTime, endTime int64) []messageDB {
-	all := r.messageDBs()
-	if len(all) == 0 {
+	all, derr := r.messageDBsContext(ctx)
+	if derr != nil || len(all) == 0 {
 		return nil
 	}
 	pruned := r.filterMessageDBsByTimeRange(ctx, all, MessageQuery{
