@@ -59,7 +59,7 @@ var (
 	nonDeadlineAfterRe     = regexp.MustCompile(`^\s*(?:刚)?(?:发布|推送|上传|刚发|通知|反馈|转账|激活|已交|刚上传|开放|开启|启动|开赛|发来|公示|预告|已咨询)`)
 	nonDeadlineBeforeRe    = regexp.MustCompile(`(?:已于|于|参考上届|往届|上届|去年)[（(]?\s*$`)
 	nonDateUnitAfterRe     = regexp.MustCompile(`(?i)^\s*(?:月|年|万|元|块|人|小时|h\b|次|天|%|折|页|题|篇|组|周|届)`)
-	timeAfterNonDeadlineRe = regexp.MustCompile(`^\s*(?:刚)?(?:上传|发|说|提醒|推送|发布|预告|回复|激活)`)
+	timeAfterNonDeadlineRe = regexp.MustCompile(`^\s*(?:刚)?(?:上传|发|说|提醒|推送|发布|预告|回复|激活|开会)`)
 
 	isoDateRe = regexp.MustCompile(`(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?:\s*[~～\-至到]\s*(?:(20\d{2})\s*[-/.年]\s*)?(?:(\d{1,2})\s*[-/.月]\s*)?(\d{1,2})\s*日?)?`)
 	cnDateRe  = regexp.MustCompile(`(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?(?:\s*[~～\-至到]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]?)?`)
@@ -432,23 +432,40 @@ func extractTimePair(text string) (*hm, *hm) {
 			return &hm{h, mi}, &hm{h, mi}
 		}
 	}
-	// 3. Chinese clock hour (晚上七点 / 下午3点半 / 19点).
-	if m := cnClockRe.FindStringSubmatch(text); len(m) == 5 {
-		period := m[1]
-		h, ok := parseCNNumber(m[2])
-		if ok {
-			mi := 0
-			if m[3] == "半" {
-				mi = 30
-			} else if strings.TrimSpace(m[4]) != "" {
-				if v, ok2 := parseCNNumber(m[4]); ok2 {
-					mi = v
-				}
+	// 3. Chinese clock hour (晚上七点 / 下午3点半 / 19点), skipping
+	// publish/meeting timestamps and continuing to the next valid clock.
+	for _, m := range cnClockRe.FindAllStringSubmatchIndex(text, -1) {
+		end := m[1]
+		afterEnd := end + 10
+		if afterEnd > len(text) {
+			afterEnd = len(text)
+		}
+		if timeAfterNonDeadlineRe.MatchString(text[end:afterEnd]) {
+			continue
+		}
+		period := ""
+		if m[2] >= 0 {
+			period = text[m[2]:m[3]]
+		}
+		h, ok := parseCNNumber(text[m[4]:m[5]])
+		if !ok {
+			continue
+		}
+		mi := 0
+		suffix := ""
+		if m[6] >= 0 {
+			suffix = text[m[6]:m[7]]
+		}
+		if suffix == "半" {
+			mi = 30
+		} else if m[8] >= 0 {
+			if v, ok2 := parseCNNumber(text[m[8]:m[9]]); ok2 {
+				mi = v
 			}
-			h = adjustPeriod(period, h)
-			if validHM(h, mi) {
-				return &hm{h, mi}, &hm{h, mi}
-			}
+		}
+		h = adjustPeriod(period, h)
+		if validHM(h, mi) {
+			return &hm{h, mi}, &hm{h, mi}
 		}
 	}
 	return nil, nil

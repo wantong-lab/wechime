@@ -8,6 +8,7 @@ package redact
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -80,9 +81,64 @@ func isCredentialGroupBoundary(s string, pos int) bool {
 	}
 }
 
+// isShortDateClockBoundary reports whether the token s[start:end] is a valid
+// short MM-DD date immediately followed by an explicit HH:MM clock (for
+// example "12-31 15:00"). Such trailing date/time expressions must never be
+// swallowed as credential continuation groups.
+func isShortDateClockBoundary(s string, start, end int) bool {
+	token := s[start:end]
+	parts := strings.Split(token, "-")
+	if len(parts) != 2 || len(parts[0]) < 1 || len(parts[0]) > 2 || len(parts[1]) < 1 || len(parts[1]) > 2 {
+		return false
+	}
+	for _, part := range parts {
+		for i := 0; i < len(part); i++ {
+			if !isDigitByte(part[i]) {
+				return false
+			}
+		}
+	}
+	month, err1 := strconv.Atoi(parts[0])
+	day, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil || month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
+	i := end
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t') {
+		i++
+	}
+	hourStart := i
+	for i < len(s) && isDigitByte(s[i]) && i-hourStart < 2 {
+		i++
+	}
+	if i == hourStart || i >= len(s) {
+		return false
+	}
+	hour, _ := strconv.Atoi(s[hourStart:i])
+	if s[i] == ':' {
+		i++
+	} else if strings.HasPrefix(s[i:], "：") {
+		i += len("：")
+	} else {
+		return false
+	}
+	minuteStart := i
+	for i < len(s) && isDigitByte(s[i]) && i-minuteStart < 2 {
+		i++
+	}
+	if i-minuteStart != 2 || (i < len(s) && isDigitByte(s[i])) {
+		return false
+	}
+	minute, _ := strconv.Atoi(s[minuteStart:i])
+	return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59
+}
+
+func isDigitByte(b byte) bool { return b >= '0' && b <= '9' }
+
 // continuationCredentialTokenEnd consumes one short grouped code fragment
 // after the labelled first value. Hyphens may join alphanumeric chunks (for
-// example "34-56" in "12 34-56"), while ISO dates and clock tokens are rejected.
+// example "34-56" in "12 34-56"), while ISO dates, short dates followed by an
+// explicit clock and standalone clock tokens are rejected.
 func continuationCredentialTokenEnd(s string, start int) (int, int, bool) {
 	j := start
 	chunks := 0
@@ -101,7 +157,7 @@ func continuationCredentialTokenEnd(s string, start int) (int, int, bool) {
 		}
 		break
 	}
-	if looksLikeDateTimeToken(s[start:j]) || !isCredentialGroupBoundary(s, j) {
+	if looksLikeDateTimeToken(s[start:j]) || isShortDateClockBoundary(s, start, j) || !isCredentialGroupBoundary(s, j) {
 		return start, 0, false
 	}
 	return j, chunks, true
