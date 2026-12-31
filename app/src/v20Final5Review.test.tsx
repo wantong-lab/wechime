@@ -149,7 +149,7 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(useAppStore.getState().config?.noiseKeywords).toEqual(['失败PUT前已发出的新词']);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
 
     let saved: CoreConfig | null | undefined;
     await act(async () => {
@@ -195,7 +195,7 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(useAppStore.getState().config?.noiseKeywords).toEqual(['refreshAll新词']);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
 
     let saved: CoreConfig | null | undefined;
     await act(async () => {

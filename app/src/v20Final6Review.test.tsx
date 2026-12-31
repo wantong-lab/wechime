@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockCoreClient } from './api/mock';
 import { setActiveProvider } from './api/runtime';
 import type { CoreConfig } from './api/types';
-import { resetAppStore, useAppStore } from './stores/appStore';
+import { resetAppStore, resolveFeedbackAccount, useAppStore } from './stores/appStore';
 
 function installFastMock(): MockCoreClient {
   const client = new MockCoreClient({ latencyMs: 0, syncDurationMs: 0, persist: false, broadcast: false });
@@ -186,4 +186,170 @@ describe('v2.0 final-6 review: delivered SSE fields and configEpoch concurrency'
     expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
     expect(useAppStore.getState().config?.model).toBe(oldConfig.model);
   });
+
+  async function runInterleavedNewReadAccount(
+    entry: 'refreshConfig' | 'refreshAll',
+    nextAccount: 'wxid_account_b' | '',
+  ): Promise<void> {
+    const client = await bootstrapStore();
+    const oldConfig = useAppStore.getState().config!;
+    expect((oldConfig.wechatAccount ?? '').trim()).not.toBe('');
+    const updateGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'updateConfig').mockImplementationOnce(() => updateGate.promise);
+    let pending!: Promise<CoreConfig | null>;
+    await act(async () => {
+      pending = useAppStore.getState().saveConfig({ enabled: false });
+      await Promise.resolve();
+    });
+    expect(useAppStore.getState().savingConfig).toBe(true);
+
+    const getGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'getConfig').mockImplementationOnce(() => getGate.promise);
+    let readPromise!: Promise<void>;
+    await act(async () => {
+      readPromise = entry === 'refreshAll'
+        ? useAppStore.getState().refreshAll()
+        : useAppStore.getState().refreshConfig();
+      await Promise.resolve();
+    });
+
+    const newer: CoreConfig = { ...oldConfig };
+    if (nextAccount === '') delete newer.wechatAccount;
+    else newer.wechatAccount = nextAccount;
+    await act(async () => {
+      getGate.resolve(newer);
+      await readPromise;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    const afterGet = useAppStore.getState();
+    expect(afterGet.config?.wechatAccount ?? '').toBe(nextAccount);
+    expect(afterGet.feedbackAccountKey).toBe(nextAccount);
+    expect(resolveFeedbackAccount(afterGet)).toBe(nextAccount);
+    expect(afterGet.feedbackAccountCleared).toBe(nextAccount === '');
+    const genAfterGet = afterGet.feedbackAccountGen;
+
+    let saved: CoreConfig | null | undefined;
+    await act(async () => {
+      updateGate.resolve({ ...oldConfig, enabled: false });
+      saved = await pending;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(saved).toBeNull();
+    const afterPut = useAppStore.getState();
+    expect(afterPut.config?.wechatAccount ?? '').toBe(nextAccount);
+    expect(afterPut.config?.enabled).toBe(oldConfig.enabled);
+    expect(afterPut.feedbackAccountKey).toBe(nextAccount);
+    expect(resolveFeedbackAccount(afterPut)).toBe(nextAccount);
+    expect(afterPut.feedbackAccountCleared).toBe(nextAccount === '');
+    expect(afterPut.feedbackAccountGen).toBe(genAfterGet);
+    expect(afterPut.savingConfig).toBe(false);
+    expect(afterPut.toasts.some((toast) => toast.text === '配置已保存')).toBe(false);
+  }
+
+  it('keeps PUT enabled=false when older same-account refreshConfig returns enabled=true first', async () => {
+    const client = await bootstrapStore();
+    const oldConfig = useAppStore.getState().config!;
+    expect(oldConfig.enabled).toBe(true);
+    const getGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'getConfig').mockImplementationOnce(() => getGate.promise);
+    const oldRefresh = useAppStore.getState().refreshConfig();
+    const updateGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'updateConfig').mockImplementationOnce(() => updateGate.promise);
+    let pending!: Promise<CoreConfig | null>;
+    await act(async () => {
+      pending = useAppStore.getState().saveConfig({ enabled: false });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      getGate.resolve({
+        ...oldConfig,
+        enabled: true,
+        noiseKeywords: ['旧GET回退词'],
+        model: '旧GET模型',
+      });
+      await oldRefresh;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().config?.model).toBe(oldConfig.model);
+
+    let saved: CoreConfig | null | undefined;
+    await act(async () => {
+      updateGate.resolve({ ...oldConfig, enabled: false });
+      saved = await pending;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(saved).not.toBeNull();
+    expect(saved?.enabled).toBe(false);
+    expect(useAppStore.getState().config?.enabled).toBe(false);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().savingConfig).toBe(false);
+    expect(useAppStore.getState().toasts.some((toast) => toast.text === '配置已保存')).toBe(true);
+  });
+
+  it('keeps PUT enabled=false when older same-account refreshAll returns enabled=true first', async () => {
+    const client = await bootstrapStore();
+    const oldConfig = useAppStore.getState().config!;
+    expect(oldConfig.enabled).toBe(true);
+    const getGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'getConfig').mockImplementationOnce(() => getGate.promise);
+    const oldRefresh = useAppStore.getState().refreshAll();
+    const updateGate = deferred<CoreConfig>();
+    vi.spyOn(client, 'updateConfig').mockImplementationOnce(() => updateGate.promise);
+    let pending!: Promise<CoreConfig | null>;
+    await act(async () => {
+      pending = useAppStore.getState().saveConfig({ enabled: false });
+      await Promise.resolve();
+    });
+
+    await act(async () => {
+      getGate.resolve({
+        ...oldConfig,
+        enabled: true,
+        noiseKeywords: ['旧refreshAll回退词'],
+        model: '旧refreshAll模型',
+      });
+      await oldRefresh;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().config?.model).toBe(oldConfig.model);
+
+    let saved: CoreConfig | null | undefined;
+    await act(async () => {
+      updateGate.resolve({ ...oldConfig, enabled: false });
+      saved = await pending;
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(saved).not.toBeNull();
+    expect(saved?.enabled).toBe(false);
+    expect(useAppStore.getState().config?.enabled).toBe(false);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().savingConfig).toBe(false);
+    expect(useAppStore.getState().toasts.some((toast) => toast.text === '配置已保存')).toBe(true);
+  });
+
+  it('refreshConfig applies newer account B read while PUT A is pending and rejects late A PUT', async () => {
+    await runInterleavedNewReadAccount('refreshConfig', 'wxid_account_b');
+  });
+
+  it('refreshConfig applies newer empty-account read while PUT A is pending and rejects late A PUT', async () => {
+    await runInterleavedNewReadAccount('refreshConfig', '');
+  });
+
+  it('refreshAll applies newer account B read while PUT A is pending and rejects late A PUT', async () => {
+    await runInterleavedNewReadAccount('refreshAll', 'wxid_account_b');
+  });
+
+  it('refreshAll applies newer empty-account read while PUT A is pending and rejects late A PUT', async () => {
+    await runInterleavedNewReadAccount('refreshAll', '');
+  });
+
 });

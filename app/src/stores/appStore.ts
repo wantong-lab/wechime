@@ -552,6 +552,8 @@ let configAuthorityVersion = 0;
 let latestCompleteConfig: CoreConfig | null = null;
 /** Monotonic epoch incremented only after a successful PUT /v1/config. */
 let configEpoch = 0;
+/** Shared monotonic initiation sequence across config GET and PUT operations. */
+let configOpSeq = 0;
 let configSaveSeq = 0;
 type DeferredConfigRead = {
   pGen: number;
@@ -559,11 +561,13 @@ type DeferredConfigRead = {
   aGen: number;
   token: number;
   startedEpoch: number;
+  seq: number;
   value: CoreConfig;
   expectedAccount?: string;
 };
 let pendingConfigSave: {
   pGen: number;
+  seq: number;
   expectedAccount: string;
   update: ConfigUpdate;
   selfAccountGen: number | null;
@@ -918,11 +922,18 @@ function mergeConfigEventPayload(
   return { config: merged, full, accountFieldPresent };
 }
 
+/**
+ * Hold a GET initiated before the active PUT (seq < pending.seq) so it cannot
+ * advance the PUT's conflict baseline. It is restored only if that PUT fails
+ * and discarded once the PUT succeeds.
+ */
 function bufferDeferredConfigRead(entry: DeferredConfigRead): void {
   const pending = pendingConfigSave;
   if (!pending || pending.pGen !== entry.pGen) return;
-  if (entry.startedEpoch !== configEpoch) return;
-  pending.deferredRead = entry;
+  if (entry.startedEpoch !== configEpoch || entry.seq >= pending.seq) return;
+  if (pending.deferredRead === null || entry.seq > pending.deferredRead.seq) {
+    pending.deferredRead = entry;
+  }
 }
 
 /** Merge only the raw fields actually delivered by a partial config event. */
@@ -1466,6 +1477,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     configAuthorityVersion += 1;
     latestCompleteConfig = null;
     configEpoch = 0;
+    configOpSeq = 0;
     configSaveSeq += 1;
     pendingConfigSave = null;
     tasksReloadAccountGen = -1;
@@ -1625,6 +1637,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const generation = bootstrapGen;
       const aGen = feedbackAccountGen;
       const startedEpoch = configEpoch;
+      const seq = ++configOpSeq;
       const client = getActiveProvider().client;
       const state = get();
       const tokens = {
@@ -1661,17 +1674,19 @@ export const useAppStore = create<AppStore>()((set, get) => {
         sameAccount &&
         startedEpoch === configEpoch
       ) {
-        const valueAccount = (configR.value.wechatAccount ?? '').trim();
-        if (pendingConfigSave !== null && pendingConfigSave.expectedAccount !== valueAccount) {
+        const pending = pendingConfigSave;
+        if (pending !== null && pending.pGen === pGen && seq < pending.seq) {
           bufferDeferredConfigRead({
             pGen,
             generation,
             aGen,
             token: tokens.config,
             startedEpoch,
+            seq,
             value: configR.value,
           });
         } else {
+          if (pending !== null && pending.pGen === pGen) pending.deferredRead = null;
           patch.config = configR.value;
         }
       }
@@ -1778,6 +1793,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const generation = bootstrapGen;
       const aGen = feedbackAccountGen;
       const startedEpoch = configEpoch;
+      const seq = ++configOpSeq;
       const token = bumpResourceVersion('config');
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
@@ -1792,17 +1808,22 @@ export const useAppStore = create<AppStore>()((set, get) => {
           }
           const valueAccount = (value.wechatAccount ?? '').trim();
           if (expectedAccount !== undefined && valueAccount !== expectedAccount) return;
-          if (pendingConfigSave !== null && pendingConfigSave.expectedAccount !== valueAccount) {
-            bufferDeferredConfigRead({
-              pGen,
-              generation,
-              aGen,
-              token,
-              startedEpoch,
-              value,
-              expectedAccount,
-            });
-            return;
+          const pending = pendingConfigSave;
+          if (pending !== null && pending.pGen === pGen) {
+            if (seq < pending.seq) {
+              bufferDeferredConfigRead({
+                pGen,
+                generation,
+                aGen,
+                token,
+                startedEpoch,
+                seq,
+                value,
+                expectedAccount,
+              });
+              return;
+            }
+            pending.deferredRead = null;
           }
           applyConfigRefreshValue(pGen, value, expectedAccount);
         },
@@ -3353,6 +3374,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async saveConfig(update): Promise<CoreConfig | null> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
+      const seq = ++configOpSeq;
       const expectedAccount =
         update.wechat_account !== undefined
           ? update.wechat_account.trim()
@@ -3360,6 +3382,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const saveSeq = ++configSaveSeq;
       pendingConfigSave = {
         pGen,
+        seq,
         expectedAccount,
         update,
         selfAccountGen: null,
@@ -3764,6 +3787,7 @@ export function resetAppStore(): void {
   configAuthorityVersion = 0;
   latestCompleteConfig = null;
   configEpoch = 0;
+  configOpSeq = 0;
   configSaveSeq = 0;
   pendingConfigSave = null;
   tasksReloadAccountGen = -1;
