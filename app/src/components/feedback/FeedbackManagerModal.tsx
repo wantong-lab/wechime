@@ -75,6 +75,8 @@ export function FeedbackManagerModal() {
   const [recapture, setRecapture] = useState<RecaptureState | null>(null);
   const editLatestRevisionRef = useRef(1);
   const recaptureSeqRef = useRef(0);
+  const saveSeqRef = useRef(0);
+  const deleteSeqRef = useRef(0);
   const liveAccountKey = (): string => resolveFeedbackAccount(useAppStore.getState());
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
@@ -113,15 +115,17 @@ export function FeedbackManagerModal() {
     if (view === 'edit') {
       if (!detailId && !detailLoading && !editDeleted) {
         setEditDeleted(true);
+        setEditError(null);
       }
       return;
     }
     if (!detailId && !detailLoading) {
+      if (detailError) setActionError(detailError);
       setView('list');
       setActiveId(null);
       setRecapture(null);
     }
-  }, [view, detailId, detailLoading, editDeleted]);
+  }, [view, detailId, detailLoading, editDeleted, detailError]);
 
   // Track external updates while editing: preserve the draft and surface conflict.
   useEffect(() => {
@@ -138,11 +142,14 @@ export function FeedbackManagerModal() {
     if (previousAccountKeyRef.current === accountKey) return;
     previousAccountKeyRef.current = accountKey;
     recaptureSeqRef.current += 1;
+    saveSeqRef.current += 1;
+    deleteSeqRef.current += 1;
     editLatestRevisionRef.current = 1;
     setView('list');
     setActiveId(null);
     setActionError(null);
     setDeleteBusyId(null);
+    setSavingEdit(false);
     setEditDraft('');
     setEditBaseRevision(1);
     setEditConflict(false);
@@ -207,25 +214,39 @@ export function FeedbackManagerModal() {
 
   async function handleDelete(item: DismissFeedbackItem): Promise<void> {
     if (deleteBusyId) return;
+    const startedAccount = liveAccountKey();
+    if (!startedAccount) {
+      setActionError('当前微信账号已切换');
+      return;
+    }
+    const seq = ++deleteSeqRef.current;
     setActionError(null);
     setDeleteBusyId(item.id);
     try {
       await deleteDismissFeedback(item.id, item.revision);
+      if (seq !== deleteSeqRef.current || liveAccountKey() !== startedAccount) return;
       if (activeId === item.id) {
         setRecapture(null);
         backToList();
       }
     } catch (err) {
+      if (seq !== deleteSeqRef.current || liveAccountKey() !== startedAccount) return;
       const parsed = parseCoreError(err);
       if (parsed.code === 'ACCOUNT_CHANGED') return;
       setActionError(parsed.code === 'FEEDBACK_CHANGED' ? '记录已修改，请重试' : parsed.message || '删除失败');
     } finally {
-      setDeleteBusyId(null);
+      if (seq === deleteSeqRef.current) setDeleteBusyId(null);
     }
   }
 
   async function handleSaveEdit(): Promise<void> {
     if (savingEdit || !activeId) return;
+    if (editDeleted) {
+      // The record was already reported as externally deleted: keep the one
+      // clear deleted status without firing another doomed save or duplicate prompt.
+      setEditError(null);
+      return;
+    }
     const clean = editDraft.trim();
     if (!clean) {
       setEditError('请填写原因');
@@ -235,6 +256,12 @@ export function FeedbackManagerModal() {
       setEditError('原因最多 160 个字');
       return;
     }
+    const startedAccount = liveAccountKey();
+    if (!startedAccount) {
+      setEditError('当前微信账号已切换');
+      return;
+    }
+    const seq = ++saveSeqRef.current;
     setSavingEdit(true);
     setEditError(null);
     try {
@@ -242,6 +269,7 @@ export function FeedbackManagerModal() {
         reason: clean,
         revision: editBaseRevision,
       });
+      if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
       editLatestRevisionRef.current = updated.revision;
       setEditBaseRevision(updated.revision);
       setEditConflict(false);
@@ -249,11 +277,13 @@ export function FeedbackManagerModal() {
       setView('detail');
       void openFeedbackDetail(activeId);
     } catch (err) {
+      if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
       const parsed = parseCoreError(err);
       if (parsed.code === 'FEEDBACK_CHANGED') {
         setEditConflict(true);
         // The draft stays intact; a subsequent explicit save uses the latest revision.
         const latest = await useAppStore.getState().refreshFeedbackDetail(activeId);
+        if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
         const latestRevision = latest?.revision ?? useAppStore.getState().feedbackDetail?.revision ?? editLatestRevisionRef.current;
         if (latestRevision > editLatestRevisionRef.current) {
           editLatestRevisionRef.current = latestRevision;
@@ -265,18 +295,23 @@ export function FeedbackManagerModal() {
         setEditError('当前微信账号已切换');
       } else if (parsed.code === 'NOT_FOUND' || parsed.status === 404) {
         setEditDeleted(true);
-        setEditError('记录已被删除');
+        setEditError(null);
       } else {
         setEditError(parsed.message || '保存失败');
       }
     } finally {
-      setSavingEdit(false);
+      if (seq === saveSeqRef.current) setSavingEdit(false);
     }
   }
 
   async function startRecapture(item: DismissFeedbackItem): Promise<void> {
-    const seq = ++recaptureSeqRef.current;
     const startedAccount = liveAccountKey();
+    if (!startedAccount) {
+      recaptureSeqRef.current += 1;
+      setRecapture(null);
+      return;
+    }
+    const seq = ++recaptureSeqRef.current;
     setRecapture({
       id: item.id,
       revision: item.revision,
@@ -315,7 +350,7 @@ export function FeedbackManagerModal() {
 
   async function confirmRecapture(): Promise<void> {
     if (!recapture || !recapture.preview || recapture.loading) return;
-    if (recapture.accountKey !== liveAccountKey()) {
+    if (!recapture.accountKey || recapture.accountKey !== liveAccountKey()) {
       recaptureSeqRef.current += 1;
       setRecapture(null);
       return;
@@ -352,8 +387,13 @@ export function FeedbackManagerModal() {
   }
 
   async function rePreviewRecapture(id: string, fallbackRevision: number): Promise<void> {
-    const seq = ++recaptureSeqRef.current;
     const startedAccount = liveAccountKey();
+    if (!startedAccount) {
+      recaptureSeqRef.current += 1;
+      setRecapture(null);
+      return;
+    }
+    const seq = ++recaptureSeqRef.current;
     try {
       const preview = await getDismissFeedbackRecapturePreview(id);
       if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
@@ -784,7 +824,7 @@ export function FeedbackManagerModal() {
                 <button
                   type="button"
                   className="qq-btn qq-btn--primary qq-btn--sm"
-                  disabled={savingEdit}
+                  disabled={savingEdit || editDeleted}
                   onClick={() => void handleSaveEdit()}
                 >
                   {savingEdit ? '保存中…' : '保存'}

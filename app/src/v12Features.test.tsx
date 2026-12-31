@@ -367,6 +367,7 @@ describe('v1.2 Batch selection & bulk actions', () => {
       await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
       expect(container.querySelectorAll('.qq-select-check')).toHaveLength(0);
     } finally {
+      useAppStore.getState().clearUndo();
       vi.useRealTimers();
     }
   });
@@ -536,6 +537,7 @@ describe('v1.2 partial undo failure recovery', () => {
       expect(bulkCalls).toEqual([{ ids: ['tsk_mock_009'], action: 'done' }]);
       expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
     } finally {
+      useAppStore.getState().clearUndo();
       vi.useRealTimers();
     }
   });

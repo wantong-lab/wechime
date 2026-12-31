@@ -1531,7 +1531,7 @@ export class MockCoreClient implements CoreClient {
   }
 
   private currentAccount(): string {
-    return (this.config.wechatAccount ?? '').trim() || MOCK_ACCOUNT;
+    return (this.config.wechatAccount ?? '').trim();
   }
 
   private requireFeedbackAccount(): string {
@@ -1635,11 +1635,7 @@ export class MockCoreClient implements CoreClient {
       return {
         version: 2,
         tasks: parsed.tasks.map((task) => withRevision(normalizeTask(task))),
-        config: (() => {
-          const cfg = normalizeConfig(parsed.config);
-          if (!cfg.wechatAccount) cfg.wechatAccount = MOCK_ACCOUNT;
-          return cfg;
-        })(),
+        config: normalizeConfig(parsed.config),
         runs: Array.isArray(parsed.runs) ? parsed.runs : [],
         runSeq: typeof parsed.runSeq === 'number' ? parsed.runSeq : 2,
         lastSync: typeof parsed.lastSync === 'string' ? parsed.lastSync : null,
@@ -2709,6 +2705,10 @@ export class MockCoreClient implements CoreClient {
     const finishTimer = setTimeout(() => {
       this.timers.delete(finishTimer);
       if (this.disposed || !this.syncing) return;
+      // Merge the latest persisted state (e.g. another window's new feedback)
+      // before this sync completion rewrites localStorage, so an in-flight
+      // sync finish can never clobber concurrent writes with stale memory.
+      this.syncFromStorage();
       this.syncing = false;
       const finishedAt = iso(this.now());
       const created = this.maybeAddSyncedTask();

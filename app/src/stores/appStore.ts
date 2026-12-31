@@ -276,7 +276,7 @@ export interface AppStoreActions {
   refreshAll(): Promise<void>;
   refreshTasks(): Promise<void>;
   refreshHealth(): Promise<void>;
-  refreshConfig(): Promise<void>;
+  refreshConfig(expectedAccount?: string): Promise<void>;
   refreshWechat(): Promise<void>;
   refreshSyncRuns(): Promise<void>;
   handleCoreEvent(event: CoreEvent): void;
@@ -771,8 +771,13 @@ function pickLatestFinishedRun(runs: SyncRun[]): SyncRun | null {
 export function resolveFeedbackAccount(
   state: Pick<AppStoreData, 'config' | 'health' | 'wechat' | 'feedbackAccountKey'>,
 ): string {
+  // Once config is loaded it is authoritative, including an explicitly empty
+  // wechatAccount. Never fall back to stale health/wechat/previous-account
+  // values after the configured account has been cleared or switched.
+  if (state.config) {
+    return (state.config.wechatAccount ?? '').trim();
+  }
   return (
-    state.config?.wechatAccount?.trim() ||
     state.health?.accountWxid?.trim() ||
     state.wechat?.accountWxid?.trim() ||
     state.feedbackAccountKey?.trim() ||
@@ -853,21 +858,35 @@ export const useAppStore = create<AppStore>()((set, get) => {
       return false;
     }
     set({ undoEntry: entry });
-    undoTimer = setTimeout(() => {
-      undoTimer = null;
+    const expireCheck = (): void => {
       const current = get().undoEntry;
-      if (current && current.opId === opId) set({ undoEntry: null });
-    }, delay);
+      if (!current || current.opId !== opId) {
+        undoTimer = null;
+        return;
+      }
+      const remaining = current.expiresAt - Date.now();
+      if (remaining > 0) {
+        // A frozen/rewound clock must never let a real timer clear a still-valid
+        // Undo entry; reschedule for the true remaining wall-clock window.
+        undoTimer = setTimeout(expireCheck, remaining);
+        if (typeof undoTimer === 'object' && undoTimer !== null && 'unref' in undoTimer && typeof undoTimer.unref === 'function') {
+          undoTimer.unref();
+        }
+        return;
+      }
+      undoTimer = null;
+      set({ undoEntry: null });
+    };
+    undoTimer = setTimeout(expireCheck, delay);
     if (typeof undoTimer === 'object' && undoTimer !== null && 'unref' in undoTimer && typeof undoTimer.unref === 'function') {
       undoTimer.unref();
     }
     return true;
   }
 
-  /** Clear feedback caches and invalidate in-flight requests when the account changes. */
+  /** Clear feedback caches and invalidate in-flight requests when the account changes, including clearing to empty. */
   function syncFeedbackAccount(explicitAccount?: string): boolean {
     const next = (explicitAccount ?? resolveFeedbackAccount(get())).trim();
-    if (!next) return false;
     if (feedbackAccountKeyModule === next) {
       if (get().feedbackAccountKey !== next) set({ feedbackAccountKey: next });
       return false;
@@ -1190,6 +1209,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async refreshAll(): Promise<void> {
       const pGen = providerGen;
       const generation = bootstrapGen;
+      const aGen = feedbackAccountGen;
       const client = getActiveProvider().client;
       const state = get();
       const tokens = {
@@ -1217,10 +1237,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
         const healthDeferred = healthR.value.deferredSessions ?? healthR.value.lastRunSessionsDeferred;
         if (typeof healthDeferred === 'number') patch.deferredSessions = healthDeferred;
       }
-      if (configR.status === 'fulfilled' && isLatestResourceVersion('config', tokens.config)) {
+      const sameAccount = aGen === feedbackAccountGen;
+      if (configR.status === 'fulfilled' && isLatestResourceVersion('config', tokens.config) && sameAccount) {
         patch.config = configR.value;
       }
-      if (tasksR.status === 'fulfilled' && isLatestResourceVersion('tasks', tokens.tasks)) {
+      if (tasksR.status === 'fulfilled' && isLatestResourceVersion('tasks', tokens.tasks) && sameAccount) {
         patch.tasks = tasksR.value.tasks;
         patch.doneTotal = tasksR.value.doneTotal ?? null;
       }
@@ -1250,9 +1271,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
         patch.connectionError = parseCoreError(healthR.reason).message;
       }
       set({ ...patch, loading: false });
-      syncFeedbackAccount();
+      if (aGen === feedbackAccountGen) {
+        syncFeedbackAccount();
+      }
       if (appliedHealth) reconcileSyncWithHealth(appliedHealth);
-      if (supportsFeedbackForState(get())) {
+      if (currentFeedbackAccount() && supportsFeedbackForState(get())) {
         void get().refreshFeedbackList();
       }
     },
@@ -1260,11 +1283,18 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async refreshTasks(): Promise<void> {
       const pGen = providerGen;
       const generation = bootstrapGen;
+      const aGen = feedbackAccountGen;
       const token = bumpResourceVersion('tasks');
       const ok = await safeRefresh(
         () => getActiveProvider().client.listTasks({ sort: 'smart' }),
         (value) => {
-          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('tasks', token)) return;
+          if (
+            !isCurrentProviderGeneration(pGen) ||
+            !isLatestResourceVersion('tasks', token) ||
+            aGen !== feedbackAccountGen
+          ) {
+            return;
+          }
           set({ tasks: value.tasks, doneTotal: value.doneTotal ?? null });
         },
         generation,
@@ -1273,6 +1303,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         ok &&
         isCurrentProviderGeneration(pGen) &&
         isCurrentBootstrapGeneration(generation) &&
+        aGen === feedbackAccountGen &&
         get().providerMode === 'live' &&
         get().connected
       ) {
@@ -1296,7 +1327,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             ...(typeof healthDeferred === 'number' ? { deferredSessions: healthDeferred } : {}),
           });
           const accountChanged = syncFeedbackAccount();
-          if (accountChanged && supportsFeedbackForState(get())) {
+          if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
             void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
           }
         },
@@ -1315,17 +1346,29 @@ export const useAppStore = create<AppStore>()((set, get) => {
       }
     },
 
-    async refreshConfig(): Promise<void> {
+    async refreshConfig(expectedAccount?: string): Promise<void> {
       const pGen = providerGen;
       const generation = bootstrapGen;
+      const aGen = feedbackAccountGen;
       const token = bumpResourceVersion('config');
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
         (value) => {
-          if (!isCurrentProviderGeneration(pGen) || !isLatestResourceVersion('config', token)) return;
+          if (
+            !isCurrentProviderGeneration(pGen) ||
+            !isLatestResourceVersion('config', token) ||
+            aGen !== feedbackAccountGen
+          ) {
+            return;
+          }
+          // A config.changed event with an authoritative account is newer than
+          // any GET that still carries the old account; never resurrect it.
+          if (expectedAccount !== undefined && (value.wechatAccount ?? '').trim() !== expectedAccount) {
+            return;
+          }
           set({ config: value });
           const accountChanged = syncFeedbackAccount();
-          if (accountChanged && supportsFeedbackForState(get())) {
+          if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
             void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
           }
         },
@@ -1449,22 +1492,56 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         case 'config.changed': {
           const raw = isRecord(event.payload) ? event.payload : {};
-          const eventAccount = strOf(raw.wechat_account) || strOf(raw.wechatAccount);
-          if (eventAccount.trim()) {
-            const currentConfig = get().config;
-            if (currentConfig && currentConfig.wechatAccount !== eventAccount.trim()) {
-              set({ config: { ...currentConfig, wechatAccount: eventAccount.trim() } });
-            }
-            const accountChanged = syncFeedbackAccount(eventAccount.trim());
-            if (accountChanged && supportsFeedbackForState(get())) {
-              void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
-            }
-            if (get().feedbackManagerOpen && !accountChanged) {
-              const detailId = get().feedbackDetailId;
-              if (detailId) void get().refreshFeedbackDetail(detailId);
+          const hasAccountField = 'wechat_account' in raw || 'wechatAccount' in raw;
+          const configPayloadKeys = [
+            'enabled',
+            'sync_enabled',
+            'llm_backend',
+            'backend',
+            'llm_model',
+            'model',
+            'sync_interval_minutes',
+            'ignore_sessions',
+            'noise_keywords',
+            'wechat_account',
+            'wechatAccount',
+          ];
+          const hasConfigPayload = hasAccountField || configPayloadKeys.some((key) => key in raw);
+          // Core config views publish the full config and omit an empty
+          // wechat_account; mock/local payloads use camelCase full config keys.
+          // Partial payloads without an explicit account field must wait for
+          // refreshConfig instead of falsely clearing the current account.
+          const configAccountAuthoritative =
+            hasAccountField ||
+            raw.ok === true ||
+            ('llm_backend' in raw && 'llm_model' in raw) ||
+            ('enabled' in raw && 'backend' in raw && 'model' in raw);
+          const eventAccount = (strOf(raw.wechat_account) || strOf(raw.wechatAccount)).trim();
+          if (hasConfigPayload) {
+            if (configAccountAuthoritative) {
+              const currentConfig = get().config;
+              if (currentConfig) {
+                const currentAccount = (currentConfig.wechatAccount ?? '').trim();
+                if (currentAccount !== eventAccount) {
+                  if (eventAccount) {
+                    set({ config: { ...currentConfig, wechatAccount: eventAccount } });
+                  } else {
+                    const { wechatAccount: _omitted, ...rest } = currentConfig;
+                    set({ config: rest });
+                  }
+                }
+              }
+              const accountChanged = syncFeedbackAccount(eventAccount);
+              if (accountChanged && eventAccount && supportsFeedbackForState(get())) {
+                void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
+              }
+              if (get().feedbackManagerOpen && !accountChanged && eventAccount) {
+                const detailId = get().feedbackDetailId;
+                if (detailId) void get().refreshFeedbackDetail(detailId);
+              }
             }
           }
-          void get().refreshConfig();
+          void get().refreshConfig(configAccountAuthoritative ? eventAccount : undefined);
           break;
         }
         case 'feedback.changed': {
@@ -1476,7 +1553,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           bumpFeedbackVersion();
           if (action === 'updated') {
             if (feedbackId) markUndoFeedbackChanged(feedbackId, revision);
-            if (supportsFeedbackForState(get())) void get().refreshFeedbackList();
+            if (currentFeedbackAccount() && supportsFeedbackForState(get())) void get().refreshFeedbackList();
             const stateNow = get();
             if (
               stateNow.feedbackManagerOpen &&
@@ -1490,9 +1567,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
             if (feedbackId && (stateNow.feedbackDetailId === feedbackId || stateNow.feedbackDetail?.id === feedbackId)) {
               invalidateFeedbackDetailIf(feedbackId, stateNow.feedbackDetail?.id === feedbackId);
             }
-            if (supportsFeedbackForState(stateNow)) void get().refreshFeedbackList();
+            if (currentFeedbackAccount() && supportsFeedbackForState(stateNow)) void get().refreshFeedbackList();
           } else {
-            if (supportsFeedbackForState(get())) void get().refreshFeedbackList();
+            if (currentFeedbackAccount() && supportsFeedbackForState(get())) void get().refreshFeedbackList();
           }
           break;
         }
@@ -1839,15 +1916,26 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async dismissTaskAsNoise(id, options = {}): Promise<boolean> {
       const pGen = providerGen;
+      const aGen = feedbackAccountGen;
+      const account = currentFeedbackAccount();
       const task = get().tasks.find((item) => item.id === id) ?? null;
       const muteChat = options.muteChat === true;
       const noiseKeyword = options.noiseKeyword?.trim() ?? '';
+      const isStale = (): boolean =>
+        pGen !== providerGen || aGen !== feedbackAccountGen || currentFeedbackAccount() !== account;
       try {
         const result = await getActiveProvider().client.dismissTask(id, {
           mute_chat: muteChat,
           noise_keyword: noiseKeyword || undefined,
         });
-        if (!isCurrentProviderGeneration(pGen)) return false;
+        if (isStale()) return false;
+        const needsConfigRefresh = Boolean(
+          result.mutedChat || result.addedKeyword || (muteChat && task?.chatName) || noiseKeyword,
+        );
+        if (needsConfigRefresh) {
+          await get().refreshConfig();
+          if (isStale()) return false;
+        }
         const doneDelta = task?.status === 'done' ? -1 : 0;
         bumpResourceVersion('tasks');
         set((state) => ({
@@ -1864,10 +1952,6 @@ export const useAppStore = create<AppStore>()((set, get) => {
             snapshots: [taskToRestoreInput(task)],
           });
         }
-        if (result.mutedChat || result.addedKeyword || (muteChat && task?.chatName) || noiseKeyword) {
-          await get().refreshConfig();
-          if (!isCurrentProviderGeneration(pGen)) return false;
-        }
         if (!undoArmed) {
           const extras: string[] = [];
           if (mutedChat) extras.push(`已屏蔽会话「${mutedChat}」`);
@@ -1876,7 +1960,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         }
         return true;
       } catch (error) {
-        if (!isCurrentProviderGeneration(pGen)) return false;
+        if (isStale()) return false;
         get().pushToast('error', `标记非待办失败：${parseCoreError(error).message}`);
         return false;
       }
@@ -1900,11 +1984,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
         return (
           pGen !== providerGen ||
           aGen !== feedbackAccountGen ||
-          (initialAccount !== '' && current !== initialAccount) ||
-          (account !== '' && current !== account)
+          current !== account ||
+          (initialAccount !== '' && current !== initialAccount)
         );
       };
-      if (initialAccount && account && initialAccount !== account) {
+      if (initialAccount !== '' && account !== initialAccount) {
         return accountChangedOutcome();
       }
       const task = get().tasks.find((item) => item.id === id) ?? null;
@@ -1955,7 +2039,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
         ) {
           await Promise.all([get().refreshTasks(), get().refreshFeedbackList()]);
           if (isStale()) return accountChangedOutcome();
-          const protocolErr = new CoreApiError('协议异常：无法确认操作结果', null, 'PROTOCOL_ERROR');
+          const protocolErr = new CoreApiError('核心服务响应异常，请稍后重试', null, 'PROTOCOL_ERROR');
           return { ok: false, requestId, code: protocolErr.code, message: protocolErr.message, error: protocolErr };
         }
         const rttMs = Math.max(0, receivedAt - sentAt);
@@ -2052,14 +2136,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const aGen = feedbackAccountGen;
       const locked = options.expectedAccount?.trim() ?? '';
       const account = currentFeedbackAccount();
-      if (locked && account && locked !== account) {
+      if ((locked && locked !== account) || (!account && locked)) {
         throw new CoreApiError('当前微信账号已切换，请关闭后重新核对', null, 'ACCOUNT_CHANGED');
       }
       const preview = await getActiveProvider().client.getTaskDismissContext(taskId);
       if (
         pGen !== providerGen ||
         aGen !== feedbackAccountGen ||
-        (locked && currentFeedbackAccount() !== locked)
+        (locked && currentFeedbackAccount() !== locked) ||
+        currentFeedbackAccount() !== account
       ) {
         throw new CoreApiError('当前微信账号已切换，请关闭后重新核对', null, 'ACCOUNT_CHANGED');
       }
@@ -2098,7 +2183,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async refreshFeedbackList(params = {}): Promise<void> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
       const gen = ++feedbackListGen;
       const state = get();
       const query = params.q !== undefined ? params.q : state.feedbackQuery;
@@ -2107,6 +2192,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const limit = Math.min(50, Math.max(1, Math.round(params.limit ?? state.feedbackLimit)));
       if (params.q !== undefined || params.talker !== undefined || params.offset !== undefined || params.limit !== undefined) {
         set({ feedbackQuery: query, feedbackTalker: talker, feedbackOffset: offset, feedbackLimit: limit });
+      }
+      if (!accountKey) {
+        set({ feedbackLoading: false, feedbackError: null });
+        return;
       }
       set({ feedbackLoading: true, feedbackError: null });
       try {
@@ -2120,7 +2209,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           pGen !== providerGen ||
           aGen !== feedbackAccountGen ||
           gen !== feedbackListGen ||
-          (accountKey && currentFeedbackAccount() && accountKey !== currentFeedbackAccount())
+          accountKey !== currentFeedbackAccount()
         ) {
           return;
         }
@@ -2134,7 +2223,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
           feedbackError: null,
         });
       } catch (error) {
-        if (pGen !== providerGen || aGen !== feedbackAccountGen || gen !== feedbackListGen) return;
+        if (
+          pGen !== providerGen ||
+          aGen !== feedbackAccountGen ||
+          gen !== feedbackListGen ||
+          accountKey !== currentFeedbackAccount()
+        ) {
+          return;
+        }
         set({ feedbackLoading: false, feedbackError: parseCoreError(error).message });
       }
     },
@@ -2155,7 +2251,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (!targetId) return null;
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
+      if (!accountKey) {
+        set({ feedbackDetail: null, feedbackDetailId: null, feedbackDetailLoading: false, feedbackDetailError: null });
+        return null;
+      }
       const gen = ++feedbackDetailGen;
       set({ feedbackDetailLoading: true, feedbackDetailError: null });
       try {
@@ -2164,7 +2264,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           pGen !== providerGen ||
           aGen !== feedbackAccountGen ||
           gen !== feedbackDetailGen ||
-          (accountKey && currentFeedbackAccount() && accountKey !== currentFeedbackAccount())
+          accountKey !== currentFeedbackAccount()
         ) {
           return null;
         }
@@ -2172,13 +2272,38 @@ export const useAppStore = create<AppStore>()((set, get) => {
         set({ feedbackDetail: item, feedbackDetailLoading: false, feedbackDetailError: null });
         return item;
       } catch (error) {
-        if (pGen !== providerGen || aGen !== feedbackAccountGen || gen !== feedbackDetailGen) return null;
+        if (
+          pGen !== providerGen ||
+          aGen !== feedbackAccountGen ||
+          gen !== feedbackDetailGen ||
+          accountKey !== currentFeedbackAccount()
+        ) {
+          return null;
+        }
         if (get().feedbackDetailId !== targetId) return null;
         const parsed = parseCoreError(error);
+        const isNotFound = parsed.status === 404 || parsed.code === 'NOT_FOUND';
+        if (isNotFound) {
+          const state = get();
+          const existed = state.feedbackItems.some((entry) => entry.id === targetId);
+          feedbackDetailGen += 1;
+          set({
+            feedbackDetailId: null,
+            feedbackDetail: null,
+            feedbackDetailLoading: false,
+            feedbackDetailError: '记录已被删除',
+            ...(existed
+              ? {
+                  feedbackItems: state.feedbackItems.filter((entry) => entry.id !== targetId),
+                  feedbackTotal: Math.max(0, state.feedbackTotal - 1),
+                }
+              : {}),
+          });
+          return null;
+        }
         set({
           feedbackDetailLoading: false,
           feedbackDetailError: parsed.message,
-          ...(parsed.status === 404 ? { feedbackDetail: null } : {}),
         });
         return null;
       }
@@ -2197,13 +2322,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async updateDismissFeedback(id, input): Promise<DismissFeedbackItem> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
       const isStale = (): boolean =>
         pGen !== providerGen ||
         aGen !== feedbackAccountGen ||
-        (accountKey !== '' && currentFeedbackAccount() !== accountKey);
+        accountKey === '' ||
+        currentFeedbackAccount() !== accountKey;
       const accountChangedError = (): CoreApiError =>
         new CoreApiError('当前微信账号已切换', null, 'ACCOUNT_CHANGED');
+      if (!accountKey) throw accountChangedError();
       feedbackOpSeq += 1;
       const opId = feedbackOpSeq;
       try {
@@ -2242,13 +2369,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async deleteDismissFeedback(id, revision): Promise<{ ok: boolean; deleted: boolean; id: string }> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
       const isStale = (): boolean =>
         pGen !== providerGen ||
         aGen !== feedbackAccountGen ||
-        (accountKey !== '' && currentFeedbackAccount() !== accountKey);
+        accountKey === '' ||
+        currentFeedbackAccount() !== accountKey;
       const accountChangedError = (): CoreApiError =>
         new CoreApiError('当前微信账号已切换', null, 'ACCOUNT_CHANGED');
+      if (!accountKey) throw accountChangedError();
       try {
         const result = await getActiveProvider().client.deleteDismissFeedback(id, revision);
         if (isStale()) throw accountChangedError();
@@ -2280,12 +2409,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async getDismissFeedbackRecapturePreview(id): Promise<DismissFeedbackRecapturePreview> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
+      if (!accountKey) throw new CoreApiError('当前微信账号已切换', null, 'ACCOUNT_CHANGED');
       const preview = await getActiveProvider().client.getDismissFeedbackRecapturePreview(id);
       if (
         pGen !== providerGen ||
         aGen !== feedbackAccountGen ||
-        (accountKey !== '' && currentFeedbackAccount() !== accountKey)
+        accountKey === '' ||
+        currentFeedbackAccount() !== accountKey
       ) {
         throw new CoreApiError('当前微信账号已切换', null, 'ACCOUNT_CHANGED');
       }
@@ -2295,13 +2426,15 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async recaptureDismissFeedback(id, input): Promise<DismissFeedbackRecaptureResult> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      const accountKey = feedbackAccountKeyModule || currentFeedbackAccount();
+      const accountKey = currentFeedbackAccount();
       const isStale = (): boolean =>
         pGen !== providerGen ||
         aGen !== feedbackAccountGen ||
-        (accountKey !== '' && currentFeedbackAccount() !== accountKey);
+        accountKey === '' ||
+        currentFeedbackAccount() !== accountKey;
       const accountChangedError = (): CoreApiError =>
         new CoreApiError('当前微信账号已切换', null, 'ACCOUNT_CHANGED');
+      if (!accountKey) throw accountChangedError();
       try {
         const result = await getActiveProvider().client.recaptureDismissFeedback(id, {
           revision: input.revision,
@@ -2371,8 +2504,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const opId = entry.opId;
       const isStale = (): boolean => {
         if (pGen !== providerGen || aGen !== feedbackAccountGen) return true;
-        const current = currentFeedbackAccount();
-        return account !== '' && current !== account;
+        return currentFeedbackAccount() !== account;
       };
       const staleReturn = (): false => {
         // A real account/provider switch already cleared `undoing`; this only
@@ -2395,12 +2527,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (result.restored && result.task) {
             const restored = result.task;
             const restoredAccount = restored.sourceAccount?.trim() ?? '';
-            if (account && restoredAccount && restoredAccount !== account) {
-              // Never merge a restored task belonging to a different account.
+            if (restoredAccount !== '' && restoredAccount !== account) {
+              // Never merge a restored task belonging to a different or cleared account.
               void get().refreshTasks();
               set({ undoing: false });
               return false;
             }
+            if (isStale()) return staleReturn();
             const exists = get().tasks.some((task) => task.id === restored.id);
             const doneDelta = !exists && restored.status === 'done' ? 1 : 0;
             bumpResourceVersion('tasks');
@@ -2411,11 +2544,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
               ...(doneDelta > 0 ? { doneTotal: adjustDoneTotal(state.doneTotal, doneDelta) } : {}),
             }));
           } else {
+            // refreshTasks itself is account-generation guarded; re-check stale
+            // immediately after the await before deciding expiry/state.
             await get().refreshTasks();
             if (isStale()) return staleReturn();
           }
           if (isStale()) return staleReturn();
-          if (result.feedbackRemoved || result.alreadyUndone) {
+          const keepFeedback = options.keepFeedback === true;
+          if (result.feedbackRemoved || (result.alreadyUndone && !keepFeedback)) {
             const current = get();
             const ids = Array.from(new Set([entry.feedbackId, result.feedbackId].filter((id) => Boolean(id))));
             for (const feedbackId of ids) {
@@ -2527,7 +2663,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
             }
             if (isStale()) return staleReturn();
             const restoredAccount = task.sourceAccount?.trim() ?? '';
-            if (account && restoredAccount && restoredAccount !== account) {
+            if (restoredAccount !== '' && restoredAccount !== account) {
               void get().refreshTasks();
               set({ undoing: false });
               return false;
@@ -2739,6 +2875,10 @@ export const useAppStore = create<AppStore>()((set, get) => {
         if (!isCurrentProviderGeneration(pGen)) return null;
         bumpResourceVersion('config');
         set({ config: saved, savingConfig: false });
+        const accountChanged = syncFeedbackAccount();
+        if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
+          void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
+        }
         get().pushToast('success', '配置已保存');
         return saved;
       } catch (error) {

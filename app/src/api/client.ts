@@ -101,9 +101,14 @@ export class CoreApiError extends Error {
   }
 }
 
+const INTERNAL_PROTOCOL_FIELD_RE =
+  /(?:^|[^A-Za-z0-9_])(?:undo\.)?(?:operation_id|operation_state|feedback_id|feedback_revision|server_now|already_undone|context_digest|task_revision|expected_task_revision|expires_at|request_id)(?:$|[^A-Za-z0-9_])|feedback\.id/i;
+
 /** Never surface internal request_id/field names in user-facing prompts. */
 export function sanitizeCoreErrorMessage(message: string, code = ''): string {
-  if (!/request[_\s-]?id/i.test(message)) return message;
+  if (!message) return message;
+  const hasInternalField = INTERNAL_PROTOCOL_FIELD_RE.test(message) || /request[_\s-]?id/i.test(message);
+  if (!hasInternalField) return message;
   if (code === 'IDEMPOTENCY_CONFLICT' || /already\s+used|already\s+exists|已用于|冲突|conflict/i.test(message)) {
     return '请求冲突，请刷新后重试';
   }
@@ -113,6 +118,7 @@ export function sanitizeCoreErrorMessage(message: string, code = ''): string {
   if (code === 'BAD_REQUEST' || /must not be empty|required|不能为空|too long|过长/i.test(message)) {
     return '请求参数不合法';
   }
+  if (code === 'PROTOCOL_ERROR') return '核心服务响应异常，请稍后重试';
   return '操作失败，请重试';
 }
 
@@ -194,8 +200,10 @@ function normalizeTaskWithEnvelopeRevision(raw: unknown): Task {
   return normalizeTask(wrapped);
 }
 
-function protocolError(message: string): CoreApiError {
-  return new CoreApiError(`协议异常：${message}`, null, 'PROTOCOL_ERROR');
+function protocolError(_detail: string): CoreApiError {
+  // Keep protocol anomaly copy strictly user-facing: never expose internal
+  // response field names (operation_id, server_now, undo.expires_at, ...).
+  return new CoreApiError('核心服务响应异常，请稍后重试', null, 'PROTOCOL_ERROR');
 }
 
 function rawString(raw: Record<string, unknown>, ...keys: string[]): string {

@@ -260,6 +260,12 @@ export function DismissNoiseModal({
 
   const submitOrdinary = async (): Promise<void> => {
     if (submittingRef.current || !open || exiting) return;
+    const liveAccount = () => resolveFeedbackAccount(useAppStore.getState());
+    if (liveAccount() !== lockedAccount) {
+      showError('当前微信账号已切换，请关闭后重新核对');
+      return;
+    }
+    const startedAccount = lockedAccount;
     const capturedSession = sessionRef.current;
     submittingRef.current = true;
     setSubmitting(true);
@@ -271,13 +277,17 @@ export function DismissNoiseModal({
     if (sessionRef.current !== capturedSession) return;
     submittingRef.current = false;
     setSubmitting(false);
+    if (liveAccount() !== startedAccount) {
+      showError('当前微信账号已切换，请关闭后重新核对');
+      return;
+    }
     if (ok) onClose();
     else showError('标记失败，请稍后重试');
   };
 
   const submitV2 = async (): Promise<void> => {
     if (submittingRef.current || !open || exiting) return;
-    if (currentAccount !== lockedAccount) {
+    if (resolveFeedbackAccount(useAppStore.getState()) !== lockedAccount) {
       showError('当前微信账号已切换，请关闭后重新核对');
       return;
     }
