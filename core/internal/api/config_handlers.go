@@ -114,6 +114,20 @@ func (s *Server) configViewFor(ctx context.Context) (configView, error) {
 	return buildConfigView(cfg, key), nil
 }
 
+// PublishConfigChanged broadcasts the sanitized config view to connected SSE
+// clients and reports whether the event was published.
+func (s *Server) PublishConfigChanged(ctx context.Context) bool {
+	if s == nil || s.hub == nil {
+		return false
+	}
+	view, err := s.configViewFor(ctx)
+	if err != nil {
+		return false
+	}
+	s.hub.Publish("config.changed", view)
+	return true
+}
+
 func (s *Server) handleGetConfig(w http.ResponseWriter, r *http.Request) {
 	view, err := s.configViewFor(r.Context())
 	if err != nil {

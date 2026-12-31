@@ -20,7 +20,6 @@ import (
 	"wx-todo-studio/core/internal/config"
 	"wx-todo-studio/core/internal/logx"
 	"wx-todo-studio/core/internal/pipeline"
-	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/reminders"
 	"wx-todo-studio/core/internal/secrets"
 	"wx-todo-studio/core/internal/store"
@@ -109,33 +108,6 @@ func run() int {
 		State:         st,
 		Keys:          sec,
 	})
-	// Single-account installs default wechat_account to empty; bind it only when
-	// exactly one local account exists so APIs that require an explicit account
-	// work without guessing on multi-account hosts.
-	bindUniqueWeChatAccount(sigCtx, cfgMgr, wechatSvc, logger)
-	// Best-effort non-blocking contact cache warm so API read projections are
-	// hot shortly after startup without delaying socket listen.
-	var prewarmWG sync.WaitGroup
-	prewarmWG.Add(1)
-	defer prewarmWG.Wait()
-	prewarmCtx, cancelPrewarm := context.WithCancel(sigCtx)
-	defer cancelPrewarm()
-	go func() {
-		defer prewarmWG.Done()
-		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
-		if account == "" {
-			// Only this background goroutine resolves the primary account so
-			// API read paths never scan the filesystem.
-			acc, err := wechatSvc.ResolveAccount("")
-			if err != nil || acc == nil {
-				return
-			}
-			account = acc.Wxid
-		}
-		warmCtx, cancel := context.WithTimeout(prewarmCtx, 5*time.Second)
-		defer cancel()
-		_ = wechatSvc.WarmContactCache(warmCtx, account)
-	}()
 	hub := api.NewHub()
 	remSyncer := reminders.NewSyncer(st, reminders.OsascriptRunner{})
 	orch, err := pipeline.NewOrchestrator(pipeline.OrchestratorOptions{
@@ -193,6 +165,34 @@ func run() int {
 	defer cancelRun()
 	serveErr := make(chan error, 1)
 	go func() { serveErr <- srv.Serve() }()
+	// Background startup work runs only after the exclusive socket lock is held
+	// so a second instance can never rewrite config.json from a stale snapshot.
+	// Binding is bounded by bindUniqueWeChatAccountTimeout, broadcasts
+	// config.changed on success, and only then warms the contact cache.
+	var prewarmWG sync.WaitGroup
+	prewarmWG.Add(1)
+	defer prewarmWG.Wait()
+	prewarmCtx, cancelPrewarm := context.WithCancel(sigCtx)
+	defer cancelPrewarm()
+	go func() {
+		defer prewarmWG.Done()
+		if bindUniqueWeChatAccount(prewarmCtx, cfgMgr, wechatSvc, logger) {
+			srv.PublishConfigChanged(prewarmCtx)
+		}
+		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
+		if account == "" {
+			// Only this background goroutine resolves the primary account so
+			// API read paths never scan the filesystem.
+			acc, err := wechatSvc.ResolveAccount("")
+			if err != nil || acc == nil {
+				return
+			}
+			account = acc.Wxid
+		}
+		warmCtx, cancel := context.WithTimeout(prewarmCtx, 5*time.Second)
+		defer cancel()
+		_ = wechatSvc.WarmContactCache(warmCtx, account)
+	}()
 	scheduler := pipeline.NewScheduler(pipeline.SchedulerOptions{
 		Orchestrator: orch,
 		Config:       managerConfigProvider{m: cfgMgr},
@@ -217,8 +217,8 @@ func run() int {
 	}
 
 	cancelRun()
-	// Join the startup contact prewarm before tearing down services so shutdown
-	// leaves zero background goroutines running.
+	// Join the startup account bind and contact prewarm before tearing down
+	// services so shutdown leaves zero background goroutines running.
 	cancelPrewarm()
 	prewarmWG.Wait()
 	schedTimer := time.NewTimer(3 * time.Second)
@@ -266,32 +266,43 @@ type wechatAccountService interface {
 	AccountsContext(ctx context.Context) ([]wechat.Account, error)
 }
 
+// discoverAccountsForBind is a package-level seam so tests can simulate slow
+// or controlled filesystem enumeration without changing production behavior.
+var discoverAccountsForBind = func(ctx context.Context, wechatSvc wechatAccountService) ([]wechat.Account, error) {
+	return wechatSvc.AccountsContext(ctx)
+}
+
 // bindUniqueWeChatAccount fills an empty wechat_account with the only local
-// WeChat account when exactly one exists. Zero or multiple accounts are left
-// untouched so multi-account hosts are never guessed by database size.
-func bindUniqueWeChatAccount(ctx context.Context, cfgMgr wechatAccountConfigManager, wechatSvc wechatAccountService, logger *slog.Logger) {
+// WeChat account when exactly one exists and reports whether it persisted a
+// newly bound account. Zero or multiple accounts are left untouched so
+// multi-account hosts are never guessed by database size.
+func bindUniqueWeChatAccount(ctx context.Context, cfgMgr wechatAccountConfigManager, wechatSvc wechatAccountService, logger *slog.Logger) bool {
 	if cfgMgr == nil || wechatSvc == nil {
-		return
+		return false
 	}
 	if strings.TrimSpace(cfgMgr.Current().WeChatAccount) != "" {
-		return
+		return false
 	}
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	discoverCtx, cancel := context.WithTimeout(ctx, bindUniqueWeChatAccountTimeout)
 	defer cancel()
-	accounts, err := wechatSvc.AccountsContext(discoverCtx)
+	accounts, err := discoverAccountsForBind(discoverCtx, wechatSvc)
 	if err != nil {
-		warnAccountBind(logger, "discover local wechat accounts failed", err)
-		return
+		warnAccountBind(logger, "discover_failed")
+		return false
+	}
+	if err := discoverCtx.Err(); err != nil {
+		warnAccountBind(logger, "discover_failed")
+		return false
 	}
 	if len(accounts) != 1 {
-		return
+		return false
 	}
 	wxid := strings.TrimSpace(accounts[0].Wxid)
 	if wxid == "" {
-		return
+		return false
 	}
 	if _, err := cfgMgr.Update(func(c *config.Config) error {
 		if strings.TrimSpace(c.WeChatAccount) != "" {
@@ -301,20 +312,22 @@ func bindUniqueWeChatAccount(ctx context.Context, cfgMgr wechatAccountConfigMana
 		return nil
 	}); err != nil {
 		if !errors.Is(err, errWeChatAccountAlreadyConfigured) {
-			warnAccountBind(logger, "persist auto-bound wechat account failed", err)
+			warnAccountBind(logger, "save_config_failed")
 		}
-		return
+		return false
 	}
 	if logger != nil {
 		logger.Info("auto-bound unique local wechat account")
 	}
+	return true
 }
 
-func warnAccountBind(logger *slog.Logger, msg string, err error) {
-	if logger == nil || err == nil {
+func warnAccountBind(logger *slog.Logger, reason string) {
+	if logger == nil {
 		return
 	}
-	logger.Warn(msg, "error", redact.Scrub(err.Error()))
+	// Never log err.Error(): filesystem errors can contain paths with wxid_*.
+	logger.Warn("wechat account auto-bind failed", "reason", reason)
 }
 
 func buildSecretStore(home config.Home) (secrets.Store, error) {
