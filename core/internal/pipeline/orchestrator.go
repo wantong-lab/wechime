@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"wx-todo-studio/core/internal/config"
 	"wx-todo-studio/core/internal/llm"
@@ -2906,11 +2907,34 @@ func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry
 	return "", time.Time{}
 }
 
+// deadlineClauseContaining returns the clause holding [start,end) after
+// splitting on sentence punctuation (，。；！？,\n).
+func deadlineClauseContaining(text string, start, end int) string {
+	const delimiters = "，。；！？,\n"
+	clauseStart := 0
+	for idx, r := range text {
+		if idx >= start {
+			break
+		}
+		if strings.ContainsRune(delimiters, r) {
+			clauseStart = idx + utf8.RuneLen(r)
+		}
+	}
+	clauseEnd := len(text)
+	for idx, r := range text[end:] {
+		if strings.ContainsRune(delimiters, r) {
+			clauseEnd = end + idx
+			break
+		}
+	}
+	return strings.TrimSpace(text[clauseStart:clauseEnd])
+}
+
 // canonicalDeadlinePhrase extracts only the matched canonical date and valid
 // clock time from already-scrubbed text (for example "2026-12-31 15:00",
-// "明天 18:00" or "后天 15:00"). Time selection runs on the complete scrubbed
-// text via extractTimePair so publish/upload timestamps are skipped without
-// truncating the surrounding context.
+// "明天 18:00" or "后天 15:00"). It prefers a valid time inside the date's own
+// clause, falling back to the complete scrubbed text only when that clause has
+// no valid clock (for example a clause holding only a publish timestamp).
 func canonicalDeadlinePhrase(cleaned string) string {
 	s := strings.TrimSpace(cleaned)
 	if s == "" {
@@ -2918,10 +2942,16 @@ func canonicalDeadlinePhrase(cleaned string) string {
 	}
 	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
 	datePhrase := ""
+	timePhrase := ""
 	if span, ok := firstDeadlineDateSpan(s, ref); ok {
 		datePhrase = strings.TrimSpace(s[span.start:span.end])
+		timePhrase = canonicalDeadlineTimePhrase(deadlineClauseContaining(s, span.start, span.end))
+		if timePhrase == "" {
+			timePhrase = canonicalDeadlineTimePhrase(s)
+		}
+	} else {
+		timePhrase = canonicalDeadlineTimePhrase(s)
 	}
-	timePhrase := canonicalDeadlineTimePhrase(s)
 	switch {
 	case datePhrase != "" && timePhrase != "":
 		return datePhrase + " " + timePhrase

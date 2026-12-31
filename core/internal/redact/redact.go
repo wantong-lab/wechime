@@ -80,8 +80,36 @@ func isCredentialGroupBoundary(s string, pos int) bool {
 	}
 }
 
-// credentialValueEnd consumes one credential token plus, only when they look
-// like grouped codes, short space/hyphen separated alphanumeric groups.
+// continuationCredentialTokenEnd consumes one short grouped code fragment
+// after the labelled first value. Hyphens may join alphanumeric chunks (for
+// example "34-56" in "12 34-56"), while ISO dates and clock tokens are rejected.
+func continuationCredentialTokenEnd(s string, start int) (int, int, bool) {
+	j := start
+	chunks := 0
+	for {
+		chunkStart := j
+		for j < len(s) && isASCIIAlnumByte(s[j]) {
+			j++
+		}
+		if j-chunkStart < 1 || j-chunkStart > 4 {
+			return start, 0, false
+		}
+		chunks++
+		if j < len(s) && s[j] == '-' && j+1 < len(s) && isASCIIAlnumByte(s[j+1]) {
+			j++
+			continue
+		}
+		break
+	}
+	if looksLikeDateTimeToken(s[start:j]) || !isCredentialGroupBoundary(s, j) {
+		return start, 0, false
+	}
+	return j, chunks, true
+}
+
+// credentialValueEnd always consumes the credential first value immediately
+// after its label, even when it looks like a date. Only additional grouped
+// fragments are bounded against following dates/times and ordinary prose.
 func credentialValueEnd(s string, start int) (int, bool) {
 	if start >= len(s) || !isCredentialTokenByte(s[start]) {
 		return 0, false
@@ -90,11 +118,9 @@ func credentialValueEnd(s string, start int) (int, bool) {
 	for i < len(s) && isCredentialTokenByte(s[i]) {
 		i++
 	}
-	if looksLikeDateTimeToken(s[start:i]) {
-		return 0, false
-	}
 	end := i
-	for groups := 0; groups < 15; groups++ {
+	totalGroups := 0
+	for totalGroups < 15 {
 		j := end
 		if j >= len(s) || (s[j] != ' ' && s[j] != '\t') {
 			break
@@ -111,14 +137,12 @@ func credentialValueEnd(s string, start int) (int, bool) {
 		if j >= len(s) || !isASCIIAlnumByte(s[j]) {
 			break
 		}
-		groupStart := j
-		for j < len(s) && isASCIIAlnumByte(s[j]) {
-			j++
-		}
-		if j-groupStart > 4 || !isCredentialGroupBoundary(s, j) {
+		groupEnd, chunks, ok := continuationCredentialTokenEnd(s, j)
+		if !ok || chunks > 15-totalGroups {
 			break
 		}
-		end = j
+		end = groupEnd
+		totalGroups += chunks
 	}
 	return end, true
 }
