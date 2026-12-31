@@ -456,6 +456,7 @@ describe('v2.0 review regressions: store generation guards, undo timing and SSE'
 
   it('refreshes open manager detail on reconnect, invalidates it on already_undone undo, and refreshes count on account switch', async () => {
     const client = await bootstrapStore();
+    const taskSnapshot = useAppStore.getState().tasks.find((item) => item.id === 'tsk_mock_001')!;
     const feedbackId = await dismissDirect('tsk_mock_001', '管理缓存', 'req-detail-cache');
     await act(async () => {
       useAppStore.getState().openFeedbackManager();
@@ -483,6 +484,11 @@ describe('v2.0 review regressions: store generation guards, undo timing and SSE'
       taskId: entry.taskId,
       feedbackId: entry.feedbackId,
       serverNow: 1300,
+    });
+    vi.spyOn(client, 'listTasks').mockResolvedValueOnce({
+      tasks: [taskSnapshot, ...useAppStore.getState().tasks],
+      stats: {} as never,
+      doneTotal: useAppStore.getState().doneTotal ?? 0,
     });
     await act(async () => {
       await useAppStore.getState().undoLast();

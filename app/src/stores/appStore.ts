@@ -546,13 +546,18 @@ let feedbackListGen = 0;
 let feedbackDetailGen = 0;
 let feedbackAccountGen = 0;
 let feedbackAccountKeyModule = '';
-let configGen = 0;
+/** Monotonic authoritative config version; every applied SSE/GET/PUT refresh advances it. */
+let configAuthorityVersion = 0;
 let configSaveSeq = 0;
 let pendingConfigSave: {
   pGen: number;
   expectedAccount: string;
   update: ConfigUpdate;
   selfAccountGen: number | null;
+  startAuthorityVersion: number;
+  selfAuthorityVersion: number | null;
+  selfSnapshot: CoreConfig | null;
+  selfRawEvent: Record<string, unknown> | null;
 } | null = null;
 let tasksReloadAccountGen = -1;
 let visibilityListenerBound = false;
@@ -786,11 +791,15 @@ const CONFIG_UPDATE_RAW_KEYS: Record<string, readonly string[]> = {
   enabled: ['enabled', 'sync_enabled'],
   backend: ['backend', 'llm_backend'],
   model: ['model', 'llm_model'],
-  base_url: ['base_url', 'llmBaseUrl', 'llm_base_url'],
+  base_url: ['base_url', 'baseUrl', 'llmBaseUrl', 'llm_base_url'],
   interval_minutes: ['interval_minutes', 'intervalMinutes', 'sync_interval_minutes'],
   quiet_hours_start: ['quiet_hours_start', 'quietHoursStart'],
   quiet_hours_end: ['quiet_hours_end', 'quietHoursEnd'],
   max_sessions: ['max_sessions', 'maxSessions'],
+  watch_sessions: ['watch_sessions', 'watchSessions'],
+  ignore_sessions: ['ignore_sessions', 'ignoreSessions'],
+  selfAliases: ['self_aliases', 'selfAliases'],
+  mentionOnlySessions: ['mention_only_sessions', 'mentionOnlySessions'],
   notifications_enabled: ['notifications_enabled', 'notificationsEnabled'],
   extract_strictness: ['extract_strictness', 'extractStrictness'],
   noise_keywords: ['noise_keywords', 'noiseKeywords'],
@@ -804,25 +813,153 @@ const CONFIG_UPDATE_RAW_KEYS: Record<string, readonly string[]> = {
   wechat_account: ['wechat_account', 'wechatAccount'],
 };
 
-/** Compare scalar fields present in both a config payload and the pending save update. */
+const CONFIG_SNAPSHOT_RAW_KEYS: ReadonlyArray<{
+  raw: readonly string[];
+  config: keyof CoreConfig;
+  update?: string;
+}> = [
+  { raw: ['enabled', 'sync_enabled'], config: 'enabled', update: 'enabled' },
+  { raw: ['backend', 'llm_backend'], config: 'backend', update: 'backend' },
+  { raw: ['model', 'llm_model'], config: 'model', update: 'model' },
+  { raw: ['base_url', 'baseUrl', 'llmBaseUrl', 'llm_base_url'], config: 'baseUrl', update: 'base_url' },
+  { raw: ['interval_minutes', 'intervalMinutes', 'sync_interval_minutes'], config: 'intervalMinutes', update: 'interval_minutes' },
+  { raw: ['quiet_hours_start', 'quietHoursStart'], config: 'quietHoursStart', update: 'quiet_hours_start' },
+  { raw: ['quiet_hours_end', 'quietHoursEnd'], config: 'quietHoursEnd', update: 'quiet_hours_end' },
+  { raw: ['max_sessions', 'maxSessions'], config: 'maxSessions', update: 'max_sessions' },
+  { raw: ['watch_sessions', 'watchSessions'], config: 'watchSessions', update: 'watch_sessions' },
+  { raw: ['ignore_sessions', 'ignoreSessions'], config: 'ignoreSessions', update: 'ignore_sessions' },
+  { raw: ['self_aliases', 'selfAliases'], config: 'selfAliases', update: 'selfAliases' },
+  { raw: ['mention_only_sessions', 'mentionOnlySessions'], config: 'mentionOnlySessions', update: 'mentionOnlySessions' },
+  { raw: ['notifications_enabled', 'notificationsEnabled'], config: 'notificationsEnabled', update: 'notifications_enabled' },
+  { raw: ['extract_strictness', 'extractStrictness'], config: 'extractStrictness', update: 'extract_strictness' },
+  { raw: ['noise_keywords', 'noiseKeywords'], config: 'noiseKeywords', update: 'noise_keywords' },
+  { raw: ['api_key_set', 'apiKeySet'], config: 'apiKeySet' },
+  { raw: ['api_key_masked', 'apiKeyMasked'], config: 'apiKeyMasked' },
+  { raw: ['vision_enabled', 'visionEnabled'], config: 'visionEnabled', update: 'vision_enabled' },
+  { raw: ['vision_model', 'visionModel'], config: 'visionModel', update: 'vision_model' },
+  { raw: ['vision_max_images_per_sync', 'visionMaxImagesPerSync'], config: 'visionMaxImagesPerSync', update: 'vision_max_images_per_sync' },
+  { raw: ['reminders_enabled', 'remindersEnabled'], config: 'remindersEnabled', update: 'reminders_enabled' },
+  { raw: ['reminders_list_name', 'remindersListName'], config: 'remindersListName', update: 'reminders_list_name' },
+  { raw: ['attachment_extract_enabled', 'attachmentExtractEnabled'], config: 'attachmentExtractEnabled', update: 'attachment_extract_enabled' },
+  { raw: ['self_role_profile', 'selfRoleProfile'], config: 'selfRoleProfile', update: 'selfRoleProfile' },
+  { raw: ['wechat_account', 'wechatAccount'], config: 'wechatAccount', update: 'wechat_account' },
+];
+
+function normalizeComparableList(value: unknown): string[] | null {
+  if (Array.isArray(value)) {
+    return value
+      .map((item) => (typeof item === 'string' ? item.trim() : String(item).trim()))
+      .filter((item) => item !== '');
+  }
+  if (typeof value === 'string') {
+    return value
+      .split(/[,，\n]/)
+      .map((item) => item.trim())
+      .filter((item) => item !== '');
+  }
+  return null;
+}
+
+function configFieldValuesAgree(actual: unknown, expected: unknown): boolean {
+  if (Array.isArray(expected)) {
+    const actualList = normalizeComparableList(actual);
+    const expectedList = normalizeComparableList(expected);
+    if (!actualList || !expectedList || actualList.length !== expectedList.length) return false;
+    return actualList.every((item, index) => item === expectedList[index]);
+  }
+  if (typeof expected === 'string') {
+    return typeof actual === 'string' && actual.trim() === expected.trim();
+  }
+  if (typeof expected === 'number') {
+    const actualNum = typeof actual === 'number' ? actual : Number(actual);
+    return Number.isFinite(actualNum) && actualNum === expected;
+  }
+  if (typeof expected === 'boolean') {
+    if (typeof actual === 'boolean') return actual === expected;
+    if (actual === 'true') return expected;
+    if (actual === 'false') return !expected;
+    return false;
+  }
+  return String(actual) === String(expected);
+}
+
+/** Compare every scalar/array field present in both a config payload and a pending save update. */
 function configPayloadAgreesWithUpdate(raw: Record<string, unknown>, update: ConfigUpdate): boolean {
   for (const [field, keys] of Object.entries(CONFIG_UPDATE_RAW_KEYS)) {
     const expected = (update as Record<string, unknown>)[field];
-    if (typeof expected !== 'string' && typeof expected !== 'number' && typeof expected !== 'boolean') {
-      continue;
-    }
+    if (expected === undefined) continue;
     for (const key of keys) {
       if (!(key in raw)) continue;
-      const actual = raw[key];
-      if (typeof actual !== typeof expected) continue;
-      if (typeof expected === 'string') {
-        if (String(actual).trim() !== expected.trim()) return false;
-      } else if (String(actual) !== String(expected)) {
-        return false;
-      }
+      if (!configFieldValuesAgree(raw[key], expected)) return false;
     }
   }
   return true;
+}
+
+/** Compare fields present in an authoritative raw config payload against a normalized snapshot. */
+function configPayloadAgreesWithConfig(raw: Record<string, unknown>, config: CoreConfig): boolean {
+  for (const field of CONFIG_SNAPSHOT_RAW_KEYS) {
+    let actual: unknown;
+    let found = false;
+    for (const key of field.raw) {
+      if (key in raw) {
+        actual = raw[key];
+        found = true;
+        break;
+      }
+    }
+    if (!found) continue;
+    if (field.config === 'wechatAccount') {
+      const actualAccount = typeof actual === 'string' ? actual.trim() : '';
+      const expectedAccount = (config.wechatAccount ?? '').trim();
+      if (actualAccount !== expectedAccount) return false;
+      continue;
+    }
+    if (!configFieldValuesAgree(actual, config[field.config])) return false;
+  }
+  return true;
+}
+
+function configSnapshotsAgree(a: CoreConfig, b: CoreConfig): boolean {
+  for (const field of CONFIG_SNAPSHOT_RAW_KEYS) {
+    if (field.config === 'wechatAccount') {
+      if ((a.wechatAccount ?? '').trim() !== (b.wechatAccount ?? '').trim()) return false;
+      continue;
+    }
+    if (!configFieldValuesAgree(a[field.config], b[field.config])) return false;
+  }
+  return true;
+}
+
+/**
+ * Advance the authoritative config version for every applied SSE/GET/PUT
+ * refresh. When the snapshot matches the in-flight save update/account, record
+ * it as that save's self-acknowledged version so its own response can still be
+ * applied safely without letting a late response overwrite newer config.
+ */
+function recordConfigAuthorityRefresh(options: {
+  pGen: number;
+  account: string;
+  value?: CoreConfig | null;
+  raw?: Record<string, unknown> | null;
+}): number {
+  configAuthorityVersion += 1;
+  const version = configAuthorityVersion;
+  const pending = pendingConfigSave;
+  if (!pending || pending.pGen !== options.pGen) return version;
+  if (pending.expectedAccount !== options.account.trim()) return version;
+  const agrees =
+    options.value !== undefined && options.value !== null
+      ? configPayloadAgreesWithUpdate(options.value as unknown as Record<string, unknown>, pending.update)
+      : options.raw
+        ? configPayloadAgreesWithUpdate(options.raw, pending.update)
+        : false;
+  if (agrees) {
+    pending.selfAuthorityVersion = version;
+    pending.selfSnapshot = options.value ?? null;
+    pending.selfRawEvent = options.value ? null : (options.raw ?? null);
+  }
+  return version;
 }
 
 /** Canonical account key currently used for all feedback caches and writes. */
@@ -1003,15 +1140,21 @@ export const useAppStore = create<AppStore>()((set, get) => {
         ) {
           return;
         }
-        const verifyId = options.verifyTaskId?.trim() ?? '';
-        if (verifyId && options.verifyOwner !== undefined) {
+        if (options.verifyOwner !== undefined) {
+          const verifyId = options.verifyTaskId?.trim() ?? '';
+          if (!verifyId) {
+            ownershipRejected = true;
+            return;
+          }
           const target = value.tasks.find((task) => task.id === verifyId);
-          if (target) {
-            const owner = (target.sourceAccount ?? '').trim();
-            if (options.verifyOwner.trim() === '' || owner !== options.verifyOwner.trim()) {
-              ownershipRejected = true;
-              return;
-            }
+          if (!target) {
+            ownershipRejected = true;
+            return;
+          }
+          const owner = (target.sourceAccount ?? '').trim();
+          if (options.verifyOwner.trim() === '' || owner !== options.verifyOwner.trim()) {
+            ownershipRejected = true;
+            return;
           }
         }
         applied = true;
@@ -1164,7 +1307,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     stopEventSubscription();
     clearUndoTimer();
     feedbackAccountGen += 1;
-    configGen += 1;
+    configAuthorityVersion += 1;
     configSaveSeq += 1;
     pendingConfigSave = null;
     tasksReloadAccountGen = -1;
@@ -1387,15 +1530,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
       }
       if (patch.config) {
         const valueAccount = (patch.config.wechatAccount ?? '').trim();
-        const activePending = pendingConfigSave !== null && pendingConfigSave.pGen === pGen;
-        const selfRefresh =
-          activePending &&
-          valueAccount === pendingConfigSave!.expectedAccount &&
-          configPayloadAgreesWithUpdate(
-            patch.config as unknown as Record<string, unknown>,
-            pendingConfigSave!.update,
-          );
-        if (!selfRefresh) configGen += 1;
+        recordConfigAuthorityRefresh({ pGen, account: valueAccount, value: patch.config });
         patch.feedbackAccountCleared = valueAccount === '';
       }
       set({ ...patch, loading: false });
@@ -1482,15 +1617,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           if (expectedAccount !== undefined && valueAccount !== expectedAccount) {
             return;
           }
-          const activePending = pendingConfigSave !== null && pendingConfigSave.pGen === pGen;
-          const selfRefresh =
-            activePending &&
-            valueAccount === pendingConfigSave!.expectedAccount &&
-            configPayloadAgreesWithUpdate(
-              value as unknown as Record<string, unknown>,
-              pendingConfigSave!.update,
-            );
-          if (!selfRefresh) configGen += 1;
+          recordConfigAuthorityRefresh({ pGen, account: valueAccount, value });
           set({ config: value, feedbackAccountCleared: valueAccount === '' });
           const accountChanged = syncFeedbackAccount();
           if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
@@ -1653,7 +1780,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
                 eventAccount === activePending.expectedAccount &&
                 configPayloadAgreesWithUpdate(raw, activePending.update);
               bumpResourceVersion('config');
-              if (!selfConfigEvent) configGen += 1;
+              const authorityVersion = recordConfigAuthorityRefresh({
+                pGen: providerGen,
+                account: eventAccount,
+                raw,
+              });
               const currentConfig = get().config;
               if (currentConfig) {
                 const currentAccount = (currentConfig.wechatAccount ?? '').trim();
@@ -1669,6 +1800,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
               const accountChanged = syncFeedbackAccount(eventAccount);
               if (selfConfigEvent && activePending) {
                 activePending.selfAccountGen = feedbackAccountGen;
+                activePending.selfAuthorityVersion = authorityVersion;
+                activePending.selfRawEvent = raw;
+                activePending.selfSnapshot = null;
               }
               if (accountChanged && eventAccount && supportsFeedbackForState(get())) {
                 void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
@@ -2686,16 +2820,22 @@ export const useAppStore = create<AppStore>()((set, get) => {
             // generation AND verify the target task's owning account before
             // writing tasks/doneTotal. A same-generation different-owner
             // target must never be merged and must fail the undo.
-            const targetTaskId = (result.taskId || entry.taskId || '').trim();
+            // Always verify the original target task, never a response-supplied
+            // taskId that could bypass ownership evidence for entry.taskId.
+            const targetTaskId = entry.taskId.trim();
+            if (!targetTaskId || !account) {
+              set({ undoing: false });
+              return false;
+            }
             const refreshed = await refreshTasksInternal({
               verifyTaskId: targetTaskId,
               verifyOwner: account,
             });
-            if (refreshed.ownershipRejected) {
+            if (isStale()) return staleReturn();
+            if (!refreshed.ok || refreshed.ownershipRejected) {
               set({ undoing: false });
               return false;
             }
-            if (isStale()) return staleReturn();
           }
           if (isStale()) return staleReturn();
           const keepFeedback = options.keepFeedback === true;
@@ -3017,14 +3157,22 @@ export const useAppStore = create<AppStore>()((set, get) => {
 
     async saveConfig(update): Promise<CoreConfig | null> {
       const pGen = providerGen;
-      const startConfigGen = configGen;
       const aGen = feedbackAccountGen;
       const expectedAccount =
         update.wechat_account !== undefined
           ? update.wechat_account.trim()
           : currentFeedbackAccount();
       const saveSeq = ++configSaveSeq;
-      pendingConfigSave = { pGen, expectedAccount, update, selfAccountGen: null };
+      pendingConfigSave = {
+        pGen,
+        expectedAccount,
+        update,
+        selfAccountGen: null,
+        startAuthorityVersion: configAuthorityVersion,
+        selfAuthorityVersion: null,
+        selfSnapshot: null,
+        selfRawEvent: null,
+      };
       set({ savingConfig: true });
       try {
         const saved = await getActiveProvider().client.updateConfig(update);
@@ -3032,9 +3180,6 @@ export const useAppStore = create<AppStore>()((set, get) => {
         const savedAccount = (saved.wechatAccount ?? '').trim();
         const stateNow = get();
         const currentAccountNow = resolveFeedbackAccount(stateNow).trim();
-        const accountStateCompatible =
-          currentAccountNow === savedAccount &&
-          stateNow.feedbackAccountCleared === (savedAccount === '');
         const pending =
           configSaveSeq === saveSeq && pendingConfigSave?.pGen === pGen
             ? pendingConfigSave
@@ -3043,11 +3188,39 @@ export const useAppStore = create<AppStore>()((set, get) => {
           pending !== null &&
           pending.selfAccountGen !== null &&
           feedbackAccountGen === pending.selfAccountGen;
+        const accountGenUnchanged = feedbackAccountGen === aGen;
+        const accountStateCompatible =
+          currentAccountNow === savedAccount &&
+          stateNow.feedbackAccountCleared === (savedAccount === '');
+        // A proactive account switch/clear may resolve before its config.changed
+        // SSE event; as long as no concurrent account generation changed, apply
+        // it to the expected target. Otherwise only an acknowledged own event
+        // may have advanced the account generation.
+        const accountSafe =
+          pending !== null &&
+          savedAccount === pending.expectedAccount &&
+          (accountGenUnchanged || (selfAccountGenAcknowledged && accountStateCompatible));
+        let authoritySafe =
+          pending !== null && configAuthorityVersion === pending.startAuthorityVersion;
+        if (
+          pending !== null &&
+          !authoritySafe &&
+          pending.selfAuthorityVersion === configAuthorityVersion
+        ) {
+          let agreesLatest = true;
+          if (pending.selfSnapshot !== null) {
+            agreesLatest = configSnapshotsAgree(saved, pending.selfSnapshot);
+          }
+          if (agreesLatest && pending.selfRawEvent !== null) {
+            agreesLatest = configPayloadAgreesWithConfig(pending.selfRawEvent, saved);
+          }
+          authoritySafe = agreesLatest;
+        }
         const stale =
           configSaveSeq !== saveSeq ||
-          startConfigGen !== configGen ||
-          !accountStateCompatible ||
-          (aGen !== feedbackAccountGen && !selfAccountGenAcknowledged);
+          pending === null ||
+          !accountSafe ||
+          !authoritySafe;
         if (stale) {
           if (configSaveSeq === saveSeq) {
             pendingConfigSave = null;
@@ -3056,7 +3229,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
           return null;
         }
         pendingConfigSave = null;
-        configGen += 1;
+        configAuthorityVersion += 1;
         bumpResourceVersion('config');
         set({
           config: saved,
@@ -3378,7 +3551,7 @@ export function resetAppStore(): void {
   feedbackDetailGen = 0;
   feedbackAccountGen = 0;
   feedbackAccountKeyModule = '';
-  configGen = 0;
+  configAuthorityVersion = 0;
   configSaveSeq = 0;
   pendingConfigSave = null;
   tasksReloadAccountGen = -1;

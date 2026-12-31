@@ -547,6 +547,7 @@ describe('v2.0 final review: reconnect detail 404 and manager locks', () => {
 describe('v2.0 final review: keep_feedback replay, timers and protocol errors', () => {
   it('keep_feedback replay never falsely invalidates the open feedback detail', async () => {
     const client = await bootstrapStore();
+    const taskSnapshot = useAppStore.getState().tasks.find((item) => item.id === 'tsk_mock_001')!;
     const feedbackId = await dismissDirect('tsk_mock_001', '保留反馈撤销', 'req-final-keep-feedback');
     const entry = useAppStore.getState().undoEntry;
     if (entry?.kind !== 'dismiss') throw new Error('expected dismiss undo');
@@ -575,6 +576,11 @@ describe('v2.0 final review: keep_feedback replay, timers and protocol errors', 
       serverNow: 1300,
     };
     undoSpy.mockResolvedValueOnce(replay);
+    vi.spyOn(client, 'listTasks').mockResolvedValueOnce({
+      tasks: [taskSnapshot, ...useAppStore.getState().tasks],
+      stats: {} as never,
+      doneTotal: useAppStore.getState().doneTotal ?? 0,
+    });
     let result = false;
     await act(async () => {
       result = await useAppStore.getState().undoLast({ keepFeedback: true });
