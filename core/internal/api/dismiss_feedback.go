@@ -378,11 +378,11 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	req.ExpectedContextDigest = strings.TrimSpace(req.ExpectedContextDigest)
 	req.NoiseKeyword = strings.TrimSpace(req.NoiseKeyword)
 	if req.RequestID == "" {
-		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "request_id must not be empty")
+		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "请求参数不合法")
 		return
 	}
 	if req.ExpectedTaskRevision == "" {
-		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "expected_task_revision must not be empty")
+		writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "请求参数不合法")
 		return
 	}
 	cleanReason, ok := cleanFeedbackReason(req.Reason)
@@ -393,15 +393,15 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	switch req.ContextMode {
 	case "fresh", "preview_matched", "reason_only":
 	default:
-		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "invalid context_mode")
+		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "请求参数不合法")
 		return
 	}
 	if req.IncludeLegacyContext && req.ContextMode != "preview_matched" {
-		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "include_legacy_context requires preview_matched")
+		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "关联聊天上下文参数不合法")
 		return
 	}
 	if req.ContextMode == "preview_matched" && req.ExpectedContextDigest == "" {
-		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "preview_matched requires expected_context_digest")
+		writeCoded(w, http.StatusBadRequest, "INVALID_CONTEXT_MODE", "关联聊天上下文已失效，请重新确认")
 		return
 	}
 	currentAccount := s.currentFeedbackAccount(r.Context())
@@ -426,7 +426,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	if existing, err := s.opts.Store.GetDismissOperationByRequestID(r.Context(), req.RequestID); err == nil {
 		if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 			s.accountMu.RUnlock()
-			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
+			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "请求冲突，请刷新后重试")
 			return
 		}
 		// Sample server_now only after acquiring the lock.
@@ -449,7 +449,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	hasConfigRequest := req.MuteChat || req.NoiseKeyword != ""
 	if found, ok := s.opts.Config.Current().FindAppliedDismissConfigOp(req.RequestID, precheckNow); ok {
 		if found.SourceAccount != currentAccount || found.RequestFingerprint != fingerprint {
-			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
+			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "请求冲突，请刷新后重试")
 			return
 		}
 		appliedOp = found
@@ -458,7 +458,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	if !configAlreadyApplied {
 		if req.NoiseKeyword != "" {
 			if utf8.RuneCountInString(req.NoiseKeyword) > 64 {
-				writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "noise_keyword must be at most 64 characters")
+				writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "降噪关键词最多 64 个字")
 				return
 			}
 			cur := s.opts.Config.Current()
@@ -470,7 +470,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 				}
 			}
 			if !exists && len(cur.NoiseKeywords) >= 100 {
-				writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "noise_keywords must contain at most 100 entries")
+				writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", "降噪关键词已达上限，请先清理部分关键词")
 				return
 			}
 		}
@@ -684,7 +684,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			case errors.Is(uerr, config.ErrDismissConfigOpsBusy):
 				writeCoded(w, http.StatusServiceUnavailable, "CONFIG_OPS_BUSY", "config journal is busy; retry later")
 			case errors.Is(uerr, config.ErrDismissConfigOpConflict):
-				writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
+				writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "请求冲突，请刷新后重试")
 			case errors.Is(uerr, config.ErrInvalidConfig):
 				writeCoded(w, http.StatusBadRequest, "BAD_REQUEST", uerr.Error())
 			default:
@@ -782,7 +782,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		if err := store.InsertDismissOperationTx(r.Context(), tx, op); err != nil {
 			if errors.Is(err, store.ErrRequestConflict) {
-				return codedErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id conflict")
+				return codedErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "请求冲突，请刷新后重试")
 			}
 			return codedErr(http.StatusInternalServerError, "INTERNAL_ERROR", "failed to save dismiss operation")
 		}
@@ -805,7 +805,7 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			// (including non-coded transaction or commit errors and repeated
 			// retries of an already-applied request) uses one contract and
 			// re-broadcasts config.changed so all windows resync.
-			msg := "config applied but dismiss failed; retry with the same request_id"
+			msg := "设置已保存，但标记失败，请重试"
 			extra := map[string]any{
 				"muted_chat":     mutedChatResult,
 				"added_keyword":  addedKeywordResult,
@@ -1383,7 +1383,7 @@ func (s *Server) handleDismissFeedbackRecapture(w http.ResponseWriter, r *http.R
 		return
 	}
 	if req.ExpectedContextDigest == "" {
-		writeCoded(w, http.StatusBadRequest, "EXPECTED_CONTEXT_DIGEST_REQUIRED", "expected_context_digest is required")
+		writeCoded(w, http.StatusBadRequest, "EXPECTED_CONTEXT_DIGEST_REQUIRED", "关联聊天上下文已失效，请重新确认")
 		return
 	}
 	s.accountMu.RLock()

@@ -115,7 +115,7 @@ func (s *Service) SelfAliases(ctx context.Context, wxid, talkerID string) []stri
 	if s == nil {
 		return nil
 	}
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil || r == nil {
 		return nil
 	}

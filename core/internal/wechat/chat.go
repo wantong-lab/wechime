@@ -235,7 +235,7 @@ func (r *Reader) ListContacts(ctx context.Context, q ContactsQuery) ([]ContactIn
 
 // ListContacts is the account-resolving Service wrapper for contact queries.
 func (s *Service) ListContacts(ctx context.Context, wxid string, q ContactsQuery) ([]ContactInfo, error) {
-	r, _, err := s.ReaderFor(wxid)
+	r, _, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -770,7 +770,7 @@ func (r *Reader) GetChatHistory(ctx context.Context, talkerID string, opts ChatH
 
 // SearchChat is the account-resolving Service wrapper for chat search.
 func (s *Service) SearchChat(ctx context.Context, wxid string, q ChatSearchQuery) (*ChatSearchResult, error) {
-	r, acc, err := s.ReaderFor(wxid)
+	r, acc, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -790,7 +790,7 @@ func (s *Service) SearchMessages(ctx context.Context, wxid string, q ChatSearchQ
 // GetChatHistory resolves the talker token (wxid or display name), reads the
 // requested history window and annotates local image availability.
 func (s *Service) GetChatHistory(ctx context.Context, wxid, talkerToken string, opts ChatHistoryOptions) (*ChatHistoryResult, error) {
-	r, acc, err := s.ReaderFor(wxid)
+	r, acc, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}

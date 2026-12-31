@@ -10,6 +10,7 @@ import (
 	"os"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1379,13 +1380,18 @@ func sessionMatchesAny(patterns []string, s wechat.Session) bool {
 		if p == "" {
 			continue
 		}
+		// Stable chat/account IDs match ONLY the real session Username (ID),
+		// exactly and case-insensitively. Never match display names or
+		// substrings for stable IDs so a same-name different-ID group is not
+		// muted by mistake.
+		if isStableSessionIDPattern(p) {
+			if p == talker {
+				return true
+			}
+			continue
+		}
 		if p == talker || (name != "" && p == name) {
 			return true
-		}
-		// Exact chat/account IDs must never substring-match other groups that
-		// share a suffix (e.g. ignoring one @chatroom muting all chatrooms).
-		if isStableSessionIDPattern(p) {
-			continue
 		}
 		if strings.Contains(talker, p) || (name != "" && strings.Contains(name, p)) {
 			return true
@@ -2815,7 +2821,7 @@ func deadlineEvidenceExcerpt(s string, maxRunes int) string {
 			})
 		}
 	}
-	for _, re := range []*regexp.Regexp{isoDateRe, cnDateRe, mdDateRe, relativeTomorrow, relativeTodayRe, weekdayRe} {
+	for _, re := range []*regexp.Regexp{isoDateRe, cnDateRe, mdDateRe, relativeTomorrow, relativeTodayRe, relativeDayAfterTomorrow, weekdayRe} {
 		collect(&dateSpans, re)
 	}
 	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
@@ -2887,13 +2893,181 @@ func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry
 		if text == "" || !hasTimeEvidence(text) {
 			continue
 		}
-		cleaned := strings.Join(strings.Fields(scrubTaskOutputText(text)), " ")
+		cleaned := redact.ScrubChatText(text)
 		if cleaned == "" {
 			continue
 		}
-		return deadlineEvidenceExcerpt(cleaned, maxRunes), toLocal(m.Time)
+		phrase := canonicalDeadlinePhrase(cleaned)
+		if phrase == "" {
+			continue
+		}
+		return deadlineEvidenceExcerpt(phrase, maxRunes), toLocal(m.Time)
 	}
 	return "", time.Time{}
+}
+
+// canonicalDeadlinePhrase extracts only the matched canonical date/time
+// expression from already-scrubbed text (for example "2026-12-31 15:00",
+// "明天", "后天" or "本周五 18:00"). Keeping just the clean date/time phrase
+// ensures nearby credential-like tokens can never be dragged into
+// task.deadline even if a new obfuscation variant appears.
+func canonicalDeadlinePhrase(cleaned string) string {
+	s := strings.TrimSpace(cleaned)
+	if s == "" {
+		return ""
+	}
+	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	if span, ok := firstDeadlineDateSpan(s, ref); ok {
+		end := span.end
+		if ts, okTime := deadlineTimeSpanAfter(s, span.end); okTime {
+			end = ts.end
+		}
+		return strings.TrimSpace(s[span.start:end])
+	}
+	if span, ok := firstDeadlineTimeSpan(s); ok {
+		return strings.TrimSpace(s[span.start:span.end])
+	}
+	return ""
+}
+
+type deadlinePhraseSpan struct{ start, end int }
+
+// firstDeadlineDateSpan mirrors the date selection order and validation of
+// extractDateFromText without taking the trailing raw snippet tail.
+func firstDeadlineDateSpan(text string, today time.Time) (deadlinePhraseSpan, bool) {
+	loc := today.Location()
+	for _, m := range isoDateRe.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if start > 0 && isDigitByte(text[start-1]) {
+			continue
+		}
+		if isNonDeadlineContext(text, start, end) {
+			continue
+		}
+		y, _ := strconv.Atoi(matchGroup(text, m, 1))
+		mo, _ := strconv.Atoi(matchGroup(text, m, 2))
+		da, _ := strconv.Atoi(matchGroup(text, m, 3))
+		if _, ok := dateAt(y, time.Month(mo), da, loc); !ok {
+			continue
+		}
+		return deadlinePhraseSpan{start: start, end: end}, true
+	}
+	for _, m := range cnDateRe.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if start > 0 && isDigitByte(text[start-1]) {
+			continue
+		}
+		if isNonDeadlineContext(text, start, end) {
+			continue
+		}
+		mo, _ := strconv.Atoi(matchGroup(text, m, 1))
+		da, _ := strconv.Atoi(matchGroup(text, m, 2))
+		if mo < 1 || mo > 12 || da < 1 || da > 31 {
+			continue
+		}
+		if _, ok := inferYear(mo, da, today); !ok {
+			continue
+		}
+		return deadlinePhraseSpan{start: start, end: end}, true
+	}
+	for _, m := range mdDateRe.FindAllStringSubmatchIndex(text, -1) {
+		start, end := m[0], m[1]
+		if start > 0 {
+			prev := text[start-1]
+			if isDigitByte(prev) || prev == '-' || prev == '/' {
+				continue
+			}
+		}
+		if end < len(text) && (isDigitByte(text[end]) || text[end] == '-' || text[end] == '/') {
+			continue
+		}
+		after := text[end:]
+		if len(after) > 8 {
+			after = after[:8]
+		}
+		if nonDateUnitAfterRe.MatchString(after) {
+			continue
+		}
+		if isNonDeadlineContext(text, start, end) {
+			continue
+		}
+		mo, _ := strconv.Atoi(matchGroup(text, m, 1))
+		da, _ := strconv.Atoi(matchGroup(text, m, 2))
+		if mo < 1 || mo > 12 || da < 1 || da > 31 {
+			continue
+		}
+		if _, ok := inferYear(mo, da, today); !ok {
+			continue
+		}
+		return deadlinePhraseSpan{start: start, end: end}, true
+	}
+	for _, re := range []*regexp.Regexp{relativeTodayRe, relativeTomorrow, relativeDayAfterTomorrow} {
+		if loc := re.FindStringIndex(text); loc != nil {
+			return deadlinePhraseSpan{start: loc[0], end: loc[1]}, true
+		}
+	}
+	if loc := weekdayRe.FindStringIndex(text); loc != nil {
+		return deadlinePhraseSpan{start: loc[0], end: loc[1]}, true
+	}
+	return deadlinePhraseSpan{}, false
+}
+
+func deadlineTimeGapOnly(gap string) bool {
+	for _, r := range gap {
+		switch r {
+		case ' ', '\t', '，', ',', '、':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// deadlineTimeSpanAfter finds a clock time expression that immediately follows
+// the matched date (allowing only whitespace or light punctuation between).
+func deadlineTimeSpanAfter(text string, from int) (deadlinePhraseSpan, bool) {
+	if from < 0 || from >= len(text) {
+		return deadlinePhraseSpan{}, false
+	}
+	limit := from + 32
+	if limit > len(text) {
+		limit = len(text)
+	}
+	tail := text[from:limit]
+	bestStart, bestEnd := -1, -1
+	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
+		loc := re.FindStringSubmatchIndex(tail)
+		if loc == nil {
+			continue
+		}
+		if !deadlineTimeGapOnly(tail[:loc[0]]) {
+			continue
+		}
+		if bestStart < 0 || loc[0] < bestStart || (loc[0] == bestStart && loc[1] > bestEnd) {
+			bestStart, bestEnd = loc[0], loc[1]
+		}
+	}
+	if bestStart < 0 {
+		return deadlinePhraseSpan{}, false
+	}
+	return deadlinePhraseSpan{start: from + bestStart, end: from + bestEnd}, true
+}
+
+func firstDeadlineTimeSpan(text string) (deadlinePhraseSpan, bool) {
+	bestStart, bestEnd := -1, -1
+	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
+		loc := re.FindStringIndex(text)
+		if loc == nil {
+			continue
+		}
+		if bestStart < 0 || loc[0] < bestStart || (loc[0] == bestStart && loc[1] > bestEnd) {
+			bestStart, bestEnd = loc[0], loc[1]
+		}
+	}
+	if bestStart < 0 {
+		return deadlinePhraseSpan{}, false
+	}
+	return deadlinePhraseSpan{start: bestStart, end: bestEnd}, true
 }
 
 // deadlineCalendarReference chooses the calendar reference for relative

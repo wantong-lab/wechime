@@ -32,3 +32,22 @@ func TestV20FinalCredentialCharsetGroupedCodesAndBearerTab(t *testing.T) {
 		t.Fatalf("ordinary prose mutated: %q", prose)
 	}
 }
+
+func TestV20Final2GroupedCodesAllDigitsScrubbed(t *testing.T) {
+	raw := "验证码：1 2 3 4 5 6。校验码 1 2 3 4 5 6 7 8。" +
+		"动态码：12 - 34 - 56 - 78。临时密码：Ab~12?3。"
+	got := ScrubChatText(raw)
+	for _, leak := range []string{
+		"1 2 3 4", "5 6", "7 8", "12 - 34", "56", "78", "Ab~12?3",
+	} {
+		if strings.Contains(got, leak) {
+			t.Fatalf("ScrubChatText leaked grouped code fragment %q in %q", leak, got)
+		}
+	}
+	if strings.ContainsAny(got, "0123456789") {
+		t.Fatalf("grouped codes left trailing digits in %q", got)
+	}
+	if n := strings.Count(got, ChatCredentialPlaceholder); n != 4 {
+		t.Fatalf("credential placeholder count = %d in %q, want 4", n, got)
+	}
+}

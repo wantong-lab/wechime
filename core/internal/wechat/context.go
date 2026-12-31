@@ -892,7 +892,7 @@ func (r *Reader) contextMessageFrom(ctx context.Context, talkerID string, isChat
 // resolved account's decrypted read-only databases and annotates image
 // availability for image messages.
 func (s *Service) GetContextAround(ctx context.Context, wxid, talkerID string, sourceSeq, sourceTime int64, before, after int) (*ContextResult, error) {
-	r, acc, err := s.ReaderFor(wxid)
+	r, acc, err := s.ReaderForContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}

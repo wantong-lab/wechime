@@ -220,6 +220,10 @@ func (s *Service) Accounts() ([]Account, error) {
 
 // AccountsContext discovers accounts under the configured root with ctx.
 func (s *Service) AccountsContext(ctx context.Context) ([]Account, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s == nil {
 		return []Account{}, nil
 	}
@@ -232,7 +236,12 @@ func (s *Service) ResolveAccount(wxid string) (*Account, error) {
 }
 
 // ResolveAccountContext resolves an account while honoring ctx cancellation.
+// An already-cancelled ctx always returns ctx.Err() rather than ErrNoAccounts.
 func (s *Service) ResolveAccountContext(ctx context.Context, wxid string) (*Account, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if s == nil {
 		return nil, ErrNoAccounts
 	}
@@ -271,6 +280,10 @@ func (s *Service) ReaderFor(wxid string) (*Reader, *Account, error) {
 
 // ReaderForContext is ReaderFor with cancellation-aware account resolution.
 func (s *Service) ReaderForContext(ctx context.Context, wxid string) (*Reader, *Account, error) {
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	acc, err := s.ResolveAccountContext(ctx, wxid)
 	if err != nil {
 		return nil, nil, err

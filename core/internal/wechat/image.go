@@ -1100,7 +1100,7 @@ func (s *Service) AutoDeriveV2ImageKey(ctx context.Context, wxid string) (*Offli
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	acc, err := s.ResolveAccount(wxid)
+	acc, err := s.ResolveAccountContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}
@@ -1159,7 +1159,7 @@ func (s *Service) ReadDecryptedImage(ctx context.Context, wxid, imageID, talkerI
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	acc, err := s.ResolveAccount(wxid)
+	acc, err := s.ResolveAccountContext(ctx, wxid)
 	if err != nil {
 		return nil, err
 	}

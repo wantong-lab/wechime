@@ -403,7 +403,7 @@ func (s *Server) handleDismissTask(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if !found && len(cur.NoiseKeywords) >= 100 {
-			writeError(w, http.StatusBadRequest, "noise_keywords must contain at most 100 entries")
+			writeError(w, http.StatusBadRequest, "降噪关键词已达上限，请先清理部分关键词")
 			return
 		}
 	}
@@ -537,7 +537,7 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 	}
 	requestID := strings.TrimSpace(req.RequestID)
 	if len(requestID) > 256 {
-		writeError(w, http.StatusBadRequest, "request_id is too long")
+		writeError(w, http.StatusBadRequest, "请求参数不合法")
 		return
 	}
 	now := s.opts.Now()
@@ -560,7 +560,7 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 			}
 			// The request_id was already consumed to create a task that has
 			// since been deleted. Never create a second task under a new ID.
-			writeCoded(w, http.StatusConflict, "RESTORE_REQUEST_CONSUMED", "restore request_id was already consumed and the restored task no longer exists")
+			writeCoded(w, http.StatusConflict, "RESTORE_REQUEST_CONSUMED", "请求冲突，请刷新后重试")
 			return
 		}
 	}
@@ -585,11 +585,11 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		seq = req.SourceSeq
 	}
 	if req.CreatedAt < 0 || req.CompletedAt < 0 {
-		writeError(w, http.StatusBadRequest, "created_at/completed_at must not be negative")
+		writeError(w, http.StatusBadRequest, "请求参数不合法")
 		return
 	}
 	if req.OriginSourceSeq < 0 || req.OriginSourceTime < 0 {
-		writeError(w, http.StatusBadRequest, "origin_source_seq/origin_source_time must not be negative")
+		writeError(w, http.StatusBadRequest, "请求参数不合法")
 		return
 	}
 	createdAt := now.Unix()

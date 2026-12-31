@@ -52,7 +52,11 @@ func maskKeyPreview(key string) string {
 // Status reports discovered accounts, key presence (masked only) and
 // decrypted copy readiness. When wxid is empty, the primary account is selected.
 func (s *Service) Status(ctx context.Context, wxid string) (*StatusReport, error) {
-	accounts, err := s.Accounts()
+	ctx = normalizeContext(ctx)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	accounts, err := s.AccountsContext(ctx)
 	if err != nil {
 		return nil, err
 	}

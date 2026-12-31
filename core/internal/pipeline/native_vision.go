@@ -230,15 +230,11 @@ func (g nativeImageGate) allowUpdateAnchor(meta DigestLineMeta) bool {
 	}
 }
 
-// scrubTaskOutputText scrubs secret tokens and labelled credential/temp-code
-// values BEFORE any caller truncation, replacing them with the fixed
-// placeholder phrase.
+// scrubTaskOutputText scrubs secret tokens, labelled credential/temp-code
+// values, phones/emails/wxids and forged markers through the shared
+// redact.ScrubChatText sanitizer BEFORE any caller truncation. Keeping one
+// shared rule set prevents rule drift between persisted task output and
+// dismiss feedback/context scrubbing.
 func scrubTaskOutputText(raw string) string {
-	s := strings.TrimSpace(raw)
-	if s == "" {
-		return ""
-	}
-	s = imageSummaryCredentialRe.ReplaceAllString(s, imageSummaryCredentialPhrase)
-	s = redact.Scrub(s)
-	return s
+	return redact.ScrubChatText(raw)
 }

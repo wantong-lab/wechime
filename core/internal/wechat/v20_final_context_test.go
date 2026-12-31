@@ -184,3 +184,52 @@ func TestV20FinalContextCancellationDiscoveryAndReaders(t *testing.T) {
 		t.Fatalf("GetStrictDismissContext canceled = %+v err=%v", res, err)
 	}
 }
+
+func TestV20Final2ServiceMethodsHonorContextCancellation(t *testing.T) {
+	const base = int64(1799900000)
+	acc := buildAccount(t, testutil.SyntheticAccountOptions{
+		Contacts: []testutil.Contact{{Username: testGroup, Remark: "项目群"}},
+		Messages: []testutil.MessageRow{
+			{Talker: testGroup, Seq: 1, Time: base, Type: 1, Content: "张三:\n明天提交报告"},
+		},
+		Shard: 4,
+	})
+	svc, _, _ := newTestService(t, acc, acc.Keys, nil)
+	ctx := context.Background()
+	if report, err := svc.DecryptAccount(ctx, acc.Wxid, DecryptOptions{}); err != nil || !report.OK {
+		t.Fatalf("decrypt: %+v %v", report, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := svc.ListContacts(cancelled, acc.Wxid, ContactsQuery{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Service.ListContacts canceled err=%v", err)
+	}
+	if _, err := svc.SearchChat(cancelled, acc.Wxid, ChatSearchQuery{Q: "报告"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Service.SearchChat canceled err=%v", err)
+	}
+	if _, err := svc.GetChatHistory(cancelled, acc.Wxid, testGroup, ChatHistoryOptions{HasAnchor: true, AnchorSeq: 1}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Service.GetChatHistory canceled err=%v", err)
+	}
+	if _, err := svc.GetContextAround(cancelled, acc.Wxid, testGroup, 1, base, 1, 1); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Service.GetContextAround canceled err=%v", err)
+	}
+	if aliases := svc.SelfAliases(cancelled, acc.Wxid, testGroup); len(aliases) != 0 {
+		t.Fatalf("Service.SelfAliases canceled = %v", aliases)
+	}
+	if _, err := svc.Status(cancelled, acc.Wxid); !errors.Is(err, context.Canceled) {
+		t.Fatalf("Service.Status canceled err=%v", err)
+	}
+
+	// A cancelled ctx must return ctx.Err() instead of ErrNoAccounts when no
+	// account directory exists at all.
+	missing := &Service{wechatRoot: filepath.Join(t.TempDir(), "missing-root")}
+	if _, err := missing.ResolveAccountContext(cancelled, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("missing-root ResolveAccountContext canceled err=%v, want context.Canceled", err)
+	}
+	if _, _, err := missing.ReaderForContext(cancelled, ""); !errors.Is(err, context.Canceled) {
+		t.Fatalf("missing-root ReaderForContext canceled err=%v, want context.Canceled", err)
+	}
+	if _, err := missing.ResolveAccountContext(ctx, ""); !errors.Is(err, ErrNoAccounts) {
+		t.Fatalf("missing-root active ctx err=%v, want ErrNoAccounts", err)
+	}
+}

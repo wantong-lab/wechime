@@ -69,9 +69,10 @@ var (
 	singleTimeRe = regexp.MustCompile(`(上午|早上|中午|下午|晚上|今晚|明晚|晚间)?\s*(\d{1,2})\s*[:：]\s*(\d{2})`)
 	cnClockRe    = regexp.MustCompile(`(上午|早上|中午|下午|晚上|今晚|明晚|晚间)?\s*([一二三四五六七八九十两\d]{1,3})\s*点(半|([一二三四五六七八九十\d]{1,2})分?)?`)
 
-	relativeTodayRe  = regexp.MustCompile(`(今天|今晚|今日|今早|今下午|当天)`)
-	relativeTomorrow = regexp.MustCompile(`(明天|明晚|明日|明早)`)
-	weekdayRe        = regexp.MustCompile(`(本|这|下)?(?:周|星期)([一二三四五六日天末])`)
+	relativeTodayRe          = regexp.MustCompile(`(今天|今晚|今日|今早|今下午|当天)`)
+	relativeTomorrow         = regexp.MustCompile(`(明天|明晚|明日|明早)`)
+	relativeDayAfterTomorrow = regexp.MustCompile(`(大后天|后天)`)
+	weekdayRe                = regexp.MustCompile(`(本|这|下)?(?:周|星期)([一二三四五六日天末])`)
 )
 
 func dateOnly(t time.Time) time.Time {

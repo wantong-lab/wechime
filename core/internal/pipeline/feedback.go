@@ -121,8 +121,11 @@ func stripStandaloneDigits(s string) string {
 func cleanTokens(s string) string {
 	// Strip standalone anonymous role placeholders before punctuation/space
 	// normalization joins adjacent tokens, and drop standalone pure digit
-	// strings while preserving identifiers such as PRJ-777 / A1.
-	pre := feedbackRawRolePlaceholderRe.ReplaceAllString(s, " ")
+	// strings while preserving identifiers such as PRJ-777 / A1. The shared
+	// credential placeholder is semantic noise for similarity scoring and must
+	// not dilute a legitimate match for a message carrying a temp password.
+	pre := strings.ReplaceAll(s, redact.ChatCredentialPlaceholder, " ")
+	pre = feedbackRawRolePlaceholderRe.ReplaceAllString(pre, " ")
 	pre = stripStandaloneDigits(pre)
 	t := NormalizeTitle(pre)
 	if t == "" {
@@ -217,14 +220,14 @@ func renderedAuthoredPrefix(m wechat.Message, maxLineRunes int) (string, bool) {
 		if raw == "" || placeholderOnlyRe.MatchString(raw) {
 			return "", false
 		}
-		body = collapseDigestText(redact.Scrub(raw))
+		body = collapseDigestText(redact.ScrubChatText(raw))
 	case 49:
 		if m.Quote == nil {
 			// Non-quote appmsgs are links/files/cards; their display text and
 			// attachment names are not sender-authored plain text.
 			return "", false
 		}
-		body = collapseDigestText(redact.Scrub(wechat.QuoteReplyBody(m.Content, m.Quote)))
+		body = collapseDigestText(redact.ScrubChatText(wechat.QuoteReplyBody(m.Content, m.Quote)))
 		if body == "" || placeholderOnlyRe.MatchString(body) {
 			return "", false
 		}
@@ -794,6 +797,18 @@ var (
 // feedbackPrefixedCoreID extracts the unprefixed high-confidence core of a
 // prefixed historical/order identifier (e.g. ORD-20269988 -> 20269988) so a
 // model that strips the prefix cannot bypass history-only interception.
+func allASCIIDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func feedbackPrefixedCoreID(tok string) (string, bool) {
 	i := 0
 	for i < len(tok) && tok[i] >= 'a' && tok[i] <= 'z' {
@@ -802,8 +817,9 @@ func feedbackPrefixedCoreID(tok string) (string, bool) {
 	if i == 0 || i >= len(tok) {
 		return "", false
 	}
+	hasPrefixSeparator := tok[i] == '-' || tok[i] == '_' || tok[i] == '.'
 	rest := strings.TrimLeft(tok[i:], "-_.")
-	if rest == "" || rest == tok || len(rest) < 6 {
+	if rest == "" || rest == tok {
 		return "", false
 	}
 	hasDigit := false
@@ -819,6 +835,18 @@ func feedbackPrefixedCoreID(tok string) (string, bool) {
 		return "", false
 	}
 	if !hasDigit || feedbackISODateLikeRe.MatchString(rest) {
+		return "", false
+	}
+	if allASCIIDigits(rest) {
+		// Explicit prefixed order/tracking IDs (SO-12345, PO-12345) may carry
+		// a 5-digit numeric core. Bare 5-digit numbers without a prefix
+		// separator are never promoted into history-only identifiers.
+		if len(rest) < 5 || (len(rest) == 5 && !hasPrefixSeparator) {
+			return "", false
+		}
+		return rest, true
+	}
+	if len(rest) < 6 {
 		return "", false
 	}
 	return rest, true
