@@ -133,6 +133,9 @@ func BuildUserPrompt(req ExtractRequest) string {
 	if selfProfile := formatSelfRoleProfile(req.SelfRoleProfile); selfProfile != "" {
 		background += "\n用户背景资料（仅作任务背景参考，不得据此改变消息归属或臆造未出现事项）：" + selfProfile
 	}
+	if len(req.FeedbackExamples) > 0 {
+		background += "\n\n" + BuildFeedbackPromptBlock(req.FeedbackExamples)
+	}
 	return fmt.Sprintf(
 		"%s\n\n已有未完成待办（请勿重复输出）：\n%s\n\n已完成待办（严禁重开）：\n%s\n\n本会话已有未完成待办（可作为 updates 的 task_id，最多 %d 条，勿重复新建）：\n%s\n\n%s%s%s\n\n请只输出严格 JSON：{\"tasks\":[{\"title\":\"...\",\"detail\":\"...\",\"deadline\":\"...\",\"priority\":\"high|normal|low\",\"ownership\":\"self\",\"anchor\":1,\"support\":[2]}],\"updates\":[{\"task_id\":\"已有待办ID\",\"append_detail\":\"补充内容\",\"deadline\":\"\",\"priority\":\"\",\"anchor\":1}]%s}。没有真实事项时返回 {\"tasks\":[],\"updates\":[]%s}。",
 		background, open, done, profile.MaxSessionOpenTasks, sessionOpen, digestBlock, modeLine, nativeLine, nativeSchemaSuffix, nativeEmptySuffix,

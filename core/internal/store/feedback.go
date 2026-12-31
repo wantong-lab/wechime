@@ -853,3 +853,41 @@ func (s *Store) maintainDismissDataTx(ctx context.Context, tx *sql.Tx, now int64
 
 // Now is exposed for tests that need the store clock consistency.
 func (s *Store) Now() time.Time { return s.now() }
+
+// ListDismissFeedbackCandidates returns the deterministic same-account,
+// same-chat active feedback candidates used by retrieval. The query is bounded
+// to the most recently updated 30 rows in stable (updated_at DESC, id ASC)
+// order; scoring, ranking and dedup happen in the pipeline.
+func (s *Store) ListDismissFeedbackCandidates(ctx context.Context, account, talker string, now int64, limit int) ([]DismissFeedback, error) {
+	if err := s.ensureOpen(); err != nil {
+		return nil, err
+	}
+	account = strings.TrimSpace(account)
+	talker = strings.TrimSpace(talker)
+	if account == "" || talker == "" {
+		return nil, fmt.Errorf("%w: account and talker are required", ErrInvalidInput)
+	}
+	if limit <= 0 || limit > 30 {
+		limit = 30
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT `+dismissFeedbackColumns+` FROM dismiss_feedback
+		WHERE source_account = ? AND source_talker = ? AND scope = ? AND expires_at > ?
+		ORDER BY updated_at DESC, id ASC LIMIT ?`,
+		account, talker, FeedbackScopeSameChat, now, limit)
+	if err != nil {
+		return nil, fmt.Errorf("store: list dismiss feedback candidates: %w", err)
+	}
+	defer rows.Close()
+	out := []DismissFeedback{}
+	for rows.Next() {
+		item, serr := scanDismissFeedback(rows)
+		if serr != nil {
+			return nil, fmt.Errorf("store: scan dismiss feedback candidate: %w", serr)
+		}
+		out = append(out, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("store: iterate dismiss feedback candidates: %w", err)
+	}
+	return out, nil
+}

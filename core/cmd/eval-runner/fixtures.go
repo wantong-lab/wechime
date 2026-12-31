@@ -15,6 +15,8 @@ import (
 
 	_ "image/jpeg"
 	_ "image/png"
+
+	"wx-todo-studio/core/internal/llm"
 )
 
 type fixtureServer struct {
@@ -91,13 +93,15 @@ func (f *fixtureServer) URL() string {
 }
 
 type fixtureRequest struct {
-	Kind       string
-	UserText   string
-	SystemTxt  string
-	Markers    []fixtureMarker
-	ImageURLs  []string
-	Unpaired   int
-	PayloadLen int
+	Kind             string
+	UserText         string
+	SystemTxt        string
+	Markers          []fixtureMarker
+	ImageURLs        []string
+	Unpaired         int
+	PayloadLen       int
+	DigestLines      []int
+	DigestLinesValid bool
 }
 
 // fixtureMarker is one paired "[附图 img_k — 对应消息 #N]" text part followed
@@ -220,6 +224,7 @@ func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
 	} else {
 		parsed.Kind = "chat"
 	}
+	parsed.DigestLines, parsed.DigestLinesValid = extractDigestLineNumbers(parsed.UserText)
 
 	content, finishReason := f.reply(parsed)
 	if r.URL.Path == "/api/chat" {
@@ -254,14 +259,7 @@ func (f *fixtureServer) reply(req fixtureRequest) (string, string) {
 		if fx.Match != "" && !strings.Contains(req.UserText, fx.Match) {
 			continue
 		}
-		ok := true
-		for _, must := range fx.Require {
-			if !strings.Contains(req.UserText, must) {
-				ok = false
-				break
-			}
-		}
-		if !ok || !fixtureImageRequirementsMet(fx, req) {
+		if !fixtureRequirementsMet(fx, req) {
 			continue
 		}
 		f.matchCounts[i]++
@@ -300,6 +298,183 @@ func defaultFixtureContent(kind string) string {
 		return `{"summary":""}`
 	}
 	return `{"tasks":[],"updates":[]}`
+}
+
+var digestLineNumberRe = regexp.MustCompile(`(?m)^#(\d+) `)
+
+func extractDigestLineNumbers(user string) ([]int, bool) {
+	matches := digestLineNumberRe.FindAllStringSubmatch(user, -1)
+	nums := make([]int, 0, len(matches))
+	for _, m := range matches {
+		n, err := strconv.Atoi(m[1])
+		if err != nil {
+			return nums, false
+		}
+		nums = append(nums, n)
+	}
+	for i, n := range nums {
+		if n != i+1 {
+			return nums, false
+		}
+	}
+	return nums, true
+}
+
+type parsedFeedbackPrompt struct {
+	HeaderFound  bool
+	ParseErr     bool
+	Items        []map[string]any
+	RawJSON      string
+	GuardPresent bool
+}
+
+func parseFeedbackPrompt(req fixtureRequest) parsedFeedbackPrompt {
+	out := parsedFeedbackPrompt{GuardPresent: strings.Contains(req.SystemTxt, llm.FeedbackGuardPrompt)}
+	idx := strings.Index(req.UserText, llm.FeedbackPromptHeader)
+	if idx < 0 {
+		return out
+	}
+	out.HeaderFound = true
+	start := idx + len(llm.FeedbackPromptHeader)
+	rest := req.UserText[start:]
+	end := strings.Index(rest, "\n\n")
+	if end >= 0 {
+		rest = rest[:end]
+	}
+	out.RawJSON = strings.TrimSpace(rest)
+	if err := json.Unmarshal([]byte(out.RawJSON), &out.Items); err != nil {
+		out.ParseErr = true
+		out.Items = nil
+	}
+	return out
+}
+
+func hasFeedbackFixtureConstraints(fx CaseFixture) bool {
+	return fx.RequireFeedbackCount != nil ||
+		len(fx.RequireFeedbackTitles) > 0 || len(fx.ForbidFeedbackTitles) > 0 ||
+		len(fx.RequireFeedbackFields) > 0 ||
+		len(fx.RequireFeedbackContains) > 0 || len(fx.ForbidFeedbackContains) > 0
+}
+
+func hasStructuredFixtureConstraints(fx CaseFixture) bool {
+	return len(fx.RequireSystem) > 0 || len(fx.ForbidSystem) > 0 ||
+		len(fx.ForbidUser) > 0 || len(fx.Forbid) > 0 ||
+		len(fx.RequireDigestLines) > 0 || hasFeedbackFixtureConstraints(fx)
+}
+
+func fixtureRequiresMatch(fx CaseFixture) bool {
+	if fx.ExpectMatches != nil {
+		return *fx.ExpectMatches > 0
+	}
+	return hasFixtureImageConstraints(fx) || hasStructuredFixtureConstraints(fx)
+}
+
+func intSlicesEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func fixtureRequirementsMet(fx CaseFixture, req fixtureRequest) bool {
+	if !containsAll(req.UserText, fx.Require) {
+		return false
+	}
+	if !containsNone(req.UserText, fx.ForbidUser) || !containsNone(req.UserText, fx.Forbid) {
+		return false
+	}
+	if !containsNone(req.SystemTxt, fx.Forbid) {
+		return false
+	}
+	if !containsAll(req.SystemTxt, fx.RequireSystem) || !containsNone(req.SystemTxt, fx.ForbidSystem) {
+		return false
+	}
+	if !fixtureImageRequirementsMet(fx, req) {
+		return false
+	}
+	if len(fx.RequireDigestLines) > 0 || hasFeedbackFixtureConstraints(fx) {
+		if !req.DigestLinesValid {
+			return false
+		}
+	}
+	if len(fx.RequireDigestLines) > 0 && !intSlicesEqual(req.DigestLines, fx.RequireDigestLines) {
+		return false
+	}
+	if !hasFeedbackFixtureConstraints(fx) {
+		return true
+	}
+	fb := parseFeedbackPrompt(req)
+	if fx.RequireFeedbackCount != nil {
+		want := *fx.RequireFeedbackCount
+		if want == 0 {
+			if fb.HeaderFound || fb.GuardPresent || len(fb.Items) != 0 {
+				return false
+			}
+		} else {
+			if !fb.HeaderFound || fb.ParseErr || len(fb.Items) != want || !fb.GuardPresent {
+				return false
+			}
+		}
+	}
+	if len(fx.RequireFeedbackTitles) > 0 || len(fx.ForbidFeedbackTitles) > 0 || len(fx.RequireFeedbackFields) > 0 {
+		if !fb.HeaderFound || fb.ParseErr {
+			return false
+		}
+	}
+	if len(fx.RequireFeedbackTitles) > 0 {
+		titles := make([]string, 0, len(fb.Items))
+		for _, item := range fb.Items {
+			if s, ok := item["task_title"].(string); ok {
+				titles = append(titles, s)
+			}
+		}
+		for _, want := range fx.RequireFeedbackTitles {
+			found := false
+			for _, got := range titles {
+				if got == want {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return false
+			}
+		}
+	}
+	if len(fx.ForbidFeedbackTitles) > 0 {
+		for _, item := range fb.Items {
+			s, _ := item["task_title"].(string)
+			for _, forbid := range fx.ForbidFeedbackTitles {
+				if s == forbid {
+					return false
+				}
+			}
+		}
+	}
+	if len(fx.RequireFeedbackFields) > 0 {
+		if len(fb.Items) == 0 {
+			return false
+		}
+		for _, item := range fb.Items {
+			for _, field := range fx.RequireFeedbackFields {
+				if _, ok := item[field]; !ok {
+					return false
+				}
+			}
+		}
+	}
+	if len(fx.RequireFeedbackContains) > 0 && !containsAll(fb.RawJSON, fx.RequireFeedbackContains) {
+		return false
+	}
+	if len(fx.ForbidFeedbackContains) > 0 && !containsNone(fb.RawJSON, fx.ForbidFeedbackContains) {
+		return false
+	}
+	return true
 }
 
 func hasFixtureImageConstraints(fx CaseFixture) bool {

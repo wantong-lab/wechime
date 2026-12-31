@@ -234,25 +234,30 @@ type OrchestratorOptions struct {
 	// Reminders optionally mirrors newly created tasks to Apple Reminders in a
 	// best-effort background pass when cfg.RemindersEnabled is true.
 	Reminders reminders.SyncEngine
+	// ContextProfileOverride optionally overrides the backend-derived context
+	// profile (used by eval configurations that set explicit MaxContextTokens /
+	// MaxFeedbackExamples).
+	ContextProfileOverride *llm.ContextProfile
 }
 
 // Orchestrator executes single-flight incremental/rescan sync runs and
 // maintains per-session watermarks.
 type Orchestrator struct {
-	store          *store.Store
-	wechat         WeChatBackend
-	config         ConfigProvider
-	secrets        APIKeyProvider
-	events         EventSink
-	logger         *slog.Logger
-	now            func() time.Time
-	newExtractor   ExtractorFactory
-	noise          *NoiseFilter
-	maxPerSess     int
-	sessionWorkers int
-	runTimeout     time.Duration
-	sessionTimeout time.Duration
-	reminders      reminders.SyncEngine
+	store           *store.Store
+	wechat          WeChatBackend
+	config          ConfigProvider
+	secrets         APIKeyProvider
+	events          EventSink
+	logger          *slog.Logger
+	now             func() time.Time
+	newExtractor    ExtractorFactory
+	noise           *NoiseFilter
+	maxPerSess      int
+	sessionWorkers  int
+	runTimeout      time.Duration
+	sessionTimeout  time.Duration
+	reminders       reminders.SyncEngine
+	profileOverride *llm.ContextProfile
 
 	mu           sync.Mutex
 	running      bool
@@ -306,23 +311,32 @@ func NewOrchestrator(opts OrchestratorOptions) (*Orchestrator, error) {
 	}
 	rootCtx, rootCancel := context.WithCancel(context.Background())
 	return &Orchestrator{
-		store:          opts.Store,
-		wechat:         opts.WeChat,
-		config:         opts.Config,
-		secrets:        opts.Secrets,
-		events:         opts.Events,
-		logger:         logger,
-		now:            nowFn,
-		newExtractor:   factory,
-		noise:          noise,
-		maxPerSess:     maxPerSess,
-		sessionWorkers: sessionWorkers,
-		runTimeout:     opts.RunTimeout,
-		sessionTimeout: opts.SessionTimeout,
-		reminders:      opts.Reminders,
-		rootCtx:        rootCtx,
-		rootCancel:     rootCancel,
+		store:           opts.Store,
+		wechat:          opts.WeChat,
+		config:          opts.Config,
+		secrets:         opts.Secrets,
+		events:          opts.Events,
+		logger:          logger,
+		now:             nowFn,
+		newExtractor:    factory,
+		noise:           noise,
+		maxPerSess:      maxPerSess,
+		sessionWorkers:  sessionWorkers,
+		runTimeout:      opts.RunTimeout,
+		sessionTimeout:  opts.SessionTimeout,
+		reminders:       opts.Reminders,
+		profileOverride: copyContextProfileOverride(opts.ContextProfileOverride),
+		rootCtx:         rootCtx,
+		rootCancel:      rootCancel,
 	}, nil
+}
+
+func copyContextProfileOverride(in *llm.ContextProfile) *llm.ContextProfile {
+	if in == nil {
+		return nil
+	}
+	cp := *in
+	return &cp
 }
 
 const (
@@ -856,7 +870,14 @@ func (o *Orchestrator) execute(ctx context.Context, req SyncRequest, run store.S
 		return res, retErr
 	}
 	sessions = o.filterSessions(sessions, cfg)
-	profile := llm.ContextProfileFor(cfg.LLMBackend)
+	profile := llm.ContextProfileForModel(cfg.LLMBackend, cfg.LLMModel)
+	if o.profileOverride != nil {
+		ov := *o.profileOverride
+		if strings.TrimSpace(ov.Backend) == "" {
+			ov.Backend = profile.Backend
+		}
+		profile = ov
+	}
 	floorTS := now.Unix() - int64(lookback)*3600
 	if floorTS < 0 {
 		floorTS = 0
@@ -1710,6 +1731,7 @@ func (o *Orchestrator) processSession(
 	// attachments; skip LLM entirely when no open personal tasks exist, or run
 	// strictly in updates-only mode when they do.
 	updatesOnly := false
+	var batchPollution *feedbackPollutionFilter
 	if isGroup && exactTalkerInList(cfg.MentionOnlySessions, talker) && !messagesHaveSelfSignal(fresh, selfNames) {
 		if len(sessionOpenTasks) == 0 {
 			advanceTo(maxSeq, maxTS)
@@ -1724,6 +1746,16 @@ func (o *Orchestrator) processSession(
 	// failed and the caller must preserve the session watermark for retry.
 	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (DigestLineMeta, bool), batchEntries []DigestEntry) bool {
 		for _, sug := range suggestions {
+			if batchPollution != nil {
+				if batchPollution.pollutes(sug.Title) || batchPollution.pollutes(sug.Detail) {
+					o.logger.Warn("dismiss feedback output pollution rejected", "kind", "task")
+					continue
+				}
+				if batchPollution.pollutes(sug.Deadline) {
+					o.logger.Warn("dismiss feedback output pollution cleared", "kind", "task_deadline")
+					sug.Deadline = ""
+				}
+			}
 			evidence, ok := resolve(sug)
 			if !ok {
 				continue
@@ -2176,6 +2208,9 @@ func (o *Orchestrator) processSession(
 				allowedUpdateIDs[id] = struct{}{}
 			}
 		}
+		feedbackExamples := o.retrieveFeedbackExamples(
+			sessCtx, account, talker, isGroup, updatesOnly, batchImages, metas, selfNames, profile.MaxLineRunes, now,
+		)
 		resp, err := extractWithUpdates(sessCtx, ex, llm.ExtractRequest{
 			Digest:             digest,
 			ExistingOpenTitles: openTitles,
@@ -2192,6 +2227,7 @@ func (o *Orchestrator) processSession(
 			SelfRoleProfile:    cfg.SelfRoleProfile,
 			ContextProfile:     profile,
 			Images:             batchImages,
+			FeedbackExamples:   feedbackExamples,
 		})
 		if err != nil {
 			if sessCtx.Err() != nil {
@@ -2211,6 +2247,13 @@ func (o *Orchestrator) processSession(
 			}
 			return out
 		}
+		renderedFeedback := resp.RenderedFeedback
+		if renderedFeedback == nil {
+			// Legacy/custom extractors do not report actual injected examples;
+			// treat the attempted candidate snapshot as rendered for validation.
+			renderedFeedback = feedbackExamples
+		}
+		batchPollution = newFeedbackPollutionFilter(renderedFeedback, visibleDigestTexts(metas, profile.MaxLineRunes), now)
 		imageGate := newNativeImageGate(vmode == visionModeNative && !updatesOnly, resp.ImageNotes)
 		if !updatesOnly && isGroup && len(resp.Tasks) > 0 {
 			validStructure := false
@@ -2245,7 +2288,7 @@ func (o *Orchestrator) processSession(
 			}
 		}
 		if len(resp.Updates) > 0 {
-			if !o.applyTaskUpdates(sessCtx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, imageGate) {
+			if !o.applyTaskUpdates(sessCtx, account, talker, isGroup, resp.Updates, allowedUpdateIDs, lineIndex, visibleActionable, &sessionOpenTasks, &candidateSet, now, &out, profile, batchPollution, imageGate) {
 				if sessCtx.Err() != nil {
 					abortSession()
 				}
@@ -2958,6 +3001,7 @@ func (o *Orchestrator) applyTaskUpdates(
 	now time.Time,
 	out *sessionOutcome,
 	profile llm.ContextProfile,
+	pollution *feedbackPollutionFilter,
 	opts ...nativeImageGate,
 ) bool {
 	var gate nativeImageGate
@@ -2974,6 +3018,16 @@ func (o *Orchestrator) applyTaskUpdates(
 		}
 		if upd.AnchorInvalid {
 			continue
+		}
+		if pollution != nil {
+			if pollution.pollutes(upd.AppendDetail) {
+				o.logger.Warn("dismiss feedback output pollution rejected", "kind", "update")
+				continue
+			}
+			if pollution.pollutes(upd.Deadline) {
+				o.logger.Warn("dismiss feedback output pollution cleared", "kind", "update_deadline")
+				upd.Deadline = ""
+			}
 		}
 		var anchorMeta DigestLineMeta
 		if isGroup {

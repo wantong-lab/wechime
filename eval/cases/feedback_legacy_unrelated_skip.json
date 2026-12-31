@@ -1,0 +1,102 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "feedback_legacy_unrelated_skip",
+  "category": "feedback_legacy",
+  "description": "Unrelated message does not reach admission thresholds, so no feedback is injected.",
+  "sessions": [
+    {
+      "talker": "group_alpha@chatroom",
+      "display_name": "项目群甲",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_alpha@chatroom",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "提交预算表给财务",
+      "is_self": true,
+      "sender": "member_self",
+      "sender_name": "本人"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交预算表",
+            "detail": "交给财务",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      },
+      "require_feedback_count": 0,
+      "forbid_user": [
+        "非待办反例参考",
+        "旧任务仅存标题与原因"
+      ],
+      "forbid_system": [
+        "非待办反例护栏"
+      ],
+      "require_digest_lines": [
+        1
+      ],
+      "expect_matches": 1
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交预算表"
+        ],
+        "source_talker": "group_alpha@chatroom",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "updates": [],
+    "sessions_scanned": 1,
+    "sessions_failed": 0,
+    "watermarks_advanced": 1,
+    "llm_calls": 1,
+    "total_tasks": 1,
+    "watermarks_final": [
+      {
+        "talker": "group_alpha@chatroom",
+        "seq": 1,
+        "time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "session_sync_states": [
+      {
+        "talker": "group_alpha@chatroom",
+        "pending_floor_ts": 0,
+        "last_status": "ok"
+      }
+    ]
+  },
+  "seed_feedback": [
+    {
+      "id": "fb-legacy-skip",
+      "source_account": "eval_acct",
+      "source_talker": "group_alpha@chatroom",
+      "source_talker_name": "项目群甲",
+      "source_seq": 0,
+      "task_title": "提交项目周报",
+      "reason": "旧任务仅存标题与原因",
+      "context_status": "legacy_unverified",
+      "context": []
+    }
+  ],
+  "max_context_tokens": 20000
+}

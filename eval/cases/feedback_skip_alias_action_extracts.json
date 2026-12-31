@@ -1,0 +1,116 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "feedback_skip_alias_action_extracts",
+  "category": "feedback_skip_alias",
+  "description": "A self-alias mention with action request skips feedback injection while still passing ownership.",
+  "sessions": [
+    {
+      "talker": "group_alpha@chatroom",
+      "display_name": "项目群甲",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_alpha@chatroom",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "成员甲请周五前提交项目周报给行政",
+      "sender": "member_a",
+      "sender_name": "组员甲"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "提交项目周报",
+            "detail": "周五前提交",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      },
+      "require_feedback_count": 0,
+      "forbid_user": [
+        "非待办反例参考",
+        "例行汇报无需建待办"
+      ],
+      "forbid_system": [
+        "非待办反例护栏"
+      ],
+      "require_digest_lines": [
+        1
+      ],
+      "expect_matches": 1
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "提交项目周报"
+        ],
+        "source_talker": "group_alpha@chatroom",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "updates": [],
+    "sessions_scanned": 1,
+    "sessions_failed": 0,
+    "watermarks_advanced": 1,
+    "llm_calls": 1,
+    "total_tasks": 1,
+    "watermarks_final": [
+      {
+        "talker": "group_alpha@chatroom",
+        "seq": 1,
+        "time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "session_sync_states": [
+      {
+        "talker": "group_alpha@chatroom",
+        "pending_floor_ts": 0,
+        "last_status": "ok"
+      }
+    ]
+  },
+  "seed_feedback": [
+    {
+      "id": "fb-skip-alias",
+      "source_account": "eval_acct",
+      "source_talker": "group_alpha@chatroom",
+      "source_talker_name": "项目群甲",
+      "source_seq": 1,
+      "task_title": "提交项目周报",
+      "reason": "例行汇报无需建待办",
+      "context_status": "captured",
+      "source_time": "2026-12-23T09:40:00+08:00",
+      "context": [
+        {
+          "role": "other_1",
+          "sender": "other_1",
+          "sender_name": "other_1",
+          "is_anchor": true,
+          "content": "请大家提交项目周报给行政",
+          "msg_type": 1,
+          "seq": 10,
+          "time": "2026-12-23T09:40:00+08:00"
+        }
+      ]
+    }
+  ],
+  "self_aliases": [
+    "成员甲"
+  ],
+  "max_context_tokens": 20000
+}

@@ -129,6 +129,10 @@ type ExtractRequest struct {
 	// lines. Each image ID ("img_1".."img_k") must match a "[附图 img_k]"
 	// marker in Digest; LineNum is the 1-based #N digest line number.
 	Images []DigestImage
+	// FeedbackExamples carries same-chat negative examples ranked by the
+	// pipeline. The client applies the profile budget/degradation and only
+	// renders examples that fit.
+	FeedbackExamples []FeedbackExample
 }
 
 // ImageExtractRequest bundles one WeChat image message for multimodal vision
@@ -235,9 +239,10 @@ func (u *TaskUpdate) UnmarshalJSON(data []byte) error {
 // compatible with legacy {"tasks":[...]} payloads (Updates and ImageNotes may
 // be empty).
 type ExtractResponse struct {
-	Tasks      []TaskSuggestion `json:"tasks"`
-	Updates    []TaskUpdate     `json:"updates,omitempty"`
-	ImageNotes []ImageNote      `json:"image_notes,omitempty"`
+	Tasks            []TaskSuggestion  `json:"tasks"`
+	Updates          []TaskUpdate      `json:"updates,omitempty"`
+	ImageNotes       []ImageNote       `json:"image_notes,omitempty"`
+	RenderedFeedback []FeedbackExample `json:"-"`
 }
 
 // ExtractResult is an alias for ExtractResponse used by the multimodal
@@ -441,16 +446,35 @@ func (c *Client) ExtractTasksWithUpdates(ctx context.Context, req ExtractRequest
 	if c.backend == "deepseek" && c.apiKey == "" {
 		return ExtractResponse{}, ErrMissingAPIKey
 	}
-	req.ContextProfile = ContextProfileFor(c.backend)
-	system := SystemPromptFor(req.Strictness)
-	user := BuildUserPrompt(req)
-	images := req.Images
-	return c.doExtract(ctx, len(images) > 0, func(tokenField string) any {
-		if len(images) > 0 {
-			return c.buildNativeImageChatPayload(system, user, tokenField, images)
+	req.ContextProfile = resolveExtractProfile(c.backend, c.model, req.ContextProfile)
+	baseReq := req
+	baseReq.FeedbackExamples = nil
+	baseSystem := SystemPromptFor(req.Strictness)
+	baseUser := BuildUserPrompt(baseReq)
+	finalSystem := baseSystem
+	finalUser := baseUser
+	rendered := make([]FeedbackExample, 0)
+	if len(req.FeedbackExamples) > 0 && len(req.Images) == 0 {
+		if selected, block := selectFeedbackExamples(req.FeedbackExamples, req.ContextProfile, baseSystem, baseUser); len(selected) > 0 && block != "" {
+			rendered = selected
+			finalSystem = baseSystem + "\n\n" + FeedbackGuardPrompt
+			withFeedback := req
+			withFeedback.FeedbackExamples = selected
+			finalUser = BuildUserPrompt(withFeedback)
 		}
-		return c.buildChatPayload(system, user, tokenField)
+	}
+	images := req.Images
+	resp, err := c.doExtract(ctx, len(images) > 0, func(tokenField string) any {
+		if len(images) > 0 {
+			return c.buildNativeImageChatPayload(finalSystem, finalUser, tokenField, images)
+		}
+		return c.buildChatPayload(finalSystem, finalUser, tokenField)
 	})
+	if err != nil {
+		return ExtractResponse{}, err
+	}
+	resp.RenderedFeedback = rendered
+	return resp, nil
 }
 
 // Extract is an alias for ExtractTasksWithUpdates.

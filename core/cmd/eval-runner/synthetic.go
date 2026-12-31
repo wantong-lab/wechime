@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/xml"
 	"fmt"
@@ -398,4 +399,145 @@ func seedCaseState(ctx context.Context, st *store.Store, c EvalCase, now time.Ti
 		}
 	}
 	return seeds, nil
+}
+
+func seedCaseFeedback(ctx context.Context, st *store.Store, c EvalCase, now time.Time) error {
+	if len(c.SeedFeedback) == 0 {
+		return nil
+	}
+	rows := make([]store.DismissFeedback, 0, len(c.SeedFeedback))
+	for i, sf := range c.SeedFeedback {
+		id := strings.TrimSpace(sf.ID)
+		if id == "" {
+			id = fmt.Sprintf("eval-fb-%02d", i)
+		}
+		account := strings.TrimSpace(sf.SourceAccount)
+		if account == "" {
+			account = evalAccount
+		}
+		talker := strings.TrimSpace(sf.SourceTalker)
+		if talker == "" {
+			return fmt.Errorf("seed_feedback %d: source_talker is required", i)
+		}
+		title := strings.TrimSpace(sf.TaskTitle)
+		if title == "" {
+			title = strings.TrimSpace(sf.Title)
+		}
+		if title == "" || strings.TrimSpace(sf.Reason) == "" {
+			return fmt.Errorf("seed_feedback %d: task_title and reason are required", i)
+		}
+		sourceTime := int64(0)
+		if strings.TrimSpace(sf.SourceTime) != "" {
+			t, err := parseCaseTime(sf.SourceTime, now)
+			if err != nil {
+				return fmt.Errorf("seed_feedback %d source_time: %w", i, err)
+			}
+			sourceTime = t.Unix()
+		}
+		updatedAt := now.Unix()
+		if strings.TrimSpace(sf.UpdatedAt) != "" {
+			t, err := parseCaseTime(sf.UpdatedAt, now)
+			if err != nil {
+				return fmt.Errorf("seed_feedback %d updated_at: %w", i, err)
+			}
+			updatedAt = t.Unix()
+		}
+		expiresAt := updatedAt + store.FeedbackExpirySeconds
+		if strings.TrimSpace(sf.ExpiresAt) != "" {
+			t, err := parseCaseTime(sf.ExpiresAt, now)
+			if err != nil {
+				return fmt.Errorf("seed_feedback %d expires_at: %w", i, err)
+			}
+			expiresAt = t.Unix()
+		}
+		status := strings.TrimSpace(sf.ContextStatus)
+		if status == "" {
+			status = store.FeedbackContextCaptured
+		}
+		contextJSON := strings.TrimSpace(sf.ContextJSON)
+		if contextJSON == "" {
+			msgs := make([]wechat.DismissContextMessage, 0, len(sf.Context))
+			for j, cm := range sf.Context {
+				role := strings.TrimSpace(cm.Role)
+				if role == "" {
+					role = strings.TrimSpace(cm.Sender)
+				}
+				if role == "" {
+					if cm.IsSelf {
+						role = "self"
+					} else {
+						role = "other_1"
+					}
+				}
+				if role == "self" || strings.HasPrefix(role, "other_") {
+					// canonical anonymous role
+				} else if cm.IsSelf {
+					role = "self"
+				} else {
+					role = "other_1"
+				}
+				name := strings.TrimSpace(cm.SenderName)
+				if name == "" {
+					name = role
+				}
+				msgTime := int64(0)
+				if strings.TrimSpace(cm.Time) != "" {
+					t, err := parseCaseTime(cm.Time, now)
+					if err != nil {
+						return fmt.Errorf("seed_feedback %d context %d time: %w", i, j, err)
+					}
+					msgTime = t.Unix()
+				}
+				msgType := cm.MsgType
+				if msgType == 0 {
+					msgType = 1
+				}
+				msgs = append(msgs, wechat.DismissContextMessage{
+					Role: role, Sender: role, SenderName: name, IsSelf: cm.IsSelf || role == "self",
+					IsAnchor: cm.IsAnchor, Content: cm.Content, Seq: cm.Seq, Time: msgTime,
+					MsgType: msgType, AppMsgType: cm.AppMsgType,
+				})
+			}
+			if status == store.FeedbackContextCaptured && len(msgs) > 0 {
+				hasAnchor := false
+				for _, m := range msgs {
+					if m.IsAnchor {
+						hasAnchor = true
+						break
+					}
+				}
+				if !hasAnchor {
+					msgs[0].IsAnchor = true
+				}
+			}
+			contextJSON = wechat.CanonicalContextJSON(msgs)
+		}
+		scope := strings.TrimSpace(sf.Scope)
+		if scope == "" {
+			scope = store.FeedbackScopeSameChat
+		}
+		revision := sf.Revision
+		if revision <= 0 {
+			revision = 1
+		}
+		rows = append(rows, store.DismissFeedback{
+			ID: id, OperationID: "eval-fbop-" + id, SourceTaskID: "eval-fbtask-" + id,
+			SourceAccount: account, SourceTalker: talker, SourceTalkerName: strings.TrimSpace(sf.SourceTalkerName),
+			SourceSeq: sf.SourceSeq, SourceTime: sourceTime, TaskTitle: title, Reason: singlespace(sf.Reason),
+			Scope: scope, ContextJSON: contextJSON, ContextStatus: status, ContextVersion: 1,
+			CreatedAt: updatedAt, UpdatedAt: updatedAt, ExpiresAt: expiresAt, Revision: revision,
+		})
+	}
+	return st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		for _, row := range rows {
+			if err := store.InsertDismissFeedbackTx(ctx, tx, row); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+func singlespace(s string) string {
+	return strings.Join(strings.Fields(s), " ")
 }

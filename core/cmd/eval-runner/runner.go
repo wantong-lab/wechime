@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"wx-todo-studio/core/internal/config"
+	"wx-todo-studio/core/internal/llm"
 	"wx-todo-studio/core/internal/pipeline"
 	"wx-todo-studio/core/internal/secrets"
 	"wx-todo-studio/core/internal/store"
@@ -103,6 +104,10 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 		addTag(&out.Tags, "seed_error")
 		return out
 	}
+	if err := seedCaseFeedback(ctx, st, c, now); err != nil {
+		addTag(&out.Tags, "seed_feedback_error")
+		return out
+	}
 	seedIDs := make([]string, len(seeds))
 	for i, sd := range seeds {
 		seedIDs[i] = sd.ID
@@ -127,6 +132,12 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 	cfg.VisionEnabled = c.VisionEnabled
 	cfg.VisionModel = strings.TrimSpace(c.VisionModel)
 	cfg.AttachmentExtractEnabled = c.AttachmentExtractEnabled
+	if len(c.SelfAliases) > 0 {
+		cfg.SelfAliases = append([]string(nil), c.SelfAliases...)
+	}
+	if len(c.MentionOnlySessions) > 0 {
+		cfg.MentionOnlySessions = append([]string(nil), c.MentionOnlySessions...)
+	}
 	cfg.LookbackHours = 3
 	if c.LookbackHours > 0 {
 		cfg.LookbackHours = c.LookbackHours
@@ -163,13 +174,29 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 		addTag(&out.Tags, "secret_error")
 		return out
 	}
+	var profileOverride *llm.ContextProfile
+	if c.MaxContextTokens != nil || c.MaxFeedbackExamples != nil {
+		p := llm.ContextProfileForModel(cfg.LLMBackend, cfg.LLMModel)
+		if p.Backend == llm.BackendOllama {
+			p = llm.ConservativeContextProfile()
+		} else {
+			if c.MaxContextTokens != nil {
+				p.MaxContextTokens = *c.MaxContextTokens
+			}
+			if c.MaxFeedbackExamples != nil {
+				p.MaxFeedbackExamples = *c.MaxFeedbackExamples
+			}
+		}
+		profileOverride = &p
+	}
 	orch, err := pipeline.NewOrchestrator(pipeline.OrchestratorOptions{
-		Store:   st,
-		WeChat:  backend,
-		Config:  pipeline.ConfigFunc(func() config.Config { return cfg }),
-		Secrets: mem,
-		Events:  evalSink{},
-		Now:     func() time.Time { return now },
+		Store:                  st,
+		WeChat:                 backend,
+		Config:                 pipeline.ConfigFunc(func() config.Config { return cfg }),
+		Secrets:                mem,
+		Events:                 evalSink{},
+		Now:                    func() time.Time { return now },
+		ContextProfileOverride: profileOverride,
 	})
 	if err != nil {
 		addTag(&out.Tags, "orchestrator_error")
@@ -196,8 +223,18 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 	// must fail the case even when the default empty response happens to pass.
 	if fixtureSrv != nil {
 		for i, fx := range c.Fixtures {
-			if hasFixtureImageConstraints(fx) && fixtureSrv.fixtureMatchCount(i) == 0 {
+			count := fixtureSrv.fixtureMatchCount(i)
+			if hasFixtureImageConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) {
 				addTag(&out.Tags, fmt.Sprintf("native_image_fixture_unmatched_%d", i))
+			}
+			if hasFeedbackFixtureConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) && !hasFixtureImageConstraints(fx) {
+				addTag(&out.Tags, fmt.Sprintf("feedback_fixture_unmatched_%d", i))
+			}
+			if hasStructuredFixtureConstraints(fx) && !hasFeedbackFixtureConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) {
+				addTag(&out.Tags, fmt.Sprintf("structured_fixture_unmatched_%d", i))
+			}
+			if fx.ExpectMatches != nil && count != *fx.ExpectMatches {
+				addTag(&out.Tags, fmt.Sprintf("fixture_match_count_mismatch_%d", i))
 			}
 		}
 	}
@@ -372,6 +409,43 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 		}
 	}
 
+	// Final SQLite watermark / session_sync_state / total task assertions.
+	if c.Expected.TotalTasks != nil && len(tasks) != *c.Expected.TotalTasks {
+		addTag(&out.Tags, "total_tasks_mismatch")
+	}
+	for _, expWM := range c.Expected.WatermarksFinal {
+		talker := strings.TrimSpace(expWM.Talker)
+		wantTS, ok := parseExpectedTime(expWM.Time, now)
+		if talker == "" || (!ok && strings.TrimSpace(expWM.Time) != "") {
+			addTag(&out.Tags, "invalid_expected_watermark")
+			continue
+		}
+		got, werr := st.GetWatermark(context.Background(), evalAccount, talker)
+		if werr != nil || got == nil || got.LastSeq != expWM.Seq || got.LastTS != wantTS {
+			addTag(&out.Tags, "final_watermark_mismatch_"+talker)
+		}
+	}
+	for _, expState := range c.Expected.SessionSyncStates {
+		talker := strings.TrimSpace(expState.Talker)
+		if talker == "" {
+			addTag(&out.Tags, "invalid_expected_sync_state")
+			continue
+		}
+		got, serr := st.GetSessionSyncState(context.Background(), evalAccount, talker)
+		if serr != nil || got == nil {
+			addTag(&out.Tags, "final_sync_state_missing_"+talker)
+			continue
+		}
+		if got.PendingFloorTS != expState.PendingFloorTS || got.LastStatus != expState.LastStatus {
+			addTag(&out.Tags, "final_sync_state_mismatch_"+talker)
+		}
+		if expState.LastErrorCode != "" && got.LastErrorCode != expState.LastErrorCode {
+			addTag(&out.Tags, "final_sync_state_error_code_mismatch_"+talker)
+		}
+		if expState.ConsecutiveFailures != nil && got.ConsecutiveFailures != *expState.ConsecutiveFailures {
+			addTag(&out.Tags, "final_sync_state_failures_mismatch_"+talker)
+		}
+	}
 	out.Passed = len(out.Tags) == 0 && matchedTasks == len(c.Expected.Tasks) && matchedUpdates == len(c.Expected.Updates)
 	return out
 }

@@ -1,0 +1,120 @@
+{
+  "now": "2026-12-23T10:00:00+08:00",
+  "mode": "incremental",
+  "id": "feedback_history_allowed_current_values",
+  "category": "feedback_pollution_pair",
+  "description": "When the same date and identifier also appear in current visible text, model output is not rejected.",
+  "sessions": [
+    {
+      "talker": "group_alpha@chatroom",
+      "display_name": "项目群甲",
+      "is_group": true,
+      "last_timestamp": "2026-12-23T09:50:00+08:00"
+    }
+  ],
+  "messages": [
+    {
+      "talker": "group_alpha@chatroom",
+      "seq": 1,
+      "time": "2026-12-23T09:50:00+08:00",
+      "content": "2026-11-11 提交项目周报 PRJ-777 给行政",
+      "is_self": true,
+      "sender": "member_self",
+      "sender_name": "本人"
+    }
+  ],
+  "fixtures": [
+    {
+      "kind": "chat",
+      "match": "项目群甲",
+      "response": {
+        "tasks": [
+          {
+            "title": "PRJ-777周报",
+            "detail": "2026-11-11 提交",
+            "deadline": "2026-11-11 15:00",
+            "priority": "normal",
+            "ownership": "self",
+            "anchor": 1
+          }
+        ],
+        "updates": []
+      },
+      "require_feedback_count": 1,
+      "require_feedback_contains": [
+        "2026-11-11",
+        "PRJ-777"
+      ],
+      "require_system": [
+        "非待办反例护栏"
+      ],
+      "require_digest_lines": [
+        1
+      ],
+      "expect_matches": 1
+    }
+  ],
+  "expected": {
+    "tasks": [
+      {
+        "title_contains": [
+          "PRJ-777"
+        ],
+        "detail_contains": [
+          "2026-11-11"
+        ],
+        "deadline_date": "2026-11-11",
+        "deadline_time": "15:00",
+        "source_talker": "group_alpha@chatroom",
+        "source_seq": 1,
+        "source_time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "updates": [],
+    "sessions_scanned": 1,
+    "sessions_failed": 0,
+    "watermarks_advanced": 1,
+    "llm_calls": 1,
+    "total_tasks": 1,
+    "watermarks_final": [
+      {
+        "talker": "group_alpha@chatroom",
+        "seq": 1,
+        "time": "2026-12-23T09:50:00+08:00"
+      }
+    ],
+    "session_sync_states": [
+      {
+        "talker": "group_alpha@chatroom",
+        "pending_floor_ts": 0,
+        "last_status": "ok"
+      }
+    ]
+  },
+  "seed_feedback": [
+    {
+      "id": "fb-allowed-1",
+      "source_account": "eval_acct",
+      "source_talker": "group_alpha@chatroom",
+      "source_talker_name": "项目群甲",
+      "source_seq": 1,
+      "task_title": "提交项目周报",
+      "reason": "历史原因2026-11-11",
+      "context_status": "captured",
+      "source_time": "2026-12-23T09:40:00+08:00",
+      "context": [
+        {
+          "role": "other_1",
+          "sender": "other_1",
+          "sender_name": "other_1",
+          "is_anchor": true,
+          "content": "请在2026-11-11前提交项目周报 PRJ-777",
+          "msg_type": 1,
+          "seq": 10,
+          "time": "2026-12-23T09:40:00+08:00"
+        }
+      ]
+    }
+  ],
+  "max_context_tokens": 20000
+}

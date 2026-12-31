@@ -28,12 +28,20 @@ type EvalCase struct {
 	VisionModel              string `json:"vision_model,omitempty"`
 	AttachmentExtractEnabled bool   `json:"attachment_extract_enabled,omitempty"`
 
-	Sessions       []CaseSession   `json:"sessions"`
-	Messages       []CaseMessage   `json:"messages"`
-	PreWatermark   []CaseMessage   `json:"pre_watermark,omitempty"`
-	Watermarks     []CaseWatermark `json:"watermarks,omitempty"`
-	BrokenSessions []string        `json:"broken_sessions,omitempty"`
-	SeedTasks      []CaseSeedTask  `json:"seed_tasks,omitempty"`
+	// Explicit cloud context-budget test configuration. Nil keeps the backend
+	// default (unknown cloud windows stay 0 and skip feedback injection).
+	MaxContextTokens    *int     `json:"max_context_tokens,omitempty"`
+	MaxFeedbackExamples *int     `json:"max_feedback_examples,omitempty"`
+	SelfAliases         []string `json:"self_aliases,omitempty"`
+	MentionOnlySessions []string `json:"mention_only_sessions,omitempty"`
+
+	Sessions       []CaseSession      `json:"sessions"`
+	Messages       []CaseMessage      `json:"messages"`
+	PreWatermark   []CaseMessage      `json:"pre_watermark,omitempty"`
+	Watermarks     []CaseWatermark    `json:"watermarks,omitempty"`
+	BrokenSessions []string           `json:"broken_sessions,omitempty"`
+	SeedTasks      []CaseSeedTask     `json:"seed_tasks,omitempty"`
+	SeedFeedback   []CaseSeedFeedback `json:"seed_feedback,omitempty"`
 
 	AttachmentFiles []CaseAttachmentFile `json:"attachment_files,omitempty"`
 	Fixtures        []CaseFixture        `json:"fixtures,omitempty"`
@@ -101,6 +109,40 @@ type CaseSeedTask struct {
 	SourceTime       string `json:"source_time,omitempty"`
 }
 
+// CaseSeedFeedback seeds one persisted dismiss_feedback row for offline eval.
+type CaseSeedFeedback struct {
+	ID               string                `json:"id,omitempty"`
+	SourceAccount    string                `json:"source_account,omitempty"`
+	SourceTalker     string                `json:"source_talker"`
+	SourceTalkerName string                `json:"source_talker_name,omitempty"`
+	SourceSeq        int64                 `json:"source_seq,omitempty"`
+	SourceTime       string                `json:"source_time,omitempty"`
+	TaskTitle        string                `json:"task_title,omitempty"`
+	Title            string                `json:"title,omitempty"`
+	Reason           string                `json:"reason"`
+	Scope            string                `json:"scope,omitempty"`
+	ContextStatus    string                `json:"context_status,omitempty"`
+	ContextJSON      string                `json:"context_json,omitempty"`
+	Context          []CaseFeedbackMessage `json:"context,omitempty"`
+	UpdatedAt        string                `json:"updated_at,omitempty"`
+	ExpiresAt        string                `json:"expires_at,omitempty"`
+	Revision         int                   `json:"revision,omitempty"`
+}
+
+// CaseFeedbackMessage is one stored anonymous-role context message.
+type CaseFeedbackMessage struct {
+	Role       string `json:"role,omitempty"`
+	Sender     string `json:"sender,omitempty"`
+	SenderName string `json:"sender_name,omitempty"`
+	IsSelf     bool   `json:"is_self,omitempty"`
+	IsAnchor   bool   `json:"is_anchor,omitempty"`
+	Content    string `json:"content"`
+	Seq        int64  `json:"seq,omitempty"`
+	Time       string `json:"time,omitempty"`
+	MsgType    int    `json:"msg_type,omitempty"`
+	AppMsgType int    `json:"app_msg_type,omitempty"`
+}
+
 type CaseAttachmentFile struct {
 	Name    string `json:"name"`
 	Content string `json:"content"`
@@ -122,6 +164,21 @@ type CaseFixture struct {
 	RequireImageLines      []int    `json:"require_image_lines,omitempty"`
 	RequireDistinctImages  bool     `json:"require_distinct_images,omitempty"`
 	RequireDecodableImages bool     `json:"require_decodable_images,omitempty"`
+
+	// Structured request / feedback assertions. A fixture carrying any of
+	// these must match at least once unless ExpectMatches explicitly says 0.
+	RequireSystem           []string `json:"require_system,omitempty"`
+	ForbidSystem            []string `json:"forbid_system,omitempty"`
+	ForbidUser              []string `json:"forbid_user,omitempty"`
+	Forbid                  []string `json:"forbid,omitempty"`
+	RequireFeedbackCount    *int     `json:"require_feedback_count,omitempty"`
+	RequireFeedbackTitles   []string `json:"require_feedback_titles,omitempty"`
+	ForbidFeedbackTitles    []string `json:"forbid_feedback_titles,omitempty"`
+	RequireFeedbackFields   []string `json:"require_feedback_fields,omitempty"`
+	RequireFeedbackContains []string `json:"require_feedback_contains,omitempty"`
+	ForbidFeedbackContains  []string `json:"forbid_feedback_contains,omitempty"`
+	RequireDigestLines      []int    `json:"require_digest_lines,omitempty"`
+	ExpectMatches           *int     `json:"expect_matches,omitempty"`
 }
 
 type FixtureReply struct {
@@ -131,18 +188,30 @@ type FixtureReply struct {
 }
 
 type CaseExpected struct {
-	Tasks                []ExpectedTask   `json:"tasks,omitempty"`
-	Updates              []ExpectedUpdate `json:"updates,omitempty"`
-	UnchangedSeeds       []int            `json:"unchanged_seeds,omitempty"`
-	SessionsScanned      *int             `json:"sessions_scanned,omitempty"`
-	SessionsDeferred     *int             `json:"sessions_deferred,omitempty"`
-	SessionsFailed       *int             `json:"sessions_failed,omitempty"`
-	WatermarksAdvanced   *int             `json:"watermarks_advanced,omitempty"`
-	SkippedVoiceMessages *int             `json:"skipped_voice_messages,omitempty"`
-	LLMCalls             *int             `json:"llm_calls,omitempty"`
-	WatermarksUnchanged  []string         `json:"watermarks_unchanged,omitempty"`
-	NoNewTasks           bool             `json:"no_new_tasks,omitempty"`
-	ForbidAttribution    bool             `json:"forbid_attribution,omitempty"`
+	Tasks                []ExpectedTask             `json:"tasks,omitempty"`
+	Updates              []ExpectedUpdate           `json:"updates,omitempty"`
+	UnchangedSeeds       []int                      `json:"unchanged_seeds,omitempty"`
+	SessionsScanned      *int                       `json:"sessions_scanned,omitempty"`
+	SessionsDeferred     *int                       `json:"sessions_deferred,omitempty"`
+	SessionsFailed       *int                       `json:"sessions_failed,omitempty"`
+	WatermarksAdvanced   *int                       `json:"watermarks_advanced,omitempty"`
+	SkippedVoiceMessages *int                       `json:"skipped_voice_messages,omitempty"`
+	LLMCalls             *int                       `json:"llm_calls,omitempty"`
+	WatermarksUnchanged  []string                   `json:"watermarks_unchanged,omitempty"`
+	WatermarksFinal      []CaseWatermark            `json:"watermarks_final,omitempty"`
+	SessionSyncStates    []ExpectedSessionSyncState `json:"session_sync_states,omitempty"`
+	TotalTasks           *int                       `json:"total_tasks,omitempty"`
+	NoNewTasks           bool                       `json:"no_new_tasks,omitempty"`
+	ForbidAttribution    bool                       `json:"forbid_attribution,omitempty"`
+}
+
+// ExpectedSessionSyncState asserts final SQLite session_sync_state fields.
+type ExpectedSessionSyncState struct {
+	Talker              string `json:"talker"`
+	PendingFloorTS      int64  `json:"pending_floor_ts"`
+	LastStatus          string `json:"last_status"`
+	LastErrorCode       string `json:"last_error_code,omitempty"`
+	ConsecutiveFailures *int   `json:"consecutive_failures,omitempty"`
 }
 
 type ExpectedTask struct {
