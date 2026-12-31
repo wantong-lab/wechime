@@ -10,7 +10,7 @@ import {
 import { parseCoreError } from '../../api/client';
 import type { DismissFeedbackItem, DismissFeedbackRecapturePreview } from '../../api/types';
 import { useTopLayerEscape } from '../../motion';
-import { useAppStore } from '../../stores/appStore';
+import { resolveFeedbackAccount, useAppStore } from '../../stores/appStore';
 import { Glyph } from '../../themes/qq-2007/icons';
 import { epochSecondsToMs, clampCodePoints, contextRoleLabel, contextStatusLabel, countCodePoints, isZeroAnchor, DISMISS_REASON_MAX } from '../../utils/feedback';
 import { formatDateTime } from '../../utils/format';
@@ -20,6 +20,7 @@ type ManagerView = 'list' | 'detail' | 'edit';
 interface RecaptureState {
   id: string;
   revision: number;
+  accountKey: string;
   preview: DismissFeedbackRecapturePreview | null;
   loading: boolean;
   legacyChecked: boolean;
@@ -50,6 +51,7 @@ export function FeedbackManagerModal() {
   const detail = useAppStore((state) => state.feedbackDetail);
   const detailLoading = useAppStore((state) => state.feedbackDetailLoading);
   const detailError = useAppStore((state) => state.feedbackDetailError);
+  const accountKey = useAppStore((state) => resolveFeedbackAccount(state));
 
   const closeFeedbackManager = useAppStore((state) => state.closeFeedbackManager);
   const refreshFeedbackList = useAppStore((state) => state.refreshFeedbackList);
@@ -67,11 +69,13 @@ export function FeedbackManagerModal() {
   const [editDraft, setEditDraft] = useState('');
   const [editBaseRevision, setEditBaseRevision] = useState(1);
   const [editConflict, setEditConflict] = useState(false);
+  const [editDeleted, setEditDeleted] = useState(false);
   const [editError, setEditError] = useState<string | null>(null);
   const [savingEdit, setSavingEdit] = useState(false);
   const [recapture, setRecapture] = useState<RecaptureState | null>(null);
   const editLatestRevisionRef = useRef(1);
   const recaptureSeqRef = useRef(0);
+  const liveAccountKey = (): string => resolveFeedbackAccount(useAppStore.getState());
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(
@@ -102,15 +106,22 @@ export function FeedbackManagerModal() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  // If the active detail record was deleted/invalidated externally, return to the list.
+  // Detail auto-return only applies outside the editor; deleting while editing
+  // keeps the local draft and surfaces the deletion state instead.
   useEffect(() => {
     if (view === 'list') return;
+    if (view === 'edit') {
+      if (!detailId && !detailLoading && !editDeleted) {
+        setEditDeleted(true);
+      }
+      return;
+    }
     if (!detailId && !detailLoading) {
       setView('list');
       setActiveId(null);
       setRecapture(null);
     }
-  }, [view, detailId, detailLoading]);
+  }, [view, detailId, detailLoading, editDeleted]);
 
   // Track external updates while editing: preserve the draft and surface conflict.
   useEffect(() => {
@@ -120,6 +131,25 @@ export function FeedbackManagerModal() {
       setEditConflict(true);
     }
   }, [view, detail, activeId, editBaseRevision]);
+
+  // Account switch invalidates local editor/recapture caches immediately.
+  const previousAccountKeyRef = useRef(accountKey);
+  useEffect(() => {
+    if (previousAccountKeyRef.current === accountKey) return;
+    previousAccountKeyRef.current = accountKey;
+    recaptureSeqRef.current += 1;
+    editLatestRevisionRef.current = 1;
+    setView('list');
+    setActiveId(null);
+    setActionError(null);
+    setDeleteBusyId(null);
+    setEditDraft('');
+    setEditBaseRevision(1);
+    setEditConflict(false);
+    setEditDeleted(false);
+    setEditError(null);
+    setRecapture(null);
+  }, [accountKey]);
 
   const closeModal = (): void => {
     if (savingEdit) return;
@@ -160,6 +190,7 @@ export function FeedbackManagerModal() {
     setEditBaseRevision(item.revision);
     editLatestRevisionRef.current = item.revision;
     setEditConflict(false);
+    setEditDeleted(false);
     setEditError(null);
     setView('edit');
     void openFeedbackDetail(item.id);
@@ -186,6 +217,7 @@ export function FeedbackManagerModal() {
       }
     } catch (err) {
       const parsed = parseCoreError(err);
+      if (parsed.code === 'ACCOUNT_CHANGED') return;
       setActionError(parsed.code === 'FEEDBACK_CHANGED' ? '记录已修改，请重试' : parsed.message || '删除失败');
     } finally {
       setDeleteBusyId(null);
@@ -213,6 +245,7 @@ export function FeedbackManagerModal() {
       editLatestRevisionRef.current = updated.revision;
       setEditBaseRevision(updated.revision);
       setEditConflict(false);
+      setEditDeleted(false);
       setView('detail');
       void openFeedbackDetail(activeId);
     } catch (err) {
@@ -230,6 +263,9 @@ export function FeedbackManagerModal() {
         }
       } else if (parsed.code === 'ACCOUNT_CHANGED') {
         setEditError('当前微信账号已切换');
+      } else if (parsed.code === 'NOT_FOUND' || parsed.status === 404) {
+        setEditDeleted(true);
+        setEditError('记录已被删除');
       } else {
         setEditError(parsed.message || '保存失败');
       }
@@ -240,9 +276,11 @@ export function FeedbackManagerModal() {
 
   async function startRecapture(item: DismissFeedbackItem): Promise<void> {
     const seq = ++recaptureSeqRef.current;
+    const startedAccount = liveAccountKey();
     setRecapture({
       id: item.id,
       revision: item.revision,
+      accountKey: startedAccount,
       preview: null,
       loading: true,
       legacyChecked: false,
@@ -250,21 +288,23 @@ export function FeedbackManagerModal() {
     });
     try {
       const preview = await getDismissFeedbackRecapturePreview(item.id);
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       setRecapture({
         id: item.id,
         revision: preview.revision,
+        accountKey: startedAccount,
         preview,
         loading: false,
         legacyChecked: false,
         error: null,
       });
     } catch (err) {
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       const parsed = parseCoreError(err);
       setRecapture({
         id: item.id,
         revision: item.revision,
+        accountKey: startedAccount,
         preview: null,
         loading: false,
         legacyChecked: false,
@@ -275,6 +315,11 @@ export function FeedbackManagerModal() {
 
   async function confirmRecapture(): Promise<void> {
     if (!recapture || !recapture.preview || recapture.loading) return;
+    if (recapture.accountKey !== liveAccountKey()) {
+      recaptureSeqRef.current += 1;
+      setRecapture(null);
+      return;
+    }
     const preview = recapture.preview;
     const legacyRequired =
       preview.contextStatus === 'legacy_unverified' ||
@@ -284,6 +329,7 @@ export function FeedbackManagerModal() {
       return;
     }
     const seq = ++recaptureSeqRef.current;
+    const startedAccount = recapture.accountKey;
     setRecapture({ ...recapture, loading: true, error: null });
     try {
       await recaptureDismissFeedback(recapture.id, {
@@ -291,10 +337,10 @@ export function FeedbackManagerModal() {
         expected_context_digest: preview.contextDigest,
         include_legacy_context: legacyRequired ? true : false,
       });
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       setRecapture(null);
     } catch (err) {
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       const parsed = parseCoreError(err);
       if (parsed.code === 'CONTEXT_CHANGED') {
         setRecapture({ ...recapture, loading: false, error: '关联聊天已更新，请重新确认', preview: null });
@@ -307,22 +353,25 @@ export function FeedbackManagerModal() {
 
   async function rePreviewRecapture(id: string, fallbackRevision: number): Promise<void> {
     const seq = ++recaptureSeqRef.current;
+    const startedAccount = liveAccountKey();
     try {
       const preview = await getDismissFeedbackRecapturePreview(id);
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       setRecapture({
         id,
         revision: preview.revision,
+        accountKey: startedAccount,
         preview,
         loading: false,
         legacyChecked: false,
         error: null,
       });
     } catch (err) {
-      if (recaptureSeqRef.current !== seq) return;
+      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
       setRecapture({
         id,
         revision: fallbackRevision,
+        accountKey: startedAccount,
         preview: null,
         loading: false,
         legacyChecked: false,
@@ -332,7 +381,7 @@ export function FeedbackManagerModal() {
   }
 
   function renderRecapturePanel(): ReactNode {
-    if (!recapture) return null;
+    if (!recapture || recapture.accountKey !== accountKey) return null;
     const preview = recapture.preview;
     const legacyRequired =
       preview?.contextStatus === 'legacy_unverified' ||
@@ -663,23 +712,14 @@ export function FeedbackManagerModal() {
         {view === 'edit' ? (
           <>
             <div className="qq-dialog__body qq-feedback-manager__body qq-feedback-edit">
-              <div className="qq-feedback-detail__toolbar">
-                <button
-                  type="button"
-                  className="qq-btn qq-btn--sm qq-btn--ghost"
-                  disabled={savingEdit}
-                  onClick={() => {
-                    setView('detail');
-                    setEditError(null);
-                    setEditConflict(false);
-                  }}
-                >
-                  ‹ 返回
-                </button>
-              </div>
-              {editConflict ? (
+              {editConflict && !editDeleted ? (
                 <p className="qq-feedback-conflict" role="status">
                   记录已修改，草稿已保留
+                </p>
+              ) : null}
+              {editDeleted ? (
+                <p className="qq-feedback-conflict" role="status">
+                  记录已被删除
                 </p>
               ) : null}
               <div className="qq-dismiss-reason-field">
@@ -729,9 +769,14 @@ export function FeedbackManagerModal() {
                   className="qq-btn qq-btn--sm"
                   disabled={savingEdit}
                   onClick={() => {
+                    if (editDeleted) {
+                      backToList();
+                      return;
+                    }
                     setView('detail');
                     setEditError(null);
                     setEditConflict(false);
+                    setEditDeleted(false);
                   }}
                 >
                   取消

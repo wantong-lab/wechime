@@ -101,12 +101,31 @@ export class CoreApiError extends Error {
   }
 }
 
+/** Never surface internal request_id/field names in user-facing prompts. */
+export function sanitizeCoreErrorMessage(message: string, code = ''): string {
+  if (!/request[_\s-]?id/i.test(message)) return message;
+  if (code === 'IDEMPOTENCY_CONFLICT' || /already\s+used|already\s+exists|已用于|冲突|conflict/i.test(message)) {
+    return '请求冲突，请刷新后重试';
+  }
+  if (code === 'CONFIG_APPLIED_DISMISS_FAILED' || /config\s+applied|已经保存|已保存/i.test(message)) {
+    return '设置已保存，但标记失败，请重试';
+  }
+  if (code === 'BAD_REQUEST' || /must not be empty|required|不能为空|too long|过长/i.test(message)) {
+    return '请求参数不合法';
+  }
+  return '操作失败，请重试';
+}
+
 /**
  * Parse an error string coming from the Rust thin proxy (or a network error)
  * into a structured CoreApiError. Never logs or mutates the message content.
  */
 export function parseCoreError(input: unknown): CoreApiError {
-  if (input instanceof CoreApiError) return input;
+  if (input instanceof CoreApiError) {
+    const cleaned = sanitizeCoreErrorMessage(input.message, input.code);
+    if (cleaned === input.message) return input;
+    return new CoreApiError(cleaned, input.status, input.code, input.details);
+  }
   const raw = typeof input === 'string' ? input : input instanceof Error ? input.message : String(input ?? '未知错误');
   const text = raw.trim();
   const httpMatch = /^HTTP\s+(\d{3})\s*:\s*([\s\S]*)$/.exec(text);
@@ -127,18 +146,22 @@ export function parseCoreError(input: unknown): CoreApiError {
     } catch {
       // keep plain text body
     }
-    return new CoreApiError(message || `请求失败（HTTP ${status}）`, status, code, details);
+    const cleaned = sanitizeCoreErrorMessage(message, code);
+    return new CoreApiError(cleaned || `请求失败（HTTP ${status}）`, status, code, details);
   }
   if (/^CORE_UNAVAILABLE\b/i.test(text)) {
-    return new CoreApiError(text.replace(/^CORE_UNAVAILABLE:?\s*/i, '') || '核心服务未启动或无法连接', null, 'CORE_UNAVAILABLE');
+    const message = sanitizeCoreErrorMessage(text.replace(/^CORE_UNAVAILABLE:?\s*/i, ''), 'CORE_UNAVAILABLE');
+    return new CoreApiError(message || '核心服务未启动或无法连接', null, 'CORE_UNAVAILABLE');
   }
   if (/^CORE_TIMEOUT\b/i.test(text)) {
-    return new CoreApiError(text.replace(/^CORE_TIMEOUT:?\s*/i, '') || '核心服务响应超时', null, 'CORE_TIMEOUT');
+    const message = sanitizeCoreErrorMessage(text.replace(/^CORE_TIMEOUT:?\s*/i, ''), 'CORE_TIMEOUT');
+    return new CoreApiError(message || '核心服务响应超时', null, 'CORE_TIMEOUT');
   }
   if (/^CORE_BAD_REQUEST\b/i.test(text)) {
-    return new CoreApiError(text.replace(/^CORE_BAD_REQUEST:?\s*/i, '') || '请求参数不合法', 400, 'BAD_REQUEST');
+    const message = sanitizeCoreErrorMessage(text.replace(/^CORE_BAD_REQUEST:?\s*/i, ''), 'BAD_REQUEST');
+    return new CoreApiError(message || '请求参数不合法', 400, 'BAD_REQUEST');
   }
-  return new CoreApiError(text || '未知错误', null, 'CORE_ERROR');
+  return new CoreApiError(sanitizeCoreErrorMessage(text, 'CORE_ERROR') || '未知错误', null, 'CORE_ERROR');
 }
 
 function statusToCode(status: number): string {

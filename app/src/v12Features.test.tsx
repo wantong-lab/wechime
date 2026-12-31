@@ -1,5 +1,5 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
-import { beforeEach, describe, expect, it } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
 import { MockCoreClient } from './api/mock';
 import { setActiveProvider } from './api/runtime';
@@ -291,74 +291,84 @@ describe('v1.2 Smart Time Buckets', () => {
 
 describe('v1.2 Batch selection & bulk actions', () => {
   it('completes, reopens and deletes selected tasks with Undo support', async () => {
-    const { container } = renderRoute('main');
-    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    // Freeze Date so the 8s Undo deadline cannot expire during loaded CI runs.
+    const frozenNow = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(frozenNow);
+    try {
+      const { container } = renderRoute('main');
+      await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+      const batchToggle = () => container.querySelector('button[title="批量选择待办"]') as HTMLButtonElement;
+      const undoAction = () => container.querySelector('.qq-undo-bar__btn') as HTMLButtonElement;
 
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    let bar = container.querySelector('.qq-batch-bar') as HTMLElement;
-    expect(bar).toBeTruthy();
-    expect(within(bar).getByText('已选 0 项')).toBeTruthy();
-    expect(container.querySelectorAll('.qq-select-check')).toHaveLength(10);
+      fireEvent.click(batchToggle());
+      let bar = container.querySelector('.qq-batch-bar') as HTMLElement;
+      expect(bar).toBeTruthy();
+      expect(within(bar).getByText('已选 0 项')).toBeTruthy();
+      expect(container.querySelectorAll('.qq-select-check')).toHaveLength(10);
 
-    const card1 = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
-    const card2 = container.querySelector('[data-task-id="tsk_mock_002"]') as HTMLElement;
-    fireEvent.click(within(card1).getByRole('checkbox', { name: '选择待办：【教务通知】12 月 26 日前提交开题报告终稿' }));
-    fireEvent.click(within(card2).getByRole('checkbox', { name: /选择待办：客户验收评审/ }));
-    expect(within(bar).getByText('已选 2 项')).toBeTruthy();
-    expect(card1.className).toContain('is-selected');
-    expect(card1.getAttribute('data-selected')).toBe('true');
+      const card1 = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
+      const card2 = container.querySelector('[data-task-id="tsk_mock_002"]') as HTMLElement;
+      fireEvent.click(within(card1).getByRole('checkbox', { name: '选择待办：【教务通知】12 月 26 日前提交开题报告终稿' }));
+      fireEvent.click(within(card2).getByRole('checkbox', { name: /选择待办：客户验收评审/ }));
+      expect(within(bar).getByText('已选 2 项')).toBeTruthy();
+      expect(card1.className).toContain('is-selected');
+      expect(card1.getAttribute('data-selected')).toBe('true');
 
-    fireEvent.click(within(bar).getByRole('button', { name: '批量完成' }));
-    await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
-    await waitFor(() => {
-      const tasks = useAppStore.getState().tasks;
-      expect(tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('done');
-      expect(tasks.find((task) => task.id === 'tsk_mock_002')?.status).toBe('done');
-    });
-    expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已批量完成 2 项');
-    expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已批量完成 2 项待办'))).toBe(true);
+      fireEvent.click(within(bar).getByRole('button', { name: '批量完成' }));
+      await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
+      await waitFor(() => {
+        const tasks = useAppStore.getState().tasks;
+        expect(tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('done');
+        expect(tasks.find((task) => task.id === 'tsk_mock_002')?.status).toBe('done');
+      });
+      expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已批量完成 2 项');
+      expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('已批量完成 2 项待办'))).toBe(true);
 
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() => {
-      const tasks = useAppStore.getState().tasks;
-      expect(tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('todo');
-      expect(tasks.find((task) => task.id === 'tsk_mock_002')?.status).toBe('todo');
-    });
+      fireEvent.click(undoAction());
+      await waitFor(() => {
+        const tasks = useAppStore.getState().tasks;
+        expect(tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('todo');
+        expect(tasks.find((task) => task.id === 'tsk_mock_002')?.status).toBe('todo');
+      });
 
-    // Bulk "设为待办" on a completed task, then undo back to done.
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    const doneCard = container.querySelector('[data-task-id="tsk_mock_009"]') as HTMLElement;
-    fireEvent.click(within(doneCard).getByRole('checkbox', { name: /选择待办：/ }));
-    bar = container.querySelector('.qq-batch-bar') as HTMLElement;
-    fireEvent.click(within(bar).getByRole('button', { name: '设为待办' }));
-    await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('todo'));
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done'));
+      // Bulk "设为待办" on a completed task, then undo back to done.
+      fireEvent.click(batchToggle());
+      const doneCard = container.querySelector('[data-task-id="tsk_mock_009"]') as HTMLElement;
+      fireEvent.click(within(doneCard).getByRole('checkbox', { name: /选择待办：/ }));
+      bar = container.querySelector('.qq-batch-bar') as HTMLElement;
+      fireEvent.click(within(bar).getByRole('button', { name: '设为待办' }));
+      await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('todo'));
+      fireEvent.click(undoAction());
+      await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done'));
 
-    // Bulk delete restores snapshots via POST /v1/tasks/restore on Undo.
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    const card5 = container.querySelector('[data-task-id="tsk_mock_005"]') as HTMLElement;
-    fireEvent.click(within(card5).getByRole('checkbox', { name: /选择待办：/ }));
-    bar = container.querySelector('.qq-batch-bar') as HTMLElement;
-    fireEvent.click(within(bar).getByRole('button', { name: '批量删除' }));
-    await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.id === 'tsk_mock_005')).toBe(false));
-    expect(container.querySelector('.qq-batch-bar')).toBeNull();
-    expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已批量删除 1 项');
-    expect(container.querySelectorAll('.qq-task-card')).toHaveLength(9);
+      // Bulk delete restores snapshots via POST /v1/tasks/restore on Undo.
+      fireEvent.click(batchToggle());
+      const card5 = container.querySelector('[data-task-id="tsk_mock_005"]') as HTMLElement;
+      fireEvent.click(within(card5).getByRole('checkbox', { name: /选择待办：/ }));
+      bar = container.querySelector('.qq-batch-bar') as HTMLElement;
+      fireEvent.click(within(bar).getByRole('button', { name: '批量删除' }));
+      await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.id === 'tsk_mock_005')).toBe(false));
+      await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
+      expect(container.querySelector('.qq-undo-bar')?.textContent).toContain('已批量删除 1 项');
+      expect(container.querySelectorAll('.qq-task-card')).toHaveLength(9);
 
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('生日蛋糕'))).toBe(true));
-    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
-    expect(useAppStore.getState().tasks.some((task) => task.title.includes('生日蛋糕') && task.chatName === '家庭群')).toBe(true);
+      fireEvent.click(undoAction());
+      await waitFor(() => expect(useAppStore.getState().tasks.some((task) => task.title.includes('生日蛋糕'))).toBe(true));
+      await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+      expect(useAppStore.getState().tasks.some((task) => task.title.includes('生日蛋糕') && task.chatName === '家庭群')).toBe(true);
 
-    // 全选当前 + 退出.
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    bar = container.querySelector('.qq-batch-bar') as HTMLElement;
-    fireEvent.click(within(bar).getByRole('button', { name: '全选当前' }));
-    expect(within(bar).getByText('已选 10 项')).toBeTruthy();
-    fireEvent.click(within(bar).getByRole('button', { name: '退出' }));
-    expect(container.querySelector('.qq-batch-bar')).toBeNull();
-    expect(container.querySelectorAll('.qq-select-check')).toHaveLength(0);
+      // 全选当前 + 退出.
+      fireEvent.click(batchToggle());
+      bar = container.querySelector('.qq-batch-bar') as HTMLElement;
+      fireEvent.click(within(bar).getByRole('button', { name: '全选当前' }));
+      expect(within(bar).getByText('已选 10 项')).toBeTruthy();
+      fireEvent.click(within(bar).getByRole('button', { name: '退出' }));
+      await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
+      expect(container.querySelectorAll('.qq-select-check')).toHaveLength(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -468,62 +478,66 @@ describe('v1.2 partial undo failure recovery', () => {
   });
 
   it('shrinks bulk-status undoEntry to remaining done items when todo succeeds and done fails', async () => {
-    const client = installFastMock();
-    const { container } = renderRoute('main');
-    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    const frozenNow = Date.now();
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(frozenNow);
+    try {
+      const client = installFastMock();
+      const { container } = renderRoute('main');
+      await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+      const batchToggle = () => container.querySelector('button[title="批量选择待办"]') as HTMLButtonElement;
+      const undoAction = () => container.querySelector('.qq-undo-bar__btn') as HTMLButtonElement;
 
-    // Mixed previous statuses: tsk_mock_001 is todo, tsk_mock_009 is already done.
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    const todoCard = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
-    const doneCard = container.querySelector('[data-task-id="tsk_mock_009"]') as HTMLElement;
-    fireEvent.click(within(todoCard).getByRole('checkbox', { name: /选择待办：/ }));
-    fireEvent.click(within(doneCard).getByRole('checkbox', { name: /选择待办：/ }));
-    fireEvent.click(within(container.querySelector('.qq-batch-bar') as HTMLElement).getByRole('button', { name: '批量完成' }));
-    await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
-    await waitFor(() => expect(useAppStore.getState().undoEntry?.kind).toBe('bulk-status'));
+      // Mixed previous statuses: tsk_mock_001 is todo, tsk_mock_009 is already done.
+      fireEvent.click(batchToggle());
+      const todoCard = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
+      const doneCard = container.querySelector('[data-task-id="tsk_mock_009"]') as HTMLElement;
+      fireEvent.click(within(todoCard).getByRole('checkbox', { name: /选择待办：/ }));
+      fireEvent.click(within(doneCard).getByRole('checkbox', { name: /选择待办：/ }));
+      fireEvent.click(within(container.querySelector('.qq-batch-bar') as HTMLElement).getByRole('button', { name: '批量完成' }));
+      await waitFor(() => expect(container.querySelector('.qq-batch-bar')).toBeNull());
+      await waitFor(() => expect(useAppStore.getState().undoEntry?.kind).toBe('bulk-status'));
 
-    const pending = useAppStore.getState().undoEntry;
-    if (pending?.kind !== 'bulk-status') throw new Error('expected bulk-status undo entry');
-    expect(pending.previous.map((item) => item.status).sort()).toEqual(['done', 'todo']);
+      const pending = useAppStore.getState().undoEntry;
+      if (pending?.kind !== 'bulk-status') throw new Error('expected bulk-status undo entry');
+      expect(pending.previous.map((item) => item.status).sort()).toEqual(['done', 'todo']);
 
-    const originalBulk = client.bulkTasks.bind(client);
-    const bulkCalls: Array<{ ids: string[]; action: string }> = [];
-    let failDone = true;
-    client.bulkTasks = async (ids, action) => {
-      bulkCalls.push({ ids: [...ids], action });
-      if (action === 'done' && failDone) throw new Error('HTTP 500: {"error":"bulk done boom"}');
-      return originalBulk(ids, action);
-    };
+      const originalBulk = client.bulkTasks.bind(client);
+      const bulkCalls: Array<{ ids: string[]; action: string }> = [];
+      let failDone = true;
+      client.bulkTasks = async (ids, action) => {
+        bulkCalls.push({ ids: [...ids], action });
+        if (action === 'done' && failDone) throw new Error('HTTP 500: {"error":"bulk done boom"}');
+        return originalBulk(ids, action);
+      };
 
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() =>
-      expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('撤销失败：bulk done boom'))).toBe(true),
-    );
-    expect(bulkCalls).toEqual([
-      { ids: ['tsk_mock_001'], action: 'todo' },
-      { ids: ['tsk_mock_009'], action: 'done' },
-    ]);
-    await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('todo'));
-    expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
+      fireEvent.click(undoAction());
+      await waitFor(() =>
+        expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('撤销失败：bulk done boom'))).toBe(true),
+      );
+      expect(bulkCalls).toEqual([
+        { ids: ['tsk_mock_001'], action: 'todo' },
+        { ids: ['tsk_mock_009'], action: 'done' },
+      ]);
+      await waitFor(() => expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_001')?.status).toBe('todo'));
+      expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
 
-    const remaining = useAppStore.getState().undoEntry;
-    expect(remaining?.kind).toBe('bulk-status');
-    if (remaining?.kind !== 'bulk-status') throw new Error('expected shrunk bulk-status entry');
-    expect(remaining.previous).toEqual([{ id: 'tsk_mock_009', status: 'done' }]);
+      const remaining = useAppStore.getState().undoEntry;
+      expect(remaining?.kind).toBe('bulk-status');
+      if (remaining?.kind !== 'bulk-status') throw new Error('expected shrunk bulk-status entry');
+      expect(remaining.previous).toEqual([{ id: 'tsk_mock_009', status: 'done' }]);
 
-    // Retry only restores the remaining done item.
-    failDone = false;
-    bulkCalls.length = 0;
-    // This long UI recovery case can exceed the real-time 8s Undo TTL on a
-    // loaded CI worker; extend only the deadline so the retry path stays under test.
-    const stillPending = useAppStore.getState().undoEntry;
-    if (stillPending) {
-      useAppStore.setState({ undoEntry: { ...stillPending, expiresAt: Date.now() + 60_000 } });
+      // Retry only restores the remaining done item within the deterministic clock window.
+      failDone = false;
+      bulkCalls.length = 0;
+      vi.setSystemTime(frozenNow + 2_000);
+      fireEvent.click(undoAction());
+      await waitFor(() => expect(useAppStore.getState().undoEntry).toBeNull());
+      expect(bulkCalls).toEqual([{ ids: ['tsk_mock_009'], action: 'done' }]);
+      expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
+    } finally {
+      vi.useRealTimers();
     }
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() => expect(useAppStore.getState().undoEntry).toBeNull());
-    expect(bulkCalls).toEqual([{ ids: ['tsk_mock_009'], action: 'done' }]);
-    expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
   });
 });
 

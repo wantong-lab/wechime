@@ -51,8 +51,10 @@ export function DismissNoiseModal({
   const currentAccount = useAppStore((state) => resolveFeedbackAccount(state));
   const exiting = exitingProp ?? phase === 'exiting';
   const open = openProp ?? !exiting;
-  const useV2 = supportsDismissFeedback(health) && isWechatGroupTask(task);
+  const supportsV2Now = supportsDismissFeedback(health) && isWechatGroupTask(task);
 
+  const [lockedUseV2, setLockedUseV2] = useState(supportsV2Now);
+  const useV2 = lockedUseV2;
   const [reason, setReason] = useState('');
   const [muteChat, setMuteChat] = useState(false);
   const [noiseKeyword, setNoiseKeyword] = useState('');
@@ -88,6 +90,7 @@ export function DismissNoiseModal({
     setFormTaskId(task.id);
     setFormOpen(open);
     if (open) {
+      setLockedUseV2(supportsV2Now);
       setReason('');
       setMuteChat(false);
       setNoiseKeyword('');
@@ -255,16 +258,37 @@ export function DismissNoiseModal({
     setNoiseKeyword(clampCodePoints(value, DISMISS_KEYWORD_MAX));
   };
 
+  const submitOrdinary = async (): Promise<void> => {
+    if (submittingRef.current || !open || exiting) return;
+    const capturedSession = sessionRef.current;
+    submittingRef.current = true;
+    setSubmitting(true);
+    setError(null);
+    const ok = await dismissTaskAsNoise(task.id, {
+      muteChat: muteChat && canMuteChat,
+      noiseKeyword: noiseKeyword.trim() || undefined,
+    });
+    if (sessionRef.current !== capturedSession) return;
+    submittingRef.current = false;
+    setSubmitting(false);
+    if (ok) onClose();
+    else showError('标记失败，请稍后重试');
+  };
+
   const submitV2 = async (): Promise<void> => {
     if (submittingRef.current || !open || exiting) return;
-    if (lockedAccount && currentAccount && currentAccount !== lockedAccount) {
+    if (currentAccount !== lockedAccount) {
       showError('当前微信账号已切换，请关闭后重新核对');
       return;
     }
     const cleanReason = reason.trim();
     if (!cleanReason) {
-      showError('请填写原因');
-      reasonInputRef.current?.focus();
+      // Leaving the optional reason empty intentionally uses ordinary dismissal.
+      await submitOrdinary();
+      return;
+    }
+    if (!supportsDismissFeedback(health)) {
+      showError('当前版本暂不支持保存原因，请升级后重试');
       return;
     }
     if (countCodePoints(cleanReason) > DISMISS_REASON_MAX) {
@@ -274,11 +298,13 @@ export function DismissNoiseModal({
     let contextMode: 'fresh' | 'preview_matched' | 'reason_only' = 'fresh';
     let expectedContextDigest: string | undefined;
     let includeLegacyContext = false;
-    if (chatExpanded) {
+    if (reasonOnly || previewFailed) {
+      contextMode = 'reason_only';
+    } else if (preview && preview.contextStatus === 'unavailable') {
+      contextMode = 'reason_only';
+    } else if (chatExpanded) {
       if (!preview) {
-        contextMode = previewFailed || previewLoading ? 'reason_only' : 'fresh';
-      } else if (reasonOnly || previewFailed || preview.contextStatus === 'unavailable') {
-        contextMode = 'reason_only';
+        contextMode = previewLoading ? 'reason_only' : 'fresh';
       } else {
         contextMode = 'preview_matched';
         expectedContextDigest = preview.contextDigest;
@@ -323,27 +349,10 @@ export function DismissNoiseModal({
     showError(outcome.message || '标记失败，请稍后重试');
   };
 
-  const submitLegacy = async (): Promise<void> => {
-    if (submittingRef.current || !open || exiting) return;
-    const capturedSession = sessionRef.current;
-    submittingRef.current = true;
-    setSubmitting(true);
-    setError(null);
-    const ok = await dismissTaskAsNoise(task.id, {
-      muteChat: muteChat && canMuteChat,
-      noiseKeyword: noiseKeyword.trim() || undefined,
-    });
-    if (sessionRef.current !== capturedSession) return;
-    submittingRef.current = false;
-    setSubmitting(false);
-    if (ok) onClose();
-    else showError('标记失败，请稍后重试');
-  };
-
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault();
     if (useV2) await submitV2();
-    else await submitLegacy();
+    else await submitOrdinary();
   };
 
   const moreSummary = [

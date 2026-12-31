@@ -19,7 +19,7 @@ export function appendReasonChip(current: string, chip: string, max = DISMISS_RE
   const existing = current;
   if (!chip) return existing;
   const segments = existing
-    .split(/[；;，,、\n]/)
+    .split(/[；;，,、。.!！?？\n]/)
     .map((segment) => segment.trim())
     .filter(Boolean);
   if (segments.includes(chip)) return existing;

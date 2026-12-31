@@ -68,6 +68,8 @@ describe('v2.0 dismiss modal input, chips and context preview', () => {
     expect(appendReasonChip('', '他人负责的分工')).toBe('他人负责的分工');
     expect(appendReasonChip('他人负责的分工', '他人负责的分工')).toBe('他人负责的分工');
     expect(appendReasonChip('已有内容', '无需我跟进', 160)).toBe('已有内容；无需我跟进');
+    expect(appendReasonChip('他人负责的分工。', '他人负责的分工')).toBe('他人负责的分工。');
+    expect(appendReasonChip('无需我跟进！', '无需我跟进')).toBe('无需我跟进！');
     const nearLimit = '字'.repeat(159);
     expect(appendReasonChip(nearLimit, '纯背景/通知', 160)).toBe(nearLimit);
     expect(countCodePoints('😀😀')).toBe(2);
@@ -91,11 +93,6 @@ describe('v2.0 dismiss modal input, chips and context preview', () => {
     fireEvent.change(reason, { target: { value: '😀'.repeat(161) } });
     expect(countCodePoints(reason.value)).toBe(160);
 
-    fireEvent.change(reason, { target: { value: '   ' } });
-    fireEvent.click(within(dialog).getByRole('button', { name: '确认非待办' }));
-    expect(within(dialog).getByRole('alert').textContent).toContain('请填写原因');
-    expect(dismissSpy).not.toHaveBeenCalled();
-
     fireEvent.change(reason, { target: { value: '纯背景/通知' } });
     fireEvent.compositionStart(reason);
     fireEvent.keyDown(reason, { key: 'Enter', metaKey: true });
@@ -110,6 +107,15 @@ describe('v2.0 dismiss modal input, chips and context preview', () => {
       mute_chat: false,
       expected_task_revision: expect.any(String),
     });
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '标记非待办' })).toBeNull());
+
+    // Leaving the optional reason blank deliberately uses ordinary dismissal.
+    const ordinarySpy = vi.spyOn(client, 'dismissTask');
+    const blankDialog = await openDismissModal(container, 'tsk_mock_002');
+    fireEvent.change(within(blankDialog).getByLabelText('原因（可选，供 AI 参考）'), { target: { value: '   ' } });
+    fireEvent.click(within(blankDialog).getByRole('button', { name: '确认非待办' }));
+    await waitFor(() => expect(ordinarySpy).toHaveBeenCalledTimes(1));
+    expect(dismissSpy).toHaveBeenCalledTimes(1);
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '标记非待办' })).toBeNull());
   });
 

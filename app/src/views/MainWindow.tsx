@@ -53,14 +53,15 @@ export function MainWindow() {
       }
       const undoCombo = (event.metaKey || event.ctrlKey) && !event.shiftKey && event.key.toLowerCase() === 'z';
       if (!undoCombo) return;
+      // IME composition uses Ctrl/Cmd+Z internally — never hijack it.
+      if (event.isComposing || event.keyCode === 229) return;
+      // Native text editing undo stays authoritative inside inputs/textareas,
+      // including inputs nested in the feedback manager or other dialogs.
+      if (isEditableTarget(event.target)) return;
       if (state.feedbackManagerOpen) {
         event.preventDefault();
         return;
       }
-      // IME composition uses Ctrl/Cmd+Z internally — never hijack it.
-      if (event.isComposing || event.keyCode === 229) return;
-      // Native text editing undo stays authoritative inside inputs/textareas.
-      if (isEditableTarget(event.target)) return;
       // A foreground dialog (e.g. dismiss confirmation) blocks background undo.
       if (document.querySelector('.qq-dismiss-modal, .qq-edit-modal, .qq-feedback-manager')) return;
       if (!state.undoEntry) return;

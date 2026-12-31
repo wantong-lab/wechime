@@ -1756,8 +1756,18 @@ export class MockCoreClient implements CoreClient {
     this.assertNotDisposed();
   }
 
+  /**
+   * Call synchronously immediately after the simulated delay (before any
+   * read/mutation) so a newer snapshot written by another window is never
+   * missed and this instance cannot overwrite it with stale in-memory state.
+   */
+  private syncFromStorage(): void {
+    if (this.persist) this.reloadFromStorage();
+  }
+
   async coreStatus(): Promise<CoreHostStatus> {
     await this.simulate();
+    this.syncFromStorage();
     return {
       socketPath: '/mock/core.sock',
       socketReachable: true,
@@ -1773,6 +1783,7 @@ export class MockCoreClient implements CoreClient {
 
   async health(): Promise<HealthResponse> {
     await this.simulate();
+    this.syncFromStorage();
     return {
       ok: true,
       version: '1.9.0-mock',
@@ -1788,6 +1799,7 @@ export class MockCoreClient implements CoreClient {
 
   async listTasks(params: { sort?: SortMode; status?: string; priority?: string; platform?: string; q?: string } = {}): Promise<TaskListResponse> {
     await this.simulate();
+    this.syncFromStorage();
     let result = [...this.tasks];
     if (params.status) result = result.filter((task) => task.status === params.status);
     if (params.priority) result = result.filter((task) => task.priority === params.priority);
@@ -1802,6 +1814,7 @@ export class MockCoreClient implements CoreClient {
 
   async createTask(input: CreateTaskInput): Promise<Task> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const title = input.title.trim();
     if (!title) throw new CoreApiError('待办标题不能为空', 400, 'BAD_REQUEST');
@@ -1839,6 +1852,7 @@ export class MockCoreClient implements CoreClient {
 
   async updateTask(id: string, patch: UpdateTaskInput): Promise<Task> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const index = this.tasks.findIndex((task) => task.id === id);
     if (index < 0) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
@@ -1879,6 +1893,7 @@ export class MockCoreClient implements CoreClient {
 
   async deleteTask(id: string): Promise<void> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const exists = this.tasks.some((task) => task.id === id);
     if (!exists) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
@@ -1889,6 +1904,7 @@ export class MockCoreClient implements CoreClient {
 
   async clearDone(): Promise<{ cleared: number }> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const before = this.tasks.length;
     this.tasks = this.tasks.filter((task) => task.status !== 'done');
@@ -1902,6 +1918,7 @@ export class MockCoreClient implements CoreClient {
 
   async bulkTasks(ids: string[], action: BulkTaskAction): Promise<BulkTaskResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     if (action !== 'done' && action !== 'todo' && action !== 'delete') {
       throw new CoreApiError('不支持的批量操作', 400, 'BAD_REQUEST');
@@ -1947,6 +1964,7 @@ export class MockCoreClient implements CoreClient {
 
   async dismissTask(id: string, input: DismissTaskInput = {}): Promise<DismissTaskResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const task = this.tasks.find((item) => item.id === id);
     if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
@@ -1991,6 +2009,7 @@ export class MockCoreClient implements CoreClient {
 
   async dismissTaskWithFeedback(id: string, input: DismissWithFeedbackInput): Promise<DismissWithFeedbackResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const requestId = (input.request_id ?? '').trim();
     const expectedRevision = (input.expected_task_revision ?? '').trim();
@@ -1998,7 +2017,7 @@ export class MockCoreClient implements CoreClient {
     const contextMode = (input.context_mode ?? '').trim().toLowerCase();
     const expectedDigest = (input.expected_context_digest ?? '').trim();
     const keyword = (input.noise_keyword ?? '').trim();
-    if (!requestId) throw new CoreApiError('request_id 不能为空', 400, 'BAD_REQUEST');
+    if (!requestId) throw new CoreApiError('请求参数不合法', 400, 'BAD_REQUEST');
     if (!expectedRevision) throw new CoreApiError('expected_task_revision 不能为空', 400, 'BAD_REQUEST');
     const reasonPoints = Array.from(rawReason);
     if (reasonPoints.length < 1 || reasonPoints.length > 160) {
@@ -2034,7 +2053,7 @@ export class MockCoreClient implements CoreClient {
     const nowSec = Math.floor(this.now().getTime() / 1000);
     if (existing) {
       if (existing.sourceAccount !== account || existing.requestFingerprint !== fingerprint) {
-        throw new CoreApiError('request_id 已用于不同请求', 409, 'IDEMPOTENCY_CONFLICT');
+        throw new CoreApiError('请求冲突，请刷新后重试', 409, 'IDEMPOTENCY_CONFLICT');
       }
       if (existing.state === 'undone') {
         return {
@@ -2216,6 +2235,7 @@ export class MockCoreClient implements CoreClient {
     input: UndoDismissOperationInput = {},
   ): Promise<UndoDismissOperationResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const op = this.operations.find((item) => item.id === operationId);
@@ -2285,6 +2305,7 @@ export class MockCoreClient implements CoreClient {
 
   async getTaskDismissContext(id: string): Promise<TaskDismissContextPreview> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const task = this.getTaskOrThrow(id);
@@ -2298,6 +2319,7 @@ export class MockCoreClient implements CoreClient {
     params: { limit?: number; offset?: number; talker?: string; q?: string } = {},
   ): Promise<DismissFeedbackListResponse> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const limit = Math.min(50, Math.max(1, Math.round(params.limit ?? 20)));
@@ -2344,6 +2366,7 @@ export class MockCoreClient implements CoreClient {
 
   async getDismissFeedback(id: string): Promise<DismissFeedbackItem> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const item = this.activeFeedback(account).find((entry) => entry.id === id);
@@ -2356,6 +2379,7 @@ export class MockCoreClient implements CoreClient {
     input: { reason: string; revision: number },
   ): Promise<DismissFeedbackItem> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const revision = Math.trunc(Number(input.revision));
@@ -2391,6 +2415,7 @@ export class MockCoreClient implements CoreClient {
 
   async deleteDismissFeedback(id: string, revision: number): Promise<DeleteDismissFeedbackResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const rev = Math.trunc(Number(revision));
@@ -2449,6 +2474,7 @@ export class MockCoreClient implements CoreClient {
 
   async getDismissFeedbackRecapturePreview(id: string): Promise<DismissFeedbackRecapturePreview> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const item = this.activeFeedback(account).find((entry) => entry.id === id);
@@ -2461,6 +2487,7 @@ export class MockCoreClient implements CoreClient {
     input: DismissFeedbackRecaptureInput,
   ): Promise<DismissFeedbackRecaptureResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const account = this.requireFeedbackAccount();
     const revision = Math.trunc(Number(input.revision));
@@ -2521,6 +2548,7 @@ export class MockCoreClient implements CoreClient {
 
   async restoreTask(snapshot: TaskRestoreInput): Promise<Task> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const requestId = snapshot.request_id?.trim() ?? '';
     if (requestId) {
@@ -2528,6 +2556,7 @@ export class MockCoreClient implements CoreClient {
       if (priorId) {
         const existing = this.tasks.find((item) => item.id === priorId);
         if (existing) return clone(withRevision(existing));
+        throw new CoreApiError('恢复请求已处理，但对应待办已不存在', 409, 'RESTORE_REQUEST_CONSUMED');
       }
     }
     const title = (snapshot?.title ?? '').trim();
@@ -2613,6 +2642,7 @@ export class MockCoreClient implements CoreClient {
 
   async getDailyDigest(): Promise<DailyDigest> {
     await this.simulate();
+    this.syncFromStorage();
     const now = this.now();
     const { counts, markdown } = buildDigestMarkdown(this.tasks, now);
     return { ok: true, generatedAt: iso(now), counts, markdown };
@@ -2620,6 +2650,7 @@ export class MockCoreClient implements CoreClient {
 
   async startSync(request: SyncRequest): Promise<SyncStartResponse> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     if (this.syncing) throw new CoreApiError('已有同步任务进行中', 409, 'CONFLICT');
     this.syncing = true;
@@ -2759,11 +2790,13 @@ export class MockCoreClient implements CoreClient {
 
   async listSyncRuns(): Promise<SyncRun[]> {
     await this.simulate();
+    this.syncFromStorage();
     return clone(this.runs);
   }
 
   async getSyncCoverage(): Promise<SyncCoverage> {
     await this.simulate();
+    this.syncFromStorage();
     const latest = this.runs[0];
     const deferred = latest?.sessionsDeferred ?? 0;
     const skippedLastRun = latest?.skippedVoiceMessages ?? 0;
@@ -2784,6 +2817,7 @@ export class MockCoreClient implements CoreClient {
 
   async wechatStatus(): Promise<WechatStatus> {
     await this.simulate();
+    this.syncFromStorage();
     return {
       wechatReady: true,
       installed: true,
@@ -2805,6 +2839,7 @@ export class MockCoreClient implements CoreClient {
 
   async decryptWechat(force = false): Promise<DecryptResult> {
     await this.wait(Math.max(this.latencyMs, this.latencyMs > 0 ? 260 : 0));
+    this.syncFromStorage();
     this.assertNotDisposed();
     const before = this.decryptedDbs;
     const updated = force ? false : this.decryptedDbs >= 4;
@@ -2817,6 +2852,7 @@ export class MockCoreClient implements CoreClient {
 
   async importLegacyKeys(): Promise<ImportLegacyResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     this.keyCount = Math.max(this.keyCount, 6);
     this.save();
@@ -2825,6 +2861,7 @@ export class MockCoreClient implements CoreClient {
 
   async addWechatKey(keyHex: string, wxid?: string): Promise<AddKeyResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const value = keyHex.trim();
     if (!/^[0-9a-fA-F]{64}$/.test(value)) throw new CoreApiError('密钥必须为 64 位十六进制字符串', 400, 'BAD_REQUEST');
@@ -2836,6 +2873,7 @@ export class MockCoreClient implements CoreClient {
 
   async setWechatImageKey(aesKey: string, wxid?: string): Promise<WechatImageKeyResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const value = aesKey.trim();
     if (!value) throw new CoreApiError('图片密钥不能为空', 400, 'BAD_REQUEST');
@@ -2856,6 +2894,7 @@ export class MockCoreClient implements CoreClient {
 
   async autoDeriveWechatImageKey(wxid?: string): Promise<WechatImageKeyResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     if (wxid !== undefined && wxid.includes('..')) throw new CoreApiError('非法 wxid', 400, 'BAD_REQUEST');
     const masked = '0c9d****mock';
@@ -2873,6 +2912,7 @@ export class MockCoreClient implements CoreClient {
 
   async getWechatImage(id: string, _params: { talker?: string; ts?: number | string } = {}): Promise<WechatImage> {
     await this.simulate();
+    this.syncFromStorage();
     const imageId = id.trim();
     if (!imageId) throw new CoreApiError('图片 ID 不能为空', 400, 'BAD_REQUEST');
     return {
@@ -2889,11 +2929,13 @@ export class MockCoreClient implements CoreClient {
 
   async getConfig(): Promise<CoreConfig> {
     await this.simulate();
+    this.syncFromStorage();
     return clone(this.config);
   }
 
   async updateConfig(update: ConfigUpdate): Promise<CoreConfig> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const next: CoreConfig = { ...this.config };
     if (update.enabled !== undefined) next.enabled = update.enabled;
@@ -2949,6 +2991,7 @@ export class MockCoreClient implements CoreClient {
 
   async syncReminders(options: RemindersSyncOptions = {}): Promise<RemindersSyncResult> {
     await this.simulate();
+    this.syncFromStorage();
     this.assertNotDisposed();
     const requestedList = options.listName?.trim().slice(0, 64) ?? '';
     const listName = requestedList || this.config.remindersListName || DEFAULT_REMINDERS_LIST_NAME;
@@ -2985,6 +3028,7 @@ export class MockCoreClient implements CoreClient {
 
   async testLlm(): Promise<LlmTestResult> {
     await this.wait(Math.max(this.latencyMs, this.latencyMs > 0 ? 160 : 0));
+    this.syncFromStorage();
     if (this.config.backend !== 'ollama' && !this.config.apiKeySet) {
       return { ok: false, latencyMs: null, model: this.config.model, message: null, error: '尚未配置 API Key，请先填写并保存' };
     }
@@ -3026,6 +3070,7 @@ export class MockCoreClient implements CoreClient {
     options: { before?: number; after?: number } = {},
   ): Promise<TaskContextResponse> {
     await this.simulate();
+    this.syncFromStorage();
     const task = this.tasks.find((item) => item.id === id);
     if (!task) throw new CoreApiError('未找到该待办', 404, 'NOT_FOUND');
     if (task.platform !== 'wechat' || !task.chatId) {
@@ -3210,6 +3255,7 @@ export class MockCoreClient implements CoreClient {
 
   async searchChat(params: ChatSearchParams = {}): Promise<ChatSearchResponse> {
     await this.simulate();
+    this.syncFromStorage();
     if (this.decryptedDbs <= 0) {
       return {
         available: false,
@@ -3248,6 +3294,7 @@ export class MockCoreClient implements CoreClient {
 
   async getChatHistory(params: ChatHistoryParams): Promise<ChatHistoryResponse> {
     await this.simulate();
+    this.syncFromStorage();
     const requestedTalker = (params.talker ?? '').trim();
     const transcripts = buildMockTranscripts(this.now());
     const transcript =
@@ -3316,6 +3363,7 @@ export class MockCoreClient implements CoreClient {
     params: { limit?: number; q?: string; groupsOnly?: boolean } = {},
   ): Promise<WechatSessionsResponse> {
     await this.simulate();
+    this.syncFromStorage();
     const nowMs = this.now().getTime();
     const query = params.q?.trim().toLowerCase() ?? '';
     const limit = Math.min(200, Math.max(1, Math.round(params.limit ?? 50)));

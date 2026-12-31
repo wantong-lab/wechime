@@ -477,4 +477,67 @@ describe('v2.0 mock dismiss feedback loop', () => {
     await expect(second.undoDismissOperation(opId)).rejects.toThrow();
     localStorage.removeItem('wx-todo-studio:mock:v2');
   });
+
+  it('syncs persisted snapshots between windows without stale 404s or lost concurrent writes', async () => {
+    const a = createMock({ persist: true });
+    const b = createMock({ persist: true });
+    try {
+      const taskA = await foundTask(a, 'tsk_mock_001');
+      const first = await a.dismissTaskWithFeedback(taskA.id, {
+        request_id: 'dual-req-1',
+        expected_task_revision: taskA.taskRevision!,
+        reason: '窗口甲',
+        context_mode: 'reason_only',
+      });
+      expect(first.operationState).toBe('committed');
+      if (first.operationState !== 'committed') throw new Error('expected committed');
+      // B never received a BroadcastChannel event but must see A's persisted record.
+      expect((await b.listDismissFeedback()).total).toBe(1);
+      expect((await b.getDismissFeedback(first.feedbackId)).reason).toBe('窗口甲');
+
+      const taskB = (await b.listTasks()).tasks.find((task) => task.id === 'tsk_mock_002')!;
+      const taskC = (await a.listTasks()).tasks.find((task) => task.id === 'tsk_mock_003')!;
+      const [r1, r2] = await Promise.all([
+        a.dismissTaskWithFeedback(taskC.id, {
+          request_id: 'dual-req-2',
+          expected_task_revision: taskC.taskRevision!,
+          reason: '窗口甲二',
+          context_mode: 'reason_only',
+        }),
+        b.dismissTaskWithFeedback(taskB.id, {
+          request_id: 'dual-req-3',
+          expected_task_revision: taskB.taskRevision!,
+          reason: '窗口乙',
+          context_mode: 'reason_only',
+        }),
+      ]);
+      expect(r1.operationState).toBe('committed');
+      expect(r2.operationState).toBe('committed');
+      const c = createMock({ persist: true });
+      try {
+        expect((await c.listDismissFeedback()).total).toBe(3);
+      } finally {
+        c.dispose();
+      }
+    } finally {
+      a.dispose();
+      b.dispose();
+      localStorage.removeItem('wx-todo-studio:mock:v2');
+    }
+  });
+
+  it('rejects a consumed restore request_id after the restored task is deleted again', async () => {
+    const mock = createMock();
+    const source = await foundTask(mock, 'tsk_mock_002');
+    await mock.deleteTask(source.id);
+    const snapshot = taskToRestoreInput(source);
+    const restored = await mock.restoreTask({ ...snapshot, request_id: 'restore-consumed-1' });
+    expect(restored.id).toBe(source.id);
+    await mock.deleteTask(restored.id);
+    const before = (await mock.listTasks()).tasks.length;
+    await expect(
+      mock.restoreTask({ ...snapshot, request_id: 'restore-consumed-1' }),
+    ).rejects.toMatchObject({ status: 409, code: 'RESTORE_REQUEST_CONSUMED' });
+    expect((await mock.listTasks()).tasks.length).toBe(before);
+  });
 });
