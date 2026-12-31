@@ -627,7 +627,6 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 		return nil
 	}); err != nil {
-		unlockAccount()
 		if keyPresent {
 			if hadPreviousKey {
 				_ = s.opts.Secrets.SaveLLMAPIKey(context.Background(), previousKey)
@@ -636,6 +635,7 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 				_ = s.opts.Secrets.SaveLLMAPIKey(context.Background(), "")
 			}
 		}
+		unlockAccount()
 		if errors.Is(err, config.ErrInvalidConfig) {
 			writeError(w, http.StatusBadRequest, err.Error())
 		} else {

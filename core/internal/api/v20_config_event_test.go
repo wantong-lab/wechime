@@ -7,11 +7,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"wx-todo-studio/core/internal/config"
 	"wx-todo-studio/core/internal/secrets"
 )
 
@@ -195,6 +198,144 @@ func TestV20PublishConfigChangedSerializesWithAccountSwitch(t *testing.T) {
 	}
 	if !seenNew {
 		t.Fatalf("missing switched-account config.changed: %+v", events)
+	}
+}
+
+type v20RollbackBlockingSecrets struct {
+	*secrets.MemoryStore
+	mu              sync.Mutex
+	saveCalls       int
+	rollbackEntered chan struct{}
+	releaseCh       chan struct{}
+	releaseOnce     sync.Once
+}
+
+func newV20RollbackBlockingSecrets(base *secrets.MemoryStore) *v20RollbackBlockingSecrets {
+	return &v20RollbackBlockingSecrets{
+		MemoryStore:     base,
+		rollbackEntered: make(chan struct{}),
+		releaseCh:       make(chan struct{}),
+	}
+}
+
+func (s *v20RollbackBlockingSecrets) SaveLLMAPIKey(ctx context.Context, key string) error {
+	s.mu.Lock()
+	s.saveCalls++
+	call := s.saveCalls
+	s.mu.Unlock()
+	if call == 2 {
+		close(s.rollbackEntered)
+		select {
+		case <-s.releaseCh:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return s.MemoryStore.SaveLLMAPIKey(ctx, key)
+}
+
+func (s *v20RollbackBlockingSecrets) releaseRollback() {
+	s.releaseOnce.Do(func() { close(s.releaseCh) })
+}
+
+func TestV20PutConfigHoldsAccountMuDuringKeyRollback(t *testing.T) {
+	env := newTestEnv(t, envOptions{noLLM: true})
+	const (
+		oldKey     = "sk-secret-e2e-key-4321"
+		tempKey    = "sk-temporary-rollback-key"
+		oldAccount = "wxid_fail_rollback_account"
+		newAccount = "wxid_switch_failed_account"
+	)
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	if err := os.WriteFile(cfgPath, []byte(`{"wechat_account":"`+oldAccount+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failingMgr, err := config.NewManager(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A directory at the config path makes saveAtomic's rename fail.
+	if err := os.Remove(cfgPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(cfgPath, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	env.srv.opts.Config = failingMgr
+
+	blocker := newV20RollbackBlockingSecrets(env.mem)
+	defer blocker.releaseRollback()
+	env.srv.opts.Secrets = blocker
+	sse := env.startSSE()
+	if _, ok := sse.waitFor(2*time.Second, func(ev sseEvent) bool { return ev.name == "hello" }); !ok {
+		t.Fatalf("missing hello event: %+v", sse.snapshot())
+	}
+
+	switchCh := v20AsyncRequest(env.client, http.MethodPut, "/v1/config", map[string]any{
+		"wechat_account": newAccount,
+		"llm_api_key":    tempKey,
+	})
+	select {
+	case <-blocker.rollbackEntered:
+	case res := <-switchCh:
+		t.Fatalf("PUT /v1/config finished without entering key rollback: %d %s", res.status, res.raw)
+	case <-time.After(3 * time.Second):
+		t.Fatal("PUT /v1/config did not reach blocked key rollback")
+	}
+	if got, err := env.mem.GetLLMAPIKey(context.Background()); err != nil || got != tempKey {
+		t.Fatalf("secrets key at rollback entry = %q err=%v, want temporary key", got, err)
+	}
+
+	publishCtx, cancelPublish := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancelPublish()
+	publishDone := make(chan bool, 1)
+	go func() { publishDone <- env.srv.PublishConfigChanged(publishCtx) }()
+	select {
+	case got := <-publishDone:
+		t.Fatalf("PublishConfigChanged bypassed accountMu during blocked rollback: %v", got)
+	case <-time.After(150 * time.Millisecond):
+	}
+	for _, ev := range sse.snapshot() {
+		if ev.name == "config.changed" {
+			t.Fatalf("config.changed emitted during blocked rollback: %s", ev.data)
+		}
+	}
+
+	blocker.releaseRollback()
+	select {
+	case res := <-switchCh:
+		if res.status != http.StatusInternalServerError || res.body["error"] != "save config failed" {
+			t.Fatalf("PUT failure response = %d %s, want 500 save config failed", res.status, res.raw)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PUT /v1/config did not complete after rollback release")
+	}
+	select {
+	case ok := <-publishDone:
+		if !ok {
+			t.Fatal("PublishConfigChanged returned false after rollback")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("PublishConfigChanged did not complete after rollback release")
+	}
+	ev, ok := sse.waitFor(2*time.Second, func(ev sseEvent) bool { return ev.name == "config.changed" })
+	if !ok {
+		t.Fatalf("missing config.changed after rollback release: %+v", sse.snapshot())
+	}
+	var payload map[string]any
+	if err := json.Unmarshal([]byte(ev.data), &payload); err != nil {
+		t.Fatalf("parse config.changed: %v (%s)", err, ev.data)
+	}
+	if payload["wechat_account"] != oldAccount {
+		t.Fatalf("config.changed account = %v, want %q", payload["wechat_account"], oldAccount)
+	}
+	if payload["api_key_set"] != true || payload["api_key_masked"] != secrets.MaskKey(oldKey) {
+		t.Fatalf("config.changed saw unrestored key state: %s, want masked %q", ev.data, secrets.MaskKey(oldKey))
+	}
+	if strings.Contains(ev.data, tempKey) || strings.Contains(ev.data, secrets.MaskKey(tempKey)) {
+		t.Fatalf("config.changed leaked temporary rollback key: %s", ev.data)
 	}
 }
 
