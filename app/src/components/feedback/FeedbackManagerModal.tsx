@@ -21,6 +21,7 @@ interface RecaptureState {
   id: string;
   revision: number;
   accountKey: string;
+  accountGen: number;
   preview: DismissFeedbackRecapturePreview | null;
   loading: boolean;
   legacyChecked: boolean;
@@ -52,6 +53,7 @@ export function FeedbackManagerModal() {
   const detailLoading = useAppStore((state) => state.feedbackDetailLoading);
   const detailError = useAppStore((state) => state.feedbackDetailError);
   const accountKey = useAppStore((state) => resolveFeedbackAccount(state));
+  const accountGen = useAppStore((state) => state.feedbackAccountGen);
 
   const closeFeedbackManager = useAppStore((state) => state.closeFeedbackManager);
   const refreshFeedbackList = useAppStore((state) => state.refreshFeedbackList);
@@ -74,10 +76,12 @@ export function FeedbackManagerModal() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [recapture, setRecapture] = useState<RecaptureState | null>(null);
   const editLatestRevisionRef = useRef(1);
+  const editTokenRef = useRef(0);
   const recaptureSeqRef = useRef(0);
   const saveSeqRef = useRef(0);
   const deleteSeqRef = useRef(0);
   const liveAccountKey = (): string => resolveFeedbackAccount(useAppStore.getState());
+  const liveAccountGen = (): number => useAppStore.getState().feedbackAccountGen;
   const rootRef = useRef<HTMLDivElement | null>(null);
   const searchRef = useRef<HTMLInputElement | null>(null);
   const returnFocusRef = useRef<HTMLElement | null>(
@@ -114,6 +118,12 @@ export function FeedbackManagerModal() {
     if (view === 'list') return;
     if (view === 'edit') {
       if (!detailId && !detailLoading && !editDeleted) {
+        // Explicit edit invalidation token: reconnect 404 marks the record
+        // deleted and invalidates every in-flight save response without
+        // discarding the local draft or surfacing a second error prompt.
+        editTokenRef.current += 1;
+        saveSeqRef.current += 1;
+        setSavingEdit(false);
         setEditDeleted(true);
         setEditError(null);
       }
@@ -136,14 +146,16 @@ export function FeedbackManagerModal() {
     }
   }, [view, detail, activeId, editBaseRevision]);
 
-  // Account switch invalidates local editor/recapture caches immediately.
-  const previousAccountKeyRef = useRef(accountKey);
+  // Account generation changes (including A -> empty -> A) invalidate local
+  // editor/recapture caches immediately and clear the saving lock.
+  const previousAccountGenRef = useRef(accountGen);
   useEffect(() => {
-    if (previousAccountKeyRef.current === accountKey) return;
-    previousAccountKeyRef.current = accountKey;
+    if (previousAccountGenRef.current === accountGen) return;
+    previousAccountGenRef.current = accountGen;
     recaptureSeqRef.current += 1;
     saveSeqRef.current += 1;
     deleteSeqRef.current += 1;
+    editTokenRef.current += 1;
     editLatestRevisionRef.current = 1;
     setView('list');
     setActiveId(null);
@@ -156,11 +168,13 @@ export function FeedbackManagerModal() {
     setEditDeleted(false);
     setEditError(null);
     setRecapture(null);
-  }, [accountKey]);
+  }, [accountGen]);
 
   const closeModal = (): void => {
     if (savingEdit) return;
     recaptureSeqRef.current += 1;
+    editTokenRef.current += 1;
+    saveSeqRef.current += 1;
     closeFeedbackManager();
   };
 
@@ -190,6 +204,7 @@ export function FeedbackManagerModal() {
   }
 
   function openEdit(item: DismissFeedbackItem): void {
+    editTokenRef.current += 1;
     setActionError(null);
     setRecapture(null);
     setActiveId(item.id);
@@ -205,6 +220,8 @@ export function FeedbackManagerModal() {
 
   function backToList(): void {
     recaptureSeqRef.current += 1;
+    editTokenRef.current += 1;
+    saveSeqRef.current += 1;
     setView('list');
     setActiveId(null);
     setRecapture(null);
@@ -215,6 +232,7 @@ export function FeedbackManagerModal() {
   async function handleDelete(item: DismissFeedbackItem): Promise<void> {
     if (deleteBusyId) return;
     const startedAccount = liveAccountKey();
+    const startedAccountGen = liveAccountGen();
     if (!startedAccount) {
       setActionError('当前微信账号已切换');
       return;
@@ -222,15 +240,19 @@ export function FeedbackManagerModal() {
     const seq = ++deleteSeqRef.current;
     setActionError(null);
     setDeleteBusyId(item.id);
+    const stillCurrent = (): boolean =>
+      seq === deleteSeqRef.current &&
+      liveAccountKey() === startedAccount &&
+      liveAccountGen() === startedAccountGen;
     try {
       await deleteDismissFeedback(item.id, item.revision);
-      if (seq !== deleteSeqRef.current || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       if (activeId === item.id) {
         setRecapture(null);
         backToList();
       }
     } catch (err) {
-      if (seq !== deleteSeqRef.current || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       const parsed = parseCoreError(err);
       if (parsed.code === 'ACCOUNT_CHANGED') return;
       setActionError(parsed.code === 'FEEDBACK_CHANGED' ? '记录已修改，请重试' : parsed.message || '删除失败');
@@ -257,11 +279,29 @@ export function FeedbackManagerModal() {
       return;
     }
     const startedAccount = liveAccountKey();
+    const startedAccountGen = liveAccountGen();
     if (!startedAccount) {
       setEditError('当前微信账号已切换');
       return;
     }
+    const startedEditToken = editTokenRef.current;
     const seq = ++saveSeqRef.current;
+    const stillCurrent = (): boolean =>
+      seq === saveSeqRef.current &&
+      editTokenRef.current === startedEditToken &&
+      liveAccountKey() === startedAccount &&
+      liveAccountGen() === startedAccountGen;
+    const detailDeletedExternally = (): boolean => {
+      const store = useAppStore.getState();
+      return store.feedbackDetailId === null || store.feedbackDetailError === '记录已被删除';
+    };
+    const markDeleted = (): void => {
+      editTokenRef.current += 1;
+      saveSeqRef.current += 1;
+      setSavingEdit(false);
+      setEditDeleted(true);
+      setEditError(null);
+    };
     setSavingEdit(true);
     setEditError(null);
     try {
@@ -269,7 +309,13 @@ export function FeedbackManagerModal() {
         reason: clean,
         revision: editBaseRevision,
       });
-      if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
+      if (detailDeletedExternally()) {
+        // Reconnect 404 / external deletion already marked this record deleted;
+        // keep the local draft and the single deleted status.
+        markDeleted();
+        return;
+      }
       editLatestRevisionRef.current = updated.revision;
       setEditBaseRevision(updated.revision);
       setEditConflict(false);
@@ -277,13 +323,17 @@ export function FeedbackManagerModal() {
       setView('detail');
       void openFeedbackDetail(activeId);
     } catch (err) {
-      if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
+      if (detailDeletedExternally()) {
+        markDeleted();
+        return;
+      }
       const parsed = parseCoreError(err);
       if (parsed.code === 'FEEDBACK_CHANGED') {
         setEditConflict(true);
         // The draft stays intact; a subsequent explicit save uses the latest revision.
         const latest = await useAppStore.getState().refreshFeedbackDetail(activeId);
-        if (seq !== saveSeqRef.current || liveAccountKey() !== startedAccount) return;
+        if (!stillCurrent()) return;
         const latestRevision = latest?.revision ?? useAppStore.getState().feedbackDetail?.revision ?? editLatestRevisionRef.current;
         if (latestRevision > editLatestRevisionRef.current) {
           editLatestRevisionRef.current = latestRevision;
@@ -294,6 +344,7 @@ export function FeedbackManagerModal() {
       } else if (parsed.code === 'ACCOUNT_CHANGED') {
         setEditError('当前微信账号已切换');
       } else if (parsed.code === 'NOT_FOUND' || parsed.status === 404) {
+        editTokenRef.current += 1;
         setEditDeleted(true);
         setEditError(null);
       } else {
@@ -306,16 +357,22 @@ export function FeedbackManagerModal() {
 
   async function startRecapture(item: DismissFeedbackItem): Promise<void> {
     const startedAccount = liveAccountKey();
+    const startedAccountGen = liveAccountGen();
     if (!startedAccount) {
       recaptureSeqRef.current += 1;
       setRecapture(null);
       return;
     }
     const seq = ++recaptureSeqRef.current;
+    const stillCurrent = (): boolean =>
+      recaptureSeqRef.current === seq &&
+      liveAccountKey() === startedAccount &&
+      liveAccountGen() === startedAccountGen;
     setRecapture({
       id: item.id,
       revision: item.revision,
       accountKey: startedAccount,
+      accountGen: startedAccountGen,
       preview: null,
       loading: true,
       legacyChecked: false,
@@ -323,23 +380,25 @@ export function FeedbackManagerModal() {
     });
     try {
       const preview = await getDismissFeedbackRecapturePreview(item.id);
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       setRecapture({
         id: item.id,
         revision: preview.revision,
         accountKey: startedAccount,
+        accountGen: startedAccountGen,
         preview,
         loading: false,
         legacyChecked: false,
         error: null,
       });
     } catch (err) {
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       const parsed = parseCoreError(err);
       setRecapture({
         id: item.id,
         revision: item.revision,
         accountKey: startedAccount,
+        accountGen: startedAccountGen,
         preview: null,
         loading: false,
         legacyChecked: false,
@@ -350,7 +409,11 @@ export function FeedbackManagerModal() {
 
   async function confirmRecapture(): Promise<void> {
     if (!recapture || !recapture.preview || recapture.loading) return;
-    if (!recapture.accountKey || recapture.accountKey !== liveAccountKey()) {
+    if (
+      !recapture.accountKey ||
+      recapture.accountKey !== liveAccountKey() ||
+      recapture.accountGen !== liveAccountGen()
+    ) {
       recaptureSeqRef.current += 1;
       setRecapture(null);
       return;
@@ -365,6 +428,11 @@ export function FeedbackManagerModal() {
     }
     const seq = ++recaptureSeqRef.current;
     const startedAccount = recapture.accountKey;
+    const startedAccountGen = recapture.accountGen;
+    const stillCurrent = (): boolean =>
+      recaptureSeqRef.current === seq &&
+      liveAccountKey() === startedAccount &&
+      liveAccountGen() === startedAccountGen;
     setRecapture({ ...recapture, loading: true, error: null });
     try {
       await recaptureDismissFeedback(recapture.id, {
@@ -372,10 +440,10 @@ export function FeedbackManagerModal() {
         expected_context_digest: preview.contextDigest,
         include_legacy_context: legacyRequired ? true : false,
       });
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       setRecapture(null);
     } catch (err) {
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       const parsed = parseCoreError(err);
       if (parsed.code === 'CONTEXT_CHANGED') {
         setRecapture({ ...recapture, loading: false, error: '关联聊天已更新，请重新确认', preview: null });
@@ -388,30 +456,37 @@ export function FeedbackManagerModal() {
 
   async function rePreviewRecapture(id: string, fallbackRevision: number): Promise<void> {
     const startedAccount = liveAccountKey();
+    const startedAccountGen = liveAccountGen();
     if (!startedAccount) {
       recaptureSeqRef.current += 1;
       setRecapture(null);
       return;
     }
     const seq = ++recaptureSeqRef.current;
+    const stillCurrent = (): boolean =>
+      recaptureSeqRef.current === seq &&
+      liveAccountKey() === startedAccount &&
+      liveAccountGen() === startedAccountGen;
     try {
       const preview = await getDismissFeedbackRecapturePreview(id);
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       setRecapture({
         id,
         revision: preview.revision,
         accountKey: startedAccount,
+        accountGen: startedAccountGen,
         preview,
         loading: false,
         legacyChecked: false,
         error: null,
       });
     } catch (err) {
-      if (recaptureSeqRef.current !== seq || liveAccountKey() !== startedAccount) return;
+      if (!stillCurrent()) return;
       setRecapture({
         id,
         revision: fallbackRevision,
         accountKey: startedAccount,
+        accountGen: startedAccountGen,
         preview: null,
         loading: false,
         legacyChecked: false,
@@ -421,7 +496,7 @@ export function FeedbackManagerModal() {
   }
 
   function renderRecapturePanel(): ReactNode {
-    if (!recapture || recapture.accountKey !== accountKey) return null;
+    if (!recapture || recapture.accountKey !== accountKey || recapture.accountGen !== accountGen) return null;
     const preview = recapture.preview;
     const legacyRequired =
       preview?.contextStatus === 'legacy_unverified' ||
@@ -809,6 +884,8 @@ export function FeedbackManagerModal() {
                   className="qq-btn qq-btn--sm"
                   disabled={savingEdit}
                   onClick={() => {
+                    editTokenRef.current += 1;
+                    saveSeqRef.current += 1;
                     if (editDeleted) {
                       backToList();
                       return;

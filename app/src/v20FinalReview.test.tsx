@@ -587,44 +587,41 @@ describe('v2.0 final review: keep_feedback replay, timers and protocol errors', 
     expect(useAppStore.getState().undoEntry).toBeNull();
   });
 
-  it('does not let a real expiry timer clear a still-valid Undo entry while Date is frozen', async () => {
+  it('expires Undo exactly 8 seconds after arming under full fake timers', async () => {
     const client = await bootstrapStore();
     const task = useAppStore.getState().tasks.find((item) => item.id === 'tsk_mock_001')!;
-    let now = 1000;
-    const dateSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
-    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date('2027-01-01T00:00:00Z'));
     try {
       vi.spyOn(client, 'dismissTaskWithFeedback').mockResolvedValueOnce(
         committedResult({
           taskId: task.id,
-          feedbackId: 'fb-frozen-timer',
-          feedback: { id: 'fb-frozen-timer', revision: 1 },
-          undo: { operationId: 'op-frozen-timer', expiresAt: 1012, feedbackId: 'fb-frozen-timer', feedbackRevision: 1 },
+          feedbackId: 'fb-fake-timer',
+          feedback: { id: 'fb-fake-timer', revision: 1 },
+          undo: { operationId: 'op-fake-timer', expiresAt: 1012, feedbackId: 'fb-fake-timer', feedbackRevision: 1 },
           serverNow: 1000,
         }),
       );
       await act(async () => {
         const outcome = await useAppStore.getState().dismissTaskWithFeedback(task.id, {
-          reason: '冻结时钟计时',
+          reason: '完整假时钟计时',
           contextMode: 'fresh',
           expectedTaskRevision: task.taskRevision ?? '',
-          requestId: 'req-frozen-timer',
+          requestId: 'req-fake-timer',
         });
         expect(outcome.ok).toBe(true);
       });
       expect(useAppStore.getState().undoEntry).not.toBeNull();
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(8000);
+        await vi.advanceTimersByTimeAsync(7999);
       });
       expect(useAppStore.getState().undoEntry).not.toBeNull();
-      now = 9001;
       await act(async () => {
-        await vi.advanceTimersByTimeAsync(8000);
+        await vi.advanceTimersByTimeAsync(1);
       });
       expect(useAppStore.getState().undoEntry).toBeNull();
     } finally {
       useAppStore.getState().clearUndo();
-      dateSpy.mockRestore();
       vi.useRealTimers();
     }
   });

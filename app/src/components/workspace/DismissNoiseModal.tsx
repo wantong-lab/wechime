@@ -7,7 +7,7 @@ import {
   type MouseEvent,
   type TransitionEvent,
 } from 'react';
-import { parseCoreError } from '../../api/client';
+import { parseCoreError, sanitizeCoreErrorMessage } from '../../api/client';
 import type { Task, TaskDismissContextPreview } from '../../api/types';
 import { useTopLayerEscape, type PresencePhase } from '../../motion';
 import { resolveFeedbackAccount, useAppStore } from '../../stores/appStore';
@@ -192,7 +192,7 @@ export function DismissNoiseModal({
   );
 
   const showError = (message: string): void => {
-    setError(message);
+    setError(sanitizeCoreErrorMessage(message));
     setErrorNonce((value) => value + 1);
   };
 
@@ -356,7 +356,7 @@ export function DismissNoiseModal({
       showError(outcome.message || '当前微信账号已切换，请关闭后重新核对');
       return;
     }
-    showError(outcome.message || '标记失败，请稍后重试');
+    showError(sanitizeCoreErrorMessage(outcome.message || '', outcome.code) || '标记失败，请稍后重试');
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {

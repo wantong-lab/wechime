@@ -22,6 +22,21 @@ function setHash(route: RouteName): void {
   window.location.hash = `#/${route}`;
 }
 
+/**
+ * Install full Vitest fake timers (Date + all timers) and expose the `jest`
+ * shim @testing-library/dom uses to advance fake timers inside waitFor.
+ * No production timer workaround is needed to keep Undo deterministic.
+ */
+function installFullFakeTimers(frozenNow: number = Date.now()): void {
+  vi.useFakeTimers();
+  vi.setSystemTime(frozenNow);
+  vi.stubGlobal('jest', {
+    advanceTimersByTime: (ms: number) => {
+      vi.advanceTimersByTime(ms);
+    },
+  });
+}
+
 function renderRoute(route: RouteName) {
   setHash(route);
   useAppStore.getState().setRoute(route);
@@ -293,8 +308,7 @@ describe('v1.2 Batch selection & bulk actions', () => {
   it('completes, reopens and deletes selected tasks with Undo support', async () => {
     // Freeze Date so the 8s Undo deadline cannot expire during loaded CI runs.
     const frozenNow = Date.now();
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(frozenNow);
+    installFullFakeTimers(frozenNow);
     try {
       const { container } = renderRoute('main');
       await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
@@ -368,6 +382,7 @@ describe('v1.2 Batch selection & bulk actions', () => {
       expect(container.querySelectorAll('.qq-select-check')).toHaveLength(0);
     } finally {
       useAppStore.getState().clearUndo();
+      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });
@@ -480,8 +495,7 @@ describe('v1.2 partial undo failure recovery', () => {
 
   it('shrinks bulk-status undoEntry to remaining done items when todo succeeds and done fails', async () => {
     const frozenNow = Date.now();
-    vi.useFakeTimers({ toFake: ['Date'] });
-    vi.setSystemTime(frozenNow);
+    installFullFakeTimers(frozenNow);
     try {
       const client = installFastMock();
       const { container } = renderRoute('main');
@@ -538,6 +552,7 @@ describe('v1.2 partial undo failure recovery', () => {
       expect(useAppStore.getState().tasks.find((task) => task.id === 'tsk_mock_009')?.status).toBe('done');
     } finally {
       useAppStore.getState().clearUndo();
+      vi.unstubAllGlobals();
       vi.useRealTimers();
     }
   });

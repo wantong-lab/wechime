@@ -102,24 +102,42 @@ export class CoreApiError extends Error {
 }
 
 const INTERNAL_PROTOCOL_FIELD_RE =
-  /(?:^|[^A-Za-z0-9_])(?:undo\.)?(?:operation_id|operation_state|feedback_id|feedback_revision|server_now|already_undone|context_digest|task_revision|expected_task_revision|expires_at|request_id)(?:$|[^A-Za-z0-9_])|feedback\.id/i;
+  /(?:^|[^A-Za-z0-9_])(?:undo[._-])?(?:operation[_-]?id|operation[_-]?state|feedback[._-]?(?:id|revision)|server[_-]?now|already[_-]?undone|expected[_-]?context[_-]?digest|context[_-]?digest|expected[_-]?task[_-]?revision|task[_-]?revision|expires[_-]?at|request[_-]?id|noise[_-]?keywords?|keep[_-]?feedback|wechat[_-]?account|source[_-]?account|api[_-]?key|include[_-]?legacy[_-]?context|context[_-]?mode|preview[_-]?matched)(?:$|[^A-Za-z0-9_])|\b(?:undo|feedback|config|task)\.[A-Za-z_][A-Za-z0-9_]*\b/i;
 
-/** Never surface internal request_id/field names in user-facing prompts. */
+/** Never surface internal request/field names in user-facing prompts. */
 export function sanitizeCoreErrorMessage(message: string, code = ''): string {
   if (!message) return message;
-  const hasInternalField = INTERNAL_PROTOCOL_FIELD_RE.test(message) || /request[_\s-]?id/i.test(message);
+  const hasInternalField =
+    INTERNAL_PROTOCOL_FIELD_RE.test(message) ||
+    /request[_\s-]?id/i.test(message) ||
+    /\b[a-z][a-z0-9]*_[a-z0-9_]+\b/i.test(message);
   if (!hasInternalField) return message;
+  if (/noise[_-]?keywords?/i.test(message)) {
+    if (/100|entries|at most 100|上限|最多\s*100/i.test(message)) {
+      return '降噪关键词已达上限，请先清理部分关键词';
+    }
+    if (/64|at most 64|too long|过长/i.test(message)) {
+      return '降噪关键词最多 64 个字';
+    }
+  }
   if (code === 'IDEMPOTENCY_CONFLICT' || /already\s+used|already\s+exists|已用于|冲突|conflict/i.test(message)) {
     return '请求冲突，请刷新后重试';
   }
   if (code === 'CONFIG_APPLIED_DISMISS_FAILED' || /config\s+applied|已经保存|已保存/i.test(message)) {
     return '设置已保存，但标记失败，请重试';
   }
+  if (
+    code === 'EXPECTED_CONTEXT_DIGEST_REQUIRED' ||
+    code === 'INVALID_CONTEXT_MODE' ||
+    /expected[_-]?context[_-]?digest|include[_-]?legacy[_-]?context|preview[_-]?matched/i.test(message)
+  ) {
+    return '关联聊天上下文已失效，请重新打开后重试';
+  }
   if (code === 'BAD_REQUEST' || /must not be empty|required|不能为空|too long|过长/i.test(message)) {
     return '请求参数不合法';
   }
   if (code === 'PROTOCOL_ERROR') return '核心服务响应异常，请稍后重试';
-  return '操作失败，请重试';
+  return '核心服务响应异常，请刷新重试';
 }
 
 /**
