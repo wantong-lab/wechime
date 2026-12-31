@@ -1,10 +1,12 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"testing"
@@ -193,5 +195,110 @@ func TestV20PublishConfigChangedSerializesWithAccountSwitch(t *testing.T) {
 	}
 	if !seenNew {
 		t.Fatalf("missing switched-account config.changed: %+v", events)
+	}
+}
+
+type v20LockProbeResponseWriter struct {
+	header   http.Header
+	body     bytes.Buffer
+	status   int
+	srv      *Server
+	lockFree bool
+}
+
+func (w *v20LockProbeResponseWriter) Header() http.Header {
+	if w.header == nil {
+		w.header = make(http.Header)
+	}
+	return w.header
+}
+
+func (w *v20LockProbeResponseWriter) WriteHeader(status int) { w.status = status }
+
+func (w *v20LockProbeResponseWriter) Write(p []byte) (int, error) {
+	if w.srv.accountMu.TryLock() {
+		w.srv.accountMu.Unlock()
+		w.lockFree = true
+	}
+	return w.body.Write(p)
+}
+
+func TestV20PutConfigReleasesAccountMuBeforeResponseWrite(t *testing.T) {
+	env := newTestEnv(t, envOptions{noLLM: true})
+	req := httptest.NewRequest(http.MethodPut, "/v1/config", strings.NewReader(`{"wechat_account":"wxid_account_lock_probe"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := &v20LockProbeResponseWriter{srv: env.srv, header: make(http.Header)}
+
+	env.srv.handlePutConfig(w, req)
+
+	if w.status != http.StatusOK {
+		t.Fatalf("PUT /v1/config status = %d body=%s", w.status, w.body.String())
+	}
+	if !w.lockFree {
+		t.Fatal("PUT /v1/config held accountMu across HTTP response write")
+	}
+	if got := env.cfgMgr.Current().WeChatAccount; got != "wxid_account_lock_probe" {
+		t.Fatalf("WeChatAccount = %q, want wxid_account_lock_probe", got)
+	}
+}
+
+func TestV20PublishConfigChangedCancelsWhileWriterLockHeld(t *testing.T) {
+	env := newTestEnv(t, envOptions{noLLM: true})
+	sse := env.startSSE()
+	if _, ok := sse.waitFor(2*time.Second, func(ev sseEvent) bool { return ev.name == "hello" }); !ok {
+		t.Fatalf("missing hello event: %+v", sse.snapshot())
+	}
+
+	env.srv.accountMu.Lock()
+	locked := true
+	defer func() {
+		if locked {
+			env.srv.accountMu.Unlock()
+		}
+	}()
+
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	canceledDone := make(chan bool, 1)
+	go func() { canceledDone <- env.srv.PublishConfigChanged(cancelCtx) }()
+	select {
+	case got := <-canceledDone:
+		t.Fatalf("PublishConfigChanged returned while accountMu write lock held: %v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	cancel()
+	select {
+	case got := <-canceledDone:
+		if got {
+			t.Fatal("canceled PublishConfigChanged reported published")
+		}
+	case <-time.After(1 * time.Second):
+		t.Fatal("PublishConfigChanged did not exit promptly after ctx cancel while write lock held")
+	}
+	for _, ev := range sse.snapshot() {
+		if ev.name == "config.changed" {
+			t.Fatalf("canceled publish emitted config.changed: %+v", ev)
+		}
+	}
+
+	// Normal uncanceled publish must still wait for the held writer lock.
+	publishDone := make(chan bool, 1)
+	go func() { publishDone <- env.srv.PublishConfigChanged(context.Background()) }()
+	select {
+	case got := <-publishDone:
+		t.Fatalf("uncanceled PublishConfigChanged bypassed held writer lock: %v", got)
+	case <-time.After(100 * time.Millisecond):
+	}
+	locked = false
+	env.srv.accountMu.Unlock()
+	select {
+	case ok := <-publishDone:
+		if !ok {
+			t.Fatal("uncanceled PublishConfigChanged returned false after writer lock release")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("uncanceled PublishConfigChanged did not complete after writer lock release")
+	}
+	if _, ok := sse.waitFor(2*time.Second, func(ev sseEvent) bool { return ev.name == "config.changed" }); !ok {
+		t.Fatalf("missing config.changed after writer lock release: %+v", sse.snapshot())
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"wx-todo-studio/core/internal/config"
@@ -114,18 +115,54 @@ func (s *Server) configViewFor(ctx context.Context) (configView, error) {
 	return buildConfigView(cfg, key), nil
 }
 
+// rlockAccountMuContext acquires the read side of accountMu while honoring
+// ctx cancellation so a held writer lock can never block shutdown waits.
+func rlockAccountMuContext(ctx context.Context, mu *sync.RWMutex) bool {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return false
+	}
+	ticker := time.NewTicker(time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if mu.TryRLock() {
+			if ctx.Err() != nil {
+				mu.RUnlock()
+				return false
+			}
+			return true
+		}
+		select {
+		case <-ctx.Done():
+			return false
+		case <-ticker.C:
+		}
+	}
+}
+
 // PublishConfigChanged broadcasts the sanitized config view to connected SSE
 // clients and reports whether the event was published. The snapshot and
 // publish are serialized with account-switch config writes via accountMu so a
-// late publisher can never emit an old-account snapshot after a switch.
+// late publisher can never emit an old-account snapshot after a switch, and
+// lock acquisition is cancelable through ctx.
 func (s *Server) PublishConfigChanged(ctx context.Context) bool {
 	if s == nil || s.hub == nil {
 		return false
 	}
-	s.accountMu.Lock()
-	defer s.accountMu.Unlock()
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if !rlockAccountMuContext(ctx, &s.accountMu) {
+		return false
+	}
+	defer s.accountMu.RUnlock()
 	view, err := s.configViewFor(ctx)
 	if err != nil {
+		if ctx.Err() != nil {
+			return false
+		}
 		activeAccount := strings.TrimSpace(s.opts.Config.Current().WeChatAccount)
 		s.hub.Publish("config.changed", map[string]string{"wechat_account": activeAccount})
 		return true
@@ -569,19 +606,28 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	// Serialize an account-switch config write with every dismiss/feedback
-	// critical section holding the read side of accountMu. Held through the
-	// view snapshot and config.changed publish so no old-account operation can
-	// interleave with the switch.
+	// critical section holding the read side of accountMu. The lock covers only
+	// the config update, view snapshot and config.changed publish; it is always
+	// released before HTTP response I/O.
+	accountLocked := false
 	if wechatAccountPresent {
 		s.accountMu.Lock()
-		defer s.accountMu.Unlock()
+		accountLocked = true
 	}
+	unlockAccount := func() {
+		if accountLocked {
+			s.accountMu.Unlock()
+			accountLocked = false
+		}
+	}
+	defer unlockAccount()
 	if _, err := s.opts.Config.Update(func(c *config.Config) error {
 		for _, fn := range mutators {
 			fn(c)
 		}
 		return nil
 	}); err != nil {
+		unlockAccount()
 		if keyPresent {
 			if hadPreviousKey {
 				_ = s.opts.Secrets.SaveLLMAPIKey(context.Background(), previousKey)
@@ -599,10 +645,12 @@ func (s *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	view, err := s.configViewFor(r.Context())
 	if err != nil {
+		unlockAccount()
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
 	s.hub.Publish("config.changed", view)
+	unlockAccount()
 	writeJSON(w, http.StatusOK, view)
 }
 
