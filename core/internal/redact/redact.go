@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 )
@@ -101,6 +102,12 @@ func isShortDateClockBoundary(s string, start, end int) bool {
 	month, err1 := strconv.Atoi(parts[0])
 	day, err2 := strconv.Atoi(parts[1])
 	if err1 != nil || err2 != nil || month < 1 || month > 12 || day < 1 || day > 31 {
+		return false
+	}
+	// Validate the calendar date against a leap-year reference so impossible
+	// forms such as "02-31" remain credential continuation groups.
+	probe := time.Date(2024, time.Month(month), day, 0, 0, 0, 0, time.UTC)
+	if probe.Month() != time.Month(month) || probe.Day() != day {
 		return false
 	}
 	i := end

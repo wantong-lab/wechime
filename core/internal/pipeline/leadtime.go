@@ -60,6 +60,9 @@ var (
 	nonDeadlineBeforeRe    = regexp.MustCompile(`(?:已于|于|参考上届|往届|上届|去年)[（(]?\s*$`)
 	nonDateUnitAfterRe     = regexp.MustCompile(`(?i)^\s*(?:月|年|万|元|块|人|小时|h\b|次|天|%|折|页|题|篇|组|周|届)`)
 	timeAfterNonDeadlineRe = regexp.MustCompile(`^\s*(?:刚)?(?:上传|发|说|提醒|推送|发布|预告|回复|激活|开会)`)
+	// "开会前/开会之前/开会以前" is a deadline anchor, not a publish/meeting
+	// timestamp that should be skipped.
+	deadlineMeetingAnchorRe = regexp.MustCompile(`^\s*(?:刚)?开会\s*(?:之前|以前|前)`)
 
 	isoDateRe = regexp.MustCompile(`(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?(?:\s*[~～\-至到]\s*(?:(20\d{2})\s*[-/.年]\s*)?(?:(\d{1,2})\s*[-/.月]\s*)?(\d{1,2})\s*日?)?`)
 	cnDateRe  = regexp.MustCompile(`(\d{1,2})\s*月\s*(\d{1,2})\s*[日号]?(?:\s*[~～\-至到]\s*(?:(\d{1,2})\s*月\s*)?(\d{1,2})\s*[日号]?)?`)
@@ -387,6 +390,21 @@ func validHM(h, m int) bool {
 	return h >= 0 && h <= 23 && m >= 0 && m <= 59
 }
 
+// timeFollowedByNonDeadline reports whether the clock ending at end is followed
+// by a publish/meeting-style non-deadline context. An explicit "开会前/之前/以前"
+// deadline anchor is preserved instead of filtered.
+func timeFollowedByNonDeadline(text string, end int) bool {
+	afterEnd := end + 24
+	if afterEnd > len(text) {
+		afterEnd = len(text)
+	}
+	after := text[end:afterEnd]
+	if deadlineMeetingAnchorRe.MatchString(after) {
+		return false
+	}
+	return timeAfterNonDeadlineRe.MatchString(after)
+}
+
 // extractTimePair extracts (start, end) clock times from text.
 func extractTimePair(text string) (*hm, *hm) {
 	if text == "" {
@@ -410,12 +428,7 @@ func extractTimePair(text string) (*hm, *hm) {
 	}
 	// 2. Single explicit HH:MM, skipping publish/upload timestamps.
 	for _, m := range singleTimeRe.FindAllStringSubmatchIndex(text, -1) {
-		end := m[1]
-		afterEnd := end + 10
-		if afterEnd > len(text) {
-			afterEnd = len(text)
-		}
-		if timeAfterNonDeadlineRe.MatchString(text[end:afterEnd]) {
+		if timeFollowedByNonDeadline(text, m[1]) {
 			continue
 		}
 		period := ""
@@ -435,12 +448,7 @@ func extractTimePair(text string) (*hm, *hm) {
 	// 3. Chinese clock hour (晚上七点 / 下午3点半 / 19点), skipping
 	// publish/meeting timestamps and continuing to the next valid clock.
 	for _, m := range cnClockRe.FindAllStringSubmatchIndex(text, -1) {
-		end := m[1]
-		afterEnd := end + 10
-		if afterEnd > len(text) {
-			afterEnd = len(text)
-		}
-		if timeAfterNonDeadlineRe.MatchString(text[end:afterEnd]) {
+		if timeFollowedByNonDeadline(text, m[1]) {
 			continue
 		}
 		period := ""
