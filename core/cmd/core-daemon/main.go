@@ -20,6 +20,7 @@ import (
 	"wx-todo-studio/core/internal/config"
 	"wx-todo-studio/core/internal/logx"
 	"wx-todo-studio/core/internal/pipeline"
+	"wx-todo-studio/core/internal/redact"
 	"wx-todo-studio/core/internal/reminders"
 	"wx-todo-studio/core/internal/secrets"
 	"wx-todo-studio/core/internal/store"
@@ -108,6 +109,10 @@ func run() int {
 		State:         st,
 		Keys:          sec,
 	})
+	// Single-account installs default wechat_account to empty; bind it only when
+	// exactly one local account exists so APIs that require an explicit account
+	// work without guessing on multi-account hosts.
+	bindUniqueWeChatAccount(sigCtx, cfgMgr, wechatSvc, logger)
 	// Best-effort non-blocking contact cache warm so API read projections are
 	// hot shortly after startup without delaying socket listen.
 	var prewarmWG sync.WaitGroup
@@ -246,6 +251,70 @@ func run() int {
 	}
 	logger.Info("core-daemon stopped")
 	return exitCode
+}
+
+const bindUniqueWeChatAccountTimeout = 2 * time.Second
+
+var errWeChatAccountAlreadyConfigured = errors.New("wechat account already configured")
+
+type wechatAccountConfigManager interface {
+	Current() config.Config
+	Update(fn func(*config.Config) error) (config.Config, error)
+}
+
+type wechatAccountService interface {
+	AccountsContext(ctx context.Context) ([]wechat.Account, error)
+}
+
+// bindUniqueWeChatAccount fills an empty wechat_account with the only local
+// WeChat account when exactly one exists. Zero or multiple accounts are left
+// untouched so multi-account hosts are never guessed by database size.
+func bindUniqueWeChatAccount(ctx context.Context, cfgMgr wechatAccountConfigManager, wechatSvc wechatAccountService, logger *slog.Logger) {
+	if cfgMgr == nil || wechatSvc == nil {
+		return
+	}
+	if strings.TrimSpace(cfgMgr.Current().WeChatAccount) != "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	discoverCtx, cancel := context.WithTimeout(ctx, bindUniqueWeChatAccountTimeout)
+	defer cancel()
+	accounts, err := wechatSvc.AccountsContext(discoverCtx)
+	if err != nil {
+		warnAccountBind(logger, "discover local wechat accounts failed", err)
+		return
+	}
+	if len(accounts) != 1 {
+		return
+	}
+	wxid := strings.TrimSpace(accounts[0].Wxid)
+	if wxid == "" {
+		return
+	}
+	if _, err := cfgMgr.Update(func(c *config.Config) error {
+		if strings.TrimSpace(c.WeChatAccount) != "" {
+			return errWeChatAccountAlreadyConfigured
+		}
+		c.WeChatAccount = wxid
+		return nil
+	}); err != nil {
+		if !errors.Is(err, errWeChatAccountAlreadyConfigured) {
+			warnAccountBind(logger, "persist auto-bound wechat account failed", err)
+		}
+		return
+	}
+	if logger != nil {
+		logger.Info("auto-bound unique local wechat account")
+	}
+}
+
+func warnAccountBind(logger *slog.Logger, msg string, err error) {
+	if logger == nil || err == nil {
+		return
+	}
+	logger.Warn(msg, "error", redact.Scrub(err.Error()))
 }
 
 func buildSecretStore(home config.Home) (secrets.Store, error) {
