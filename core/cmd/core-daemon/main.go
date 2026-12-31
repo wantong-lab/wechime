@@ -176,22 +176,13 @@ func run() int {
 	defer cancelPrewarm()
 	go func() {
 		defer prewarmWG.Done()
+		if prewarmCtx.Err() != nil {
+			return
+		}
 		if bindUniqueWeChatAccount(prewarmCtx, cfgMgr, wechatSvc, logger) {
 			srv.PublishConfigChanged(prewarmCtx)
 		}
-		account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
-		if account == "" {
-			// Only this background goroutine resolves the primary account so
-			// API read paths never scan the filesystem.
-			acc, err := wechatSvc.ResolveAccount("")
-			if err != nil || acc == nil {
-				return
-			}
-			account = acc.Wxid
-		}
-		warmCtx, cancel := context.WithTimeout(prewarmCtx, 5*time.Second)
-		defer cancel()
-		_ = wechatSvc.WarmContactCache(warmCtx, account)
+		warmContactCache(prewarmCtx, cfgMgr, wechatSvc)
 	}()
 	scheduler := pipeline.NewScheduler(pipeline.SchedulerOptions{
 		Orchestrator: orch,
@@ -328,6 +319,47 @@ func warnAccountBind(logger *slog.Logger, reason string) {
 	}
 	// Never log err.Error(): filesystem errors can contain paths with wxid_*.
 	logger.Warn("wechat account auto-bind failed", "reason", reason)
+}
+
+const contactPrewarmTimeout = 5 * time.Second
+
+type contactPrewarmService interface {
+	ResolveAccountContext(ctx context.Context, wxid string) (*wechat.Account, error)
+	WarmContactCache(ctx context.Context, accountWxid string) bool
+}
+
+// resolveAccountForPrewarm is a package-level seam so tests can simulate slow
+// account resolution during contact cache warm.
+var resolveAccountForPrewarm = func(ctx context.Context, wechatSvc contactPrewarmService, wxid string) (*wechat.Account, error) {
+	return wechatSvc.ResolveAccountContext(ctx, wxid)
+}
+
+// warmContactCache resolves the primary account within a bounded context
+// derived from ctx and warms the contact cache. It returns promptly when ctx is
+// already canceled or cancels during account resolution so shutdown never waits
+// on a background filesystem scan.
+func warmContactCache(ctx context.Context, cfgMgr wechatAccountConfigManager, wechatSvc contactPrewarmService) {
+	if cfgMgr == nil || wechatSvc == nil || ctx == nil || ctx.Err() != nil {
+		return
+	}
+	account := strings.TrimSpace(cfgMgr.Current().WeChatAccount)
+	if account == "" {
+		// Only this background goroutine resolves the primary account so API
+		// read paths never scan the filesystem.
+		resolveCtx, cancelResolve := context.WithTimeout(ctx, contactPrewarmTimeout)
+		acc, err := resolveAccountForPrewarm(resolveCtx, wechatSvc, "")
+		cancelResolve()
+		if err != nil || acc == nil {
+			return
+		}
+		account = acc.Wxid
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	warmCtx, cancelWarm := context.WithTimeout(ctx, contactPrewarmTimeout)
+	defer cancelWarm()
+	_ = wechatSvc.WarmContactCache(warmCtx, account)
 }
 
 func buildSecretStore(home config.Home) (secrets.Store, error) {

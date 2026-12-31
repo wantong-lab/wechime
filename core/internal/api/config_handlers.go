@@ -115,14 +115,20 @@ func (s *Server) configViewFor(ctx context.Context) (configView, error) {
 }
 
 // PublishConfigChanged broadcasts the sanitized config view to connected SSE
-// clients and reports whether the event was published.
+// clients and reports whether the event was published. The snapshot and
+// publish are serialized with account-switch config writes via accountMu so a
+// late publisher can never emit an old-account snapshot after a switch.
 func (s *Server) PublishConfigChanged(ctx context.Context) bool {
 	if s == nil || s.hub == nil {
 		return false
 	}
+	s.accountMu.Lock()
+	defer s.accountMu.Unlock()
 	view, err := s.configViewFor(ctx)
 	if err != nil {
-		return false
+		activeAccount := strings.TrimSpace(s.opts.Config.Current().WeChatAccount)
+		s.hub.Publish("config.changed", map[string]string{"wechat_account": activeAccount})
+		return true
 	}
 	s.hub.Publish("config.changed", view)
 	return true

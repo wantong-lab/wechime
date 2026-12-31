@@ -345,6 +345,26 @@ func TestV20DaemonChildHelper(t *testing.T) {
 			}
 			return nil, ctx.Err()
 		}
+	case "slow-resolve":
+		marker := os.Getenv("V20_RESOLVE_MARKER")
+		canceled := os.Getenv("V20_RESOLVE_CANCELED")
+		discoverAccountsForBind = func(context.Context, wechatAccountService) ([]wechat.Account, error) {
+			return []wechat.Account{}, nil
+		}
+		resolveAccountForPrewarm = func(ctx context.Context, _ contactPrewarmService, _ string) (*wechat.Account, error) {
+			status := "bounded"
+			if _, ok := ctx.Deadline(); !ok {
+				status = "unbounded"
+			}
+			if marker != "" {
+				_ = os.WriteFile(marker, []byte(status), 0o600)
+			}
+			<-ctx.Done()
+			if canceled != "" {
+				_ = os.WriteFile(canceled, []byte(ctx.Err().Error()), 0o600)
+			}
+			return nil, ctx.Err()
+		}
 	case "controlled":
 		marker := os.Getenv("V20_BIND_MARKER")
 		release := os.Getenv("V20_BIND_RELEASE")
@@ -464,6 +484,68 @@ func v20WaitFile(path string, timeout time.Duration) bool {
 		time.Sleep(10 * time.Millisecond)
 	}
 	return false
+}
+
+func v20WaitFileText(path string, timeout time.Duration) (string, bool) {
+	deadline := time.Now().Add(timeout)
+	for time.Now().Before(deadline) {
+		if raw, err := os.ReadFile(path); err == nil && len(bytes.TrimSpace(raw)) > 0 {
+			return string(bytes.TrimSpace(raw)), true
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	return "", false
+}
+
+type v20SpyPrewarmService struct {
+	resolveCalls   int
+	resolveWxid    string
+	resolveBounded bool
+	warmCalls      int
+	warmWxid       string
+}
+
+func (s *v20SpyPrewarmService) ResolveAccountContext(ctx context.Context, wxid string) (*wechat.Account, error) {
+	s.resolveCalls++
+	s.resolveWxid = wxid
+	_, s.resolveBounded = ctx.Deadline()
+	return &wechat.Account{Wxid: "wxid_prewarm_resolved"}, nil
+}
+
+func (s *v20SpyPrewarmService) WarmContactCache(_ context.Context, accountWxid string) bool {
+	s.warmCalls++
+	s.warmWxid = accountWxid
+	return true
+}
+
+func TestV20WarmContactCacheSkipsCanceledContext(t *testing.T) {
+	svc := &v20SpyPrewarmService{}
+	mgr := &v20StubConfigManager{}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	warmContactCache(ctx, mgr, svc)
+
+	if svc.resolveCalls != 0 || svc.warmCalls != 0 {
+		t.Fatalf("canceled context still scanned: resolve=%d warm=%d", svc.resolveCalls, svc.warmCalls)
+	}
+}
+
+func TestV20WarmContactCacheUsesBoundedResolveContext(t *testing.T) {
+	svc := &v20SpyPrewarmService{}
+	mgr := &v20StubConfigManager{}
+
+	warmContactCache(context.Background(), mgr, svc)
+
+	if svc.resolveCalls != 1 || svc.resolveWxid != "" {
+		t.Fatalf("resolve calls=%d wxid=%q, want one empty-account resolution", svc.resolveCalls, svc.resolveWxid)
+	}
+	if !svc.resolveBounded {
+		t.Fatal("resolve context was not bounded")
+	}
+	if svc.warmCalls != 1 || svc.warmWxid != "wxid_prewarm_resolved" {
+		t.Fatalf("warm calls=%d wxid=%q, want resolved account", svc.warmCalls, svc.warmWxid)
+	}
 }
 
 func TestV20DaemonSecondInstanceDoesNotTouchLockedConfig(t *testing.T) {
@@ -597,6 +679,66 @@ func TestV20DaemonSlowBindDoesNotBlockStartupOrGracefulShutdown(t *testing.T) {
 	}
 	if strings.Contains(string(raw), "wechat_account") {
 		t.Fatalf("canceled slow bind must not persist an account: %s", raw)
+	}
+}
+
+func TestV20DaemonShutdownCancelsSlowPrewarmResolve(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, err := os.MkdirTemp("", "wxv20r-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(root) })
+	wechatRoot := filepath.Join(root, "wechat")
+	if err := os.MkdirAll(wechatRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "config.json"), []byte(`{"sync_enabled":false}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(root, "resolve-started")
+	canceled := filepath.Join(root, "resolve-canceled")
+	child := v20StartDaemon(t, exe, root, wechatRoot,
+		"V20_BIND_CHILD_MODE=slow-resolve",
+		"V20_RESOLVE_MARKER="+marker,
+		"V20_RESOLVE_CANCELED="+canceled,
+	)
+
+	status, ok := v20WaitFileText(marker, 5*time.Second)
+	if !ok {
+		t.Fatalf("slow prewarm resolve did not start: %s", child.out.String())
+	}
+	if status != "bounded" {
+		t.Fatalf("prewarm account resolution context = %q, want bounded", status)
+	}
+	sock := filepath.Join(root, "core.sock")
+	if !v20WaitSocket(sock, 5*time.Second) {
+		t.Fatalf("daemon did not listen while prewarm resolve was pending: %s", child.out.String())
+	}
+
+	start := time.Now()
+	exited, waitErr := child.terminate(3 * time.Second)
+	if !exited {
+		t.Fatalf("slow prewarm account resolution blocked graceful shutdown: %s", child.out.String())
+	}
+	if waitErr != nil {
+		t.Fatalf("daemon exit err=%v output=%s", waitErr, child.out.String())
+	}
+	cancelReason, err := os.ReadFile(canceled)
+	if err != nil {
+		t.Fatalf("slow prewarm resolution was not canceled on shutdown: %v", err)
+	}
+	if strings.TrimSpace(string(cancelReason)) != context.Canceled.Error() {
+		t.Fatalf("slow prewarm resolution canceled with %q, want %q", cancelReason, context.Canceled.Error())
+	}
+	if elapsed := time.Since(start); elapsed >= 2*time.Second {
+		t.Fatalf("graceful shutdown with slow prewarm resolve took %v", elapsed)
+	}
+	if _, err := os.Lstat(sock); !os.IsNotExist(err) {
+		t.Fatalf("socket left behind after daemon shutdown: %v", err)
 	}
 }
 
