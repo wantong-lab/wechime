@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -18,9 +19,12 @@ var (
 
 	// Labelled credential rules shared with the image-summary sanitizer:
 	// remote-assist codes, verification codes and temporary passwords
-	// (including signed/parenthesised labels). Values may be letter/number
-	// tokens or space/hyphen separated groups.
-	credentialPattern = regexp.MustCompile(`(?i)(?:(?:签名)?(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|(?:短信)?验证码|校验码|动态(?:码|密码)|一次性(?:密码|口令)|临时(?:登录)?(?:密码|口令)|提取码|登录码|签名密码|签名口令|签名)\s*(?:[（(][^）)\r\n]{0,24}[）)])?\s*(?:是|为)?\s*[:：]?\s*)(?:[A-Za-z0-9!@#$%^&*()_\-+=\[\]{}|\\:;"'<>,.?/~]+(?:[ \t]+[A-Za-z0-9!@#$%^&*()_\-+=\[\]{}|\\:;"'<>,.?/~]+){0,15})`)
+	// (including signed/parenthesised labels). This pattern matches only the
+	// label prefix; scrubLabelledCredentials bounds the following value so
+	// multi-group codes stay short and a trailing date/time is never swallowed.
+	credentialPattern   = regexp.MustCompile(`(?i)(?:(?:签名)?(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|(?:短信)?验证码|校验码|动态(?:码|密码)|一次性(?:密码|口令)|临时(?:登录)?(?:密码|口令)|提取码|登录码|签名密码|签名口令|签名)\s*(?:[（(][^）)\r\n]{0,24}[）)])?\s*(?:是|为)?\s*[:：]?\s*)`)
+	isoCredentialDateRe = regexp.MustCompile(`^\d{4}[-/]\d{1,2}[-/]\d{1,2}$`)
+	clockCredentialRe   = regexp.MustCompile(`^\d{1,2}[:：]\d{2}$`)
 	// Phone values accept ASCII digits only; hyphen/space separated variants
 	// such as 138-0013-8000 and 138 0013 8000 are matched as one number.
 	phonePattern    = regexp.MustCompile(`(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d){8}`)
@@ -32,6 +36,134 @@ var (
 // ChatCredentialPlaceholder replaces labelled verification/remote-assist codes
 // and temporary passwords in chat text.
 const ChatCredentialPlaceholder = "已提供远程/临时凭证（请查看原图）"
+
+const credentialPunctuation = "!@#$%^&*()_-+=[]{}|\\:;\"'<>,.?/~"
+
+func isCredentialTokenByte(b byte) bool {
+	return isASCIIWordByte(b) || strings.IndexByte(credentialPunctuation, b) >= 0
+}
+
+func isASCIIAlnumByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+func looksLikeDateTimeToken(token string) bool {
+	core := strings.TrimRight(token, ".,;!?")
+	return isoCredentialDateRe.MatchString(core) || clockCredentialRe.MatchString(core)
+}
+
+// isCredentialGroupBoundary reports whether a short continuation group ends at
+// a real token boundary. Colon/slash/hyphen and Chinese date/time units are
+// excluded so clock and ISO date fragments can never be consumed piecemeal.
+func isCredentialGroupBoundary(s string, pos int) bool {
+	if pos >= len(s) {
+		return true
+	}
+	b := s[pos]
+	if b >= utf8.RuneSelf {
+		r, _ := utf8.DecodeRuneInString(s[pos:])
+		switch r {
+		case '年', '月', '日', '号', '時', '时', '点', '點', '分', '秒', '钟', '鐘', '：':
+			return false
+		default:
+			return true
+		}
+	}
+	switch b {
+	case ' ', '\t', ',', '.', ';', '!', '?', ')', ']', '}', '"', '\'':
+		if (b == '.' || b == ',' || b == ';') && pos+1 < len(s) && isASCIIAlnumByte(s[pos+1]) {
+			return false
+		}
+		return true
+	default:
+		return false
+	}
+}
+
+// credentialValueEnd consumes one credential token plus, only when they look
+// like grouped codes, short space/hyphen separated alphanumeric groups.
+func credentialValueEnd(s string, start int) (int, bool) {
+	if start >= len(s) || !isCredentialTokenByte(s[start]) {
+		return 0, false
+	}
+	i := start
+	for i < len(s) && isCredentialTokenByte(s[i]) {
+		i++
+	}
+	if looksLikeDateTimeToken(s[start:i]) {
+		return 0, false
+	}
+	end := i
+	for groups := 0; groups < 15; groups++ {
+		j := end
+		if j >= len(s) || (s[j] != ' ' && s[j] != '\t') {
+			break
+		}
+		for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+			j++
+		}
+		if j < len(s) && s[j] == '-' {
+			j++
+			for j < len(s) && (s[j] == ' ' || s[j] == '\t') {
+				j++
+			}
+		}
+		if j >= len(s) || !isASCIIAlnumByte(s[j]) {
+			break
+		}
+		groupStart := j
+		for j < len(s) && isASCIIAlnumByte(s[j]) {
+			j++
+		}
+		if j-groupStart > 4 || !isCredentialGroupBoundary(s, j) {
+			break
+		}
+		end = j
+	}
+	return end, true
+}
+
+// scrubLabelledCredentials replaces labelled credential values without letting
+// the value matcher cross into following dates, times or ordinary prose.
+func scrubLabelledCredentials(s string) string {
+	if s == "" {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	search := 0
+	changed := false
+	for search < len(s) {
+		loc := credentialPattern.FindStringIndex(s[search:])
+		if loc == nil {
+			break
+		}
+		labelStart := search + loc[0]
+		valueStart := search + loc[1]
+		end, ok := credentialValueEnd(s, valueStart)
+		if !ok {
+			next := valueStart
+			if next <= labelStart {
+				next = labelStart + 1
+			}
+			search = next
+			continue
+		}
+		if !changed {
+			b.Grow(len(s))
+			changed = true
+		}
+		b.WriteString(s[last:labelStart])
+		b.WriteString(ChatCredentialPlaceholder)
+		last = end
+		search = end
+	}
+	if !changed {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
 
 // Scrub replaces accidental secret tokens in s with [REDACTED] markers.
 // It is safe to call on chat message content, task titles, and other
@@ -154,7 +286,7 @@ func ScrubChatText(raw string) string {
 		return ""
 	}
 	// Labelled credentials -> fixed placeholder phrase, then general secrets.
-	s = credentialPattern.ReplaceAllString(s, ChatCredentialPlaceholder)
+	s = scrubLabelledCredentials(s)
 	s = Scrub(s)
 	s = scrubPhones(s)
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")

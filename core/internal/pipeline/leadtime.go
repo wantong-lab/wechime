@@ -454,6 +454,20 @@ func extractTimePair(text string) (*hm, *hm) {
 	return nil, nil
 }
 
+// canonicalDeadlineTimePhrase returns the first valid clock expression selected
+// by extractTimePair (reusing its publish/upload timestamp filter) in a fixed
+// HH:MM or HH:MM-HH:MM form for restored deadline text.
+func canonicalDeadlineTimePhrase(text string) string {
+	start, end := extractTimePair(text)
+	if start == nil {
+		return ""
+	}
+	if end != nil && (end.h != start.h || end.m != start.m) {
+		return fmt.Sprintf("%02d:%02d-%02d:%02d", start.h, start.m, end.h, end.m)
+	}
+	return fmt.Sprintf("%02d:%02d", start.h, start.m)
+}
+
 // ParseDeadlineDatetime extracts a deadline date/time from dueText/title/detail.
 // created anchors relative words (今天/明天/本周五); today anchors month/day year inference.
 func ParseDeadlineDatetime(dueText, title, detail string, created, now time.Time) (time.Time, time.Time, time.Time, string, bool) {

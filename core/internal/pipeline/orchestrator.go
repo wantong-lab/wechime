@@ -2906,28 +2906,30 @@ func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry
 	return "", time.Time{}
 }
 
-// canonicalDeadlinePhrase extracts only the matched canonical date/time
-// expression from already-scrubbed text (for example "2026-12-31 15:00",
-// "明天", "后天" or "本周五 18:00"). Keeping just the clean date/time phrase
-// ensures nearby credential-like tokens can never be dragged into
-// task.deadline even if a new obfuscation variant appears.
+// canonicalDeadlinePhrase extracts only the matched canonical date and valid
+// clock time from already-scrubbed text (for example "2026-12-31 15:00",
+// "明天 18:00" or "后天 15:00"). Time selection runs on the complete scrubbed
+// text via extractTimePair so publish/upload timestamps are skipped without
+// truncating the surrounding context.
 func canonicalDeadlinePhrase(cleaned string) string {
 	s := strings.TrimSpace(cleaned)
 	if s == "" {
 		return ""
 	}
 	ref := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	datePhrase := ""
 	if span, ok := firstDeadlineDateSpan(s, ref); ok {
-		end := span.end
-		if ts, okTime := deadlineTimeSpanAfter(s, span.end); okTime {
-			end = ts.end
-		}
-		return strings.TrimSpace(s[span.start:end])
+		datePhrase = strings.TrimSpace(s[span.start:span.end])
 	}
-	if span, ok := firstDeadlineTimeSpan(s); ok {
-		return strings.TrimSpace(s[span.start:span.end])
+	timePhrase := canonicalDeadlineTimePhrase(s)
+	switch {
+	case datePhrase != "" && timePhrase != "":
+		return datePhrase + " " + timePhrase
+	case datePhrase != "":
+		return datePhrase
+	default:
+		return timePhrase
 	}
-	return ""
 }
 
 type deadlinePhraseSpan struct{ start, end int }
@@ -3010,64 +3012,6 @@ func firstDeadlineDateSpan(text string, today time.Time) (deadlinePhraseSpan, bo
 		return deadlinePhraseSpan{start: loc[0], end: loc[1]}, true
 	}
 	return deadlinePhraseSpan{}, false
-}
-
-func deadlineTimeGapOnly(gap string) bool {
-	for _, r := range gap {
-		switch r {
-		case ' ', '\t', '，', ',', '、':
-		default:
-			return false
-		}
-	}
-	return true
-}
-
-// deadlineTimeSpanAfter finds a clock time expression that immediately follows
-// the matched date (allowing only whitespace or light punctuation between).
-func deadlineTimeSpanAfter(text string, from int) (deadlinePhraseSpan, bool) {
-	if from < 0 || from >= len(text) {
-		return deadlinePhraseSpan{}, false
-	}
-	limit := from + 32
-	if limit > len(text) {
-		limit = len(text)
-	}
-	tail := text[from:limit]
-	bestStart, bestEnd := -1, -1
-	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
-		loc := re.FindStringSubmatchIndex(tail)
-		if loc == nil {
-			continue
-		}
-		if !deadlineTimeGapOnly(tail[:loc[0]]) {
-			continue
-		}
-		if bestStart < 0 || loc[0] < bestStart || (loc[0] == bestStart && loc[1] > bestEnd) {
-			bestStart, bestEnd = loc[0], loc[1]
-		}
-	}
-	if bestStart < 0 {
-		return deadlinePhraseSpan{}, false
-	}
-	return deadlinePhraseSpan{start: from + bestStart, end: from + bestEnd}, true
-}
-
-func firstDeadlineTimeSpan(text string) (deadlinePhraseSpan, bool) {
-	bestStart, bestEnd := -1, -1
-	for _, re := range []*regexp.Regexp{timeRangeRe, singleTimeRe, cnClockRe} {
-		loc := re.FindStringIndex(text)
-		if loc == nil {
-			continue
-		}
-		if bestStart < 0 || loc[0] < bestStart || (loc[0] == bestStart && loc[1] > bestEnd) {
-			bestStart, bestEnd = loc[0], loc[1]
-		}
-	}
-	if bestStart < 0 {
-		return deadlinePhraseSpan{}, false
-	}
-	return deadlinePhraseSpan{start: bestStart, end: bestEnd}, true
 }
 
 // deadlineCalendarReference chooses the calendar reference for relative
