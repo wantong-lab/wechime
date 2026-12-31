@@ -223,18 +223,25 @@ func runCase(parent context.Context, c EvalCase, opts evalRunOptions) evalOutcom
 	// must fail the case even when the default empty response happens to pass.
 	if fixtureSrv != nil {
 		for i, fx := range c.Fixtures {
-			count := fixtureSrv.fixtureMatchCount(i)
-			if hasFixtureImageConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) {
+			selectorCount := fixtureSrv.fixtureSelectorCount(i)
+			matchedCount := fixtureSrv.fixtureRequirementMatchCount(i)
+			expectPositive := fx.ExpectMatches == nil || *fx.ExpectMatches > 0
+			if hasFixtureImageConstraints(fx) && matchedCount == 0 && expectPositive {
 				addTag(&out.Tags, fmt.Sprintf("native_image_fixture_unmatched_%d", i))
 			}
-			if hasFeedbackFixtureConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) && !hasFixtureImageConstraints(fx) {
+			if hasFeedbackFixtureConstraints(fx) && matchedCount == 0 && expectPositive && !hasFixtureImageConstraints(fx) {
 				addTag(&out.Tags, fmt.Sprintf("feedback_fixture_unmatched_%d", i))
 			}
-			if hasStructuredFixtureConstraints(fx) && !hasFeedbackFixtureConstraints(fx) && count == 0 && (fx.ExpectMatches == nil || *fx.ExpectMatches > 0) {
+			if hasStructuredFixtureConstraints(fx) && !hasFeedbackFixtureConstraints(fx) && matchedCount == 0 && expectPositive {
 				addTag(&out.Tags, fmt.Sprintf("structured_fixture_unmatched_%d", i))
 			}
-			if fx.ExpectMatches != nil && count != *fx.ExpectMatches {
+			if fx.ExpectMatches != nil && selectorCount != *fx.ExpectMatches {
 				addTag(&out.Tags, fmt.Sprintf("fixture_match_count_mismatch_%d", i))
+			}
+			if (hasStructuredFixtureConstraints(fx) || hasFixtureImageConstraints(fx)) &&
+				fx.ExpectMatches != nil && *fx.ExpectMatches > 0 &&
+				selectorCount > 0 && matchedCount < selectorCount {
+				addTag(&out.Tags, fmt.Sprintf("fixture_requirements_mismatch_%d", i))
 			}
 		}
 	}

@@ -98,13 +98,19 @@ func renderFeedbackVariant(examples []FeedbackExample, variant feedbackVariant, 
 	out := make([]FeedbackExample, 0, len(examples))
 	for _, ex := range examples {
 		cp := ex
+		// Title/context caps apply strictly on the very first full-fidelity
+		// render as well, not only during degradation.
+		if profile.MaxFeedbackTitleRunes > 0 {
+			cp.TaskTitle = truncateRunes(cp.TaskTitle, profile.MaxFeedbackTitleRunes)
+		}
+		if profile.MaxFeedbackContextRunes > 0 {
+			cp.Anchor = shortenFeedbackAnchor(cp.Anchor, profile.MaxFeedbackContextRunes)
+		}
 		switch variant {
 		case feedbackNoNeighbors:
 			cp.Neighbors = nil
 		case feedbackShortened:
 			cp.Neighbors = nil
-			cp.TaskTitle = truncateRunes(cp.TaskTitle, profile.MaxFeedbackTitleRunes)
-			cp.Anchor = shortenFeedbackAnchor(cp.Anchor, profile.MaxFeedbackContextRunes)
 		}
 		out = append(out, cp)
 	}
@@ -146,7 +152,10 @@ func selectFeedbackExamples(input []FeedbackExample, profile ContextProfile, bas
 		if profile.MaxFeedbackRunes > 0 && utf8.RuneCountInString(block) > profile.MaxFeedbackRunes {
 			return nil, "", false
 		}
-		if EstimatePromptTokensUpperBound(FeedbackGuardPrompt+block) > available {
+		// The injected system guard and user feedback block are each joined
+		// with a literal "\n\n" prefix (4 extra bytes total); account for
+		// them in the strict byte upper bound.
+		if EstimatePromptTokensUpperBound(FeedbackGuardPrompt+block)+4 > available {
 			return nil, "", false
 		}
 		return rendered, block, true

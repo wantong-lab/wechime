@@ -50,8 +50,11 @@ func TestV20ProfilesBudgetBoundsAndOllamaDisable(t *testing.T) {
 	if p := WideContextProfile("openai_compatible"); p.MaxContextTokens != 0 || p.MaxFeedbackExamples != 2 {
 		t.Fatalf("unknown cloud profile = %+v", p)
 	}
-	if p := ContextProfileForModel("openai_compatible", "deepseek-chat"); p.MaxContextTokens != 64000 {
-		t.Fatalf("deepseek-named model profile = %+v", p)
+	if p := ContextProfileForModel("openai_compatible", "deepseek-chat"); p.MaxContextTokens != 0 {
+		t.Fatalf("openai_compatible deepseek-named model must keep unknown capacity 0: %+v", p)
+	}
+	if p := ContextProfileForModel("deepseek", "deepseek-chat"); p.MaxContextTokens != 64000 {
+		t.Fatalf("official deepseek profile = %+v", p)
 	}
 	if p := ContextProfileForModel("openai_compatible", "unknown-model"); p.MaxContextTokens != 0 {
 		t.Fatalf("unknown cloud model must have 0 context baseline: %+v", p)
@@ -343,7 +346,7 @@ func TestV20FeedbackBudgetDegradationOrderAndReasonIntegrity(t *testing.T) {
 		t.Fatalf("fixture two-example block = %d runes, want > %d", n, profile.MaxFeedbackRunes)
 	}
 	fit, _ = selectFeedbackExamples([]FeedbackExample{exA, exB}, profile, "sys", "user")
-	if len(fit) != 1 || fit[0].TaskTitle != exA.TaskTitle || len(fit[0].Neighbors) != 1 {
+	if len(fit) != 1 || utf8.RuneCountInString(fit[0].TaskTitle) != profile.MaxFeedbackTitleRunes || len(fit[0].Neighbors) != 1 {
 		t.Fatalf("step 1 drop lower rank = %+v", fit)
 	}
 
@@ -417,8 +420,54 @@ func TestV20FeedbackBudgetDegradationOrderAndReasonIntegrity(t *testing.T) {
 	}
 	// Available capacity fits the top example plus guard, but not both.
 	oneBlockBytes := EstimatePromptTokensUpperBound(BuildFeedbackPromptBlock(v20SampleFeedback()[:1]))
-	tokProfile.MaxContextTokens = baseBytes + 100 + 50 + EstimatePromptTokensUpperBound(FeedbackGuardPrompt) + oneBlockBytes
+	tokProfile.MaxContextTokens = baseBytes + 100 + 50 + EstimatePromptTokensUpperBound(FeedbackGuardPrompt) + oneBlockBytes + 4
 	if fit, _ := selectFeedbackExamples(v20SampleFeedback(), tokProfile, baseSystem, baseUser); len(fit) != 1 {
 		t.Fatalf("token-limited single example = %+v", fit)
+	}
+}
+
+func TestV20FeedbackFirstRenderAppliesCapsAndFourNewlineBudget(t *testing.T) {
+	profile := v20ProfileForTest()
+	profile.MaxFeedbackTitleRunes = 8
+	profile.MaxFeedbackContextRunes = 5
+	ex := FeedbackExample{
+		TaskTitle: strings.Repeat("标", 30),
+		Reason:    "完整原因",
+		Anchor:    "other_1: " + strings.Repeat("锚", 40),
+		Neighbors: []string{"other_2: 邻近"},
+	}
+	fit, block := selectFeedbackExamples([]FeedbackExample{ex}, profile, "sys", "user")
+	if len(fit) != 1 {
+		t.Fatalf("first render fit = %+v", fit)
+	}
+	if utf8.RuneCountInString(fit[0].TaskTitle) != 8 {
+		t.Fatalf("first render title not capped: %q", fit[0].TaskTitle)
+	}
+	if fit[0].Anchor != "other_1: "+strings.Repeat("锚", 5) || len(fit[0].Neighbors) != 1 {
+		t.Fatalf("first render anchor cap/neighbors wrong: %+v", fit[0])
+	}
+	if !strings.Contains(block, fit[0].TaskTitle) || !strings.Contains(block, fit[0].Anchor) {
+		t.Fatalf("rendered block does not match capped example: %q", block)
+	}
+
+	baseSystem, baseUser := "system-base", "user-base"
+	sample := v20SampleFeedback()[:1]
+	sample[0].Neighbors = nil
+	capProfile := v20ProfileForTest()
+	_, sampleBlock := selectFeedbackExamples(sample, capProfile, baseSystem, baseUser)
+	if sampleBlock == "" {
+		t.Fatal("sample block empty")
+	}
+	baseBytes := EstimatePromptTokensUpperBound(baseSystem) + EstimatePromptTokensUpperBound(baseUser)
+	extra := EstimatePromptTokensUpperBound(FeedbackGuardPrompt) + EstimatePromptTokensUpperBound(sampleBlock)
+	capProfile.MaxOutputTokens = 100
+	capProfile.SafetyMarginTokens = 50
+	capProfile.MaxContextTokens = baseBytes + 100 + 50 + extra + 3
+	if fit, block := selectFeedbackExamples(sample, capProfile, baseSystem, baseUser); len(fit) != 0 || block != "" {
+		t.Fatalf("missing 4 newline bytes was not accounted: %+v", fit)
+	}
+	capProfile.MaxContextTokens = baseBytes + 100 + 50 + extra + 4
+	if fit, _ := selectFeedbackExamples(sample, capProfile, baseSystem, baseUser); len(fit) != 1 {
+		t.Fatalf("exact 4-newline budget rejected: %+v", fit)
 	}
 }

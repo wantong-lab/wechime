@@ -215,7 +215,7 @@ func TestV20HealthCapabilitiesAndDismissAtomicFlow(t *testing.T) {
 	if resp["server_now"] != float64(env.now.Unix()) || resp["context_status"] != "captured" || resp["context_count"] != float64(2) {
 		t.Fatalf("context/server fields = %s", raw)
 	}
-	if resp["muted_chat"] != "项目群" || resp["added_keyword"] != "打卡测试" || resp["config_changed"] != true {
+	if resp["muted_chat"] != testGroupA || resp["added_keyword"] != "打卡测试" || resp["config_changed"] != true {
 		t.Fatalf("config fields = %s", raw)
 	}
 
@@ -251,7 +251,7 @@ func TestV20HealthCapabilitiesAndDismissAtomicFlow(t *testing.T) {
 		}
 	}
 	cfg := env.cfgMgr.Current()
-	if len(cfg.IgnoreSessions) != 1 || cfg.IgnoreSessions[0] != "项目群" ||
+	if len(cfg.IgnoreSessions) != 1 || cfg.IgnoreSessions[0] != testGroupA ||
 		len(cfg.NoiseKeywords) != 1 || cfg.NoiseKeywords[0] != "打卡测试" {
 		t.Fatalf("config not applied once: %+v", cfg)
 	}
@@ -587,7 +587,7 @@ func TestV20UndoFlowIdempotencyConflictAndKeepFeedback(t *testing.T) {
 		m["mute_chat"] = true
 		m["noise_keyword"] = "撤销关键词"
 	})
-	if env.cfgMgr.Current().IgnoreSessions[0] != "项目群" || env.cfgMgr.Current().NoiseKeywords[0] != "撤销关键词" {
+	if env.cfgMgr.Current().IgnoreSessions[0] != testGroupA || env.cfgMgr.Current().NoiseKeywords[0] != "撤销关键词" {
 		t.Fatalf("dismiss config not applied")
 	}
 	status, raw, undo := env.request(http.MethodPost, "/v1/dismiss-operations/"+opID+"/undo", map[string]any{})
@@ -1235,7 +1235,7 @@ func TestV20ConfigJournalBusyPartialFailureAndReplay(t *testing.T) {
 	}
 	status, raw, body = env.request(http.MethodPost, "/v1/tasks/"+partialTask.ID+"/dismiss-with-feedback", partialReq)
 	if status != http.StatusInternalServerError || body["code"] != "CONFIG_APPLIED_DISMISS_FAILED" ||
-		body["muted_chat"] != "项目群" || body["added_keyword"] != "部分失败关键词" || body["config_changed"] != true {
+		body["muted_chat"] != testGroupA || body["added_keyword"] != "部分失败关键词" || body["config_changed"] != true {
 		t.Fatalf("partial failure: %d %s", status, raw)
 	}
 	if _, err := env.st.GetTask(context.Background(), partialTask.ID); err != nil {
@@ -1257,7 +1257,7 @@ func TestV20ConfigJournalBusyPartialFailureAndReplay(t *testing.T) {
 		}
 		return n
 	}
-	if countIn(cfgAfterFail.IgnoreSessions, "项目群") != 1 || countIn(cfgAfterFail.NoiseKeywords, "部分失败关键词") != 1 {
+	if countIn(cfgAfterFail.IgnoreSessions, testGroupA) != 1 || countIn(cfgAfterFail.NoiseKeywords, "部分失败关键词") != 1 {
 		t.Fatalf("partial failure config writes = %+v", cfgAfterFail)
 	}
 	if _, ok := sse.waitFor(time.Second, func(ev sseEvent) bool { return ev.name == "config.changed" }); !ok {
@@ -1270,12 +1270,12 @@ func TestV20ConfigJournalBusyPartialFailureAndReplay(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, raw, resp = env.request(http.MethodPost, "/v1/tasks/"+partialTask.ID+"/dismiss-with-feedback", partialReq)
-	if status != http.StatusOK || resp["operation_state"] != "committed" || resp["muted_chat"] != "项目群" ||
+	if status != http.StatusOK || resp["operation_state"] != "committed" || resp["muted_chat"] != testGroupA ||
 		resp["added_keyword"] != "部分失败关键词" || resp["config_changed"] != true {
 		t.Fatalf("retry after partial failure: %d %s", status, raw)
 	}
 	cfgAfterRetry := env.cfgMgr.Current()
-	if countIn(cfgAfterRetry.IgnoreSessions, "项目群") != 1 || countIn(cfgAfterRetry.NoiseKeywords, "部分失败关键词") != 1 {
+	if countIn(cfgAfterRetry.IgnoreSessions, testGroupA) != 1 || countIn(cfgAfterRetry.NoiseKeywords, "部分失败关键词") != 1 {
 		t.Fatalf("retry duplicated config: %+v", cfgAfterRetry)
 	}
 }

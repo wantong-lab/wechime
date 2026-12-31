@@ -77,13 +77,18 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := filter.Now
+	// Revisions are always computed from the persisted (pre-Enrich) fields so
+	// dynamically enriched display metadata can never invalidate optimistic
+	// concurrency for old rows carrying relative deadline text.
+	revs := make([]string, len(tasks))
+	for i := range tasks {
+		revs[i] = store.ComputeTaskRevision(tasks[i])
+	}
 	for i := range tasks {
 		pipeline.EnrichTask(&tasks[i], now)
+		tasks[i].TaskRevision = revs[i]
 	}
 	s.decorateTasksDisplayNames(tasks)
-	for i := range tasks {
-		attachTaskRevision(&tasks[i])
-	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"tasks":      tasks,
@@ -153,8 +158,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		mapTaskError(w, err)
 		return
 	}
+	rev := store.ComputeTaskRevision(created)
 	pipeline.EnrichTask(&created, now)
-	rev := attachTaskRevision(&created)
+	created.TaskRevision = rev
 	s.hub.Publish("task.changed", map[string]any{"action": "created", "task": created})
 	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "task": created, "task_revision": rev})
 }
@@ -245,9 +251,10 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 		mapTaskError(w, err)
 		return
 	}
+	rev := store.ComputeTaskRevision(updated)
 	pipeline.EnrichTask(&updated, now)
+	updated.TaskRevision = rev
 	s.decorateSingleTaskDisplayName(&updated)
-	rev := attachTaskRevision(&updated)
 	s.hub.Publish("task.changed", map[string]any{"action": "updated", "task": updated})
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": updated, "task_revision": rev})
 }
@@ -539,9 +546,10 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		defer unlock()
 		if taskID, ok := s.lookupRestoreRequest(requestID, now.Unix()); ok {
 			if existing, gerr := s.opts.Store.GetTask(r.Context(), taskID); gerr == nil {
+				rev := store.ComputeTaskRevision(*existing)
 				pipeline.EnrichTask(existing, now)
+				existing.TaskRevision = rev
 				s.decorateSingleTaskDisplayName(existing)
-				rev := attachTaskRevision(existing)
 				writeJSON(w, http.StatusCreated, map[string]any{
 					"ok": true, "task": existing, "task_revision": rev, "idempotent": true,
 				})
@@ -550,6 +558,10 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 				mapTaskError(w, gerr)
 				return
 			}
+			// The request_id was already consumed to create a task that has
+			// since been deleted. Never create a second task under a new ID.
+			writeCoded(w, http.StatusConflict, "RESTORE_REQUEST_CONSUMED", "restore request_id was already consumed and the restored task no longer exists")
+			return
 		}
 	}
 	title := strings.TrimSpace(req.Title)
@@ -657,9 +669,10 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 	if requestID != "" {
 		s.rememberRestoreRequest(requestID, created.ID, now.Unix()+restoreRequestTTLSeconds)
 	}
+	rev := store.ComputeTaskRevision(created)
 	pipeline.EnrichTask(&created, now)
+	created.TaskRevision = rev
 	s.decorateSingleTaskDisplayName(&created)
-	rev := attachTaskRevision(&created)
 	s.hub.Publish("task.changed", map[string]any{
 		"action":   "created",
 		"restored": true,

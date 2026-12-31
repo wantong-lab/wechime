@@ -124,3 +124,72 @@ func TestV20SyncDoesNotReopenWhenTaskRestoredDoneOrDeletedAgain(t *testing.T) {
 		t.Fatalf("link status = %q want done", link.LastStatus)
 	}
 }
+
+func TestV20ReviewReopenFailureReportsErrorAndSeparateCounts(t *testing.T) {
+	st := openReminderStore(t)
+	runner := newFakeRunner()
+	syn := NewSyncer(st, runner)
+	fixedNow := time.Unix(1798020000, 0)
+	syn.Now = func() time.Time { return fixedNow }
+	ctx := context.Background()
+	const listName = "工作待办"
+	const taskID = "task-reopen-fail"
+	task := store.Task{ID: taskID, Title: "重开失败任务", Detail: "原始详情", Status: "todo", Priority: "normal"}
+	if _, err := st.CreateTask(ctx, task); err != nil {
+		t.Fatal(err)
+	}
+	if report, err := syn.Sync(ctx, listName, []store.Task{task}); err != nil || !report.OK || report.Created != 1 {
+		t.Fatalf("initial sync: report=%+v err=%v", report, err)
+	}
+	link := linkFor(t, st, taskID)
+	if err := st.DeleteTask(ctx, taskID); err != nil {
+		t.Fatal(err)
+	}
+	var once sync.Once
+	runner.onComplete = func() {
+		once.Do(func() {
+			again := task
+			again.Status = "todo"
+			if _, err := st.CreateTask(ctx, again); err != nil {
+				t.Errorf("restore task: %v", err)
+			}
+		})
+	}
+	runner.mu.Lock()
+	runner.updateErr = context.DeadlineExceeded
+	runner.mu.Unlock()
+	report, err := syn.Sync(ctx, listName, nil)
+	if err != nil {
+		t.Fatalf("gap sync fatal err unexpected: %v", err)
+	}
+	if report.OK {
+		t.Fatalf("reopen failure still reported OK=true: %+v", report)
+	}
+	if report.Completed != 1 || report.Updated != 0 {
+		t.Fatalf("state changes not counted separately: %+v", report)
+	}
+	if len(report.Errors) == 0 {
+		t.Fatalf("reopen failure missing error entry: %+v", report)
+	}
+	if after := linkFor(t, st, taskID); after.LastStatus != "done" {
+		t.Fatalf("link after reopen failure = %+v", after)
+	}
+	runner.mu.Lock()
+	rem := runner.reminders[link.ReminderID]
+	runner.mu.Unlock()
+	if rem == nil || !rem.completed {
+		t.Fatalf("reminder should remain completed after failed reopen: %+v", rem)
+	}
+	// Next sync retries the reopen because the active task still has a done link.
+	runner.mu.Lock()
+	runner.updateErr = nil
+	runner.onComplete = nil
+	runner.mu.Unlock()
+	report2, err := syn.Sync(ctx, listName, nil)
+	if err != nil || !report2.OK || report2.Updated != 1 {
+		t.Fatalf("recovery sync: report=%+v err=%v", report2, err)
+	}
+	if after := linkFor(t, st, taskID); after.LastStatus != "todo" {
+		t.Fatalf("link after recovery sync = %+v", after)
+	}
+}

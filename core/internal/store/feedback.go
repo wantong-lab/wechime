@@ -520,6 +520,7 @@ func UpdateDismissFeedbackContextTx(ctx context.Context, tx *sql.Tx, id, account
 	current.ContextJSON = contextJSON
 	current.ContextStatus = contextStatus
 	current.UpdatedAt = now
+	current.ExpiresAt = now + FeedbackExpirySeconds
 	current.Revision++
 	if err := updateDismissFeedbackTx(ctx, tx, *current); err != nil {
 		return DismissFeedback{}, err

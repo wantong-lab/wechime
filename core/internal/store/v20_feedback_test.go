@@ -307,3 +307,44 @@ func TestV20TaskSnapshotRoundTrip(t *testing.T) {
 		t.Fatalf("snapshot lost origin/completed: %+v", back)
 	}
 }
+
+func TestV20ReviewRecaptureContextRenewsExpiry(t *testing.T) {
+	ctx := context.Background()
+	st := openTestStore(t)
+	base := int64(1_950_000_000)
+	st.now = func() time.Time { return time.Unix(base, 0) }
+	fb := DismissFeedback{
+		ID: "fb-recapture-expiry", OperationID: "op-recapture-expiry", SourceTaskID: "task-recapture-expiry",
+		SourceAccount: "acct", SourceTalker: "g@chatroom", SourceTalkerName: "群",
+		SourceSeq: 1, SourceTime: base, TaskTitle: "标题", Reason: "原因",
+		Scope: FeedbackScopeSameChat, ContextJSON: "[]", ContextStatus: FeedbackContextUnavailable,
+		ContextVersion: 1, CreatedAt: base, UpdatedAt: base, ExpiresAt: base + 10, Revision: 1,
+	}
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		return InsertDismissFeedbackTx(ctx, tx, fb)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	newNow := base + 8
+	if err := st.WithWriteTx(ctx, func(tx *sql.Tx) error {
+		updated, err := UpdateDismissFeedbackContextTx(ctx, tx, fb.ID, "acct", newNow,
+			`[{"role":"other_1","sender":"other_1","content":"正文"}]`, FeedbackContextCaptured)
+		if err != nil {
+			return err
+		}
+		if updated.ExpiresAt != newNow+FeedbackExpirySeconds {
+			t.Fatalf("recapture expiry = %d want %d", updated.ExpiresAt, newNow+FeedbackExpirySeconds)
+		}
+		if updated.Revision != 2 || updated.UpdatedAt != newNow {
+			t.Fatalf("recapture metadata = %+v", updated)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Still visible after the original would-be expiry at base+11 because the
+	// recapture renewed the 180-day retention window.
+	if _, err := st.GetDismissFeedback(ctx, fb.ID, "acct", base+20); err != nil {
+		t.Fatalf("recaptured feedback expired early: %v", err)
+	}
+}

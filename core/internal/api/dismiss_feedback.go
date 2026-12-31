@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"wx-todo-studio/core/internal/config"
@@ -67,20 +68,47 @@ func attachTaskRevision(t *store.Task) string {
 }
 
 // currentFeedbackAccount resolves the canonical current WeChat account used
-// for every dismiss feedback route. It never falls back to an empty value
-// silently: callers return 400 ACCOUNT_UNAVAILABLE instead.
-func (s *Server) currentFeedbackAccount(ctx context.Context) string {
-	if s.opts.Config != nil {
-		if wx := strings.TrimSpace(s.opts.Config.Current().WeChatAccount); wx != "" {
-			return wx
+// for every dismiss feedback route. It ONLY reads the configured active
+// account; it must never auto-resolve the largest/primary local WeChat DB
+// fallback. Empty means callers return 400 ACCOUNT_UNAVAILABLE.
+func (s *Server) currentFeedbackAccount(_ context.Context) string {
+	if s.opts.Config == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.opts.Config.Current().WeChatAccount)
+}
+
+// maybeMaintainDismissData runs expired-row/snapshot cleanup at most once per
+// throttle interval. Called from feedback routes and the background loop so a
+// long-running daemon never accumulates expired rows between dismissals.
+const dismissMaintenanceIntervalSeconds = int64(3600)
+
+func (s *Server) maybeMaintainDismissData(ctx context.Context, nowUnix int64) {
+	if s == nil || s.opts.Store == nil {
+		return
+	}
+	s.maintMu.Lock()
+	if s.lastDismissMaint != 0 && nowUnix-s.lastDismissMaint >= 0 &&
+		nowUnix-s.lastDismissMaint < dismissMaintenanceIntervalSeconds {
+		s.maintMu.Unlock()
+		return
+	}
+	s.lastDismissMaint = nowUnix
+	s.maintMu.Unlock()
+	_ = s.opts.Store.MaintainDismissDataAt(ctx, nowUnix)
+}
+
+func (s *Server) dismissMaintenanceLoop() {
+	ticker := time.NewTicker(time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-s.baseCtx.Done():
+			return
+		case <-ticker.C:
+			s.maybeMaintainDismissData(s.baseCtx, s.opts.Now().Unix())
 		}
 	}
-	if s.opts.WeChat != nil {
-		if acc, err := s.opts.WeChat.ResolveAccount(""); err == nil && acc != nil {
-			return strings.TrimSpace(acc.Wxid)
-		}
-	}
-	return ""
 }
 
 func parseFeedbackContextJSON(raw string) []wechat.DismissContextMessage {
@@ -378,6 +406,14 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	// filter) BEFORE any dynamic validation.
 	unlockRequest := s.requestLocks.lock(req.RequestID)
 	defer unlockRequest()
+	if lockedAccount := s.currentFeedbackAccount(r.Context()); lockedAccount != currentAccount {
+		if lockedAccount == "" {
+			writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+		} else {
+			writeCoded(w, http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+		}
+		return
+	}
 	if existing, err := s.opts.Store.GetDismissOperationByRequestID(r.Context(), req.RequestID); err == nil {
 		if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 			writeCoded(w, http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
@@ -534,6 +570,14 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	// then idempotently apply config writes inside one atomic config update.
 	unlockTask := s.taskLocks.lock(taskID)
 	defer unlockTask()
+	if lockedAccount := s.currentFeedbackAccount(r.Context()); lockedAccount != currentAccount {
+		if lockedAccount == "" {
+			writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+		} else {
+			writeCoded(w, http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+		}
+		return
+	}
 	task, err = s.opts.Store.GetTask(r.Context(), taskID)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -568,10 +612,9 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		addedKeywordResult = appliedOp.AddedKeyword
 		configChangedResult = appliedOp.MutedChat != "" || appliedOp.AddedKeyword != ""
 	} else if hasConfigRequest {
-		chatName := strings.TrimSpace(task.SourceTalkerName)
-		if chatName == "" {
-			chatName = strings.TrimSpace(task.SourceTalker)
-		}
+		// New feedback route mutes the exact stable SourceTalker ID (legacy
+		// /dismiss keeps its historical chat-name compatibility behavior).
+		chatName := strings.TrimSpace(task.SourceTalker)
 		mutedChat := ""
 		if req.MuteChat && chatName != "" {
 			mutedChat = chatName
@@ -589,6 +632,12 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		appliedByConcurrent := false
 		updated, uerr := s.opts.Config.Update(func(c *config.Config) error {
+			if active := strings.TrimSpace(c.WeChatAccount); active != currentAccount {
+				if active == "" {
+					return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+				}
+				return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+			}
 			if existing, ok := c.FindAppliedDismissConfigOp(req.RequestID, nowSeconds); ok {
 				if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 					return config.ErrDismissConfigOpConflict
@@ -611,6 +660,11 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			return nil
 		})
 		if uerr != nil {
+			var coded *apiCodedError
+			if errors.As(uerr, &coded) {
+				writeAPIError(w, coded)
+				return
+			}
 			switch {
 			case errors.Is(uerr, config.ErrDismissConfigOpsBusy):
 				writeCoded(w, http.StatusServiceUnavailable, "CONFIG_OPS_BUSY", "config journal is busy; retry later")
@@ -631,13 +685,8 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 			!sameStringSlice(before.NoiseKeywords, updated.NoiseKeywords)
 		configChangedResult = configVisibleChanged || appliedByConcurrent
 		configJournalApplied = true
-		if configVisibleChanged {
-			if view, verr := s.configViewFor(r.Context()); verr == nil {
-				s.hub.Publish("config.changed", view)
-			}
-		}
 	}
-	configEffectApplied := configJournalApplied
+	configEffectApplied := configJournalApplied || configAlreadyApplied
 
 	// Step 6: single atomic SQLite transaction.
 	feedbackID := ""
@@ -649,6 +698,12 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 	}
 	var replayOp *store.DismissOperation
 	txErr := s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+			if active == "" {
+				return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+			}
+			return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+		}
 		if existing, err := store.GetDismissOperationByRequestIDTx(r.Context(), tx, req.RequestID); err == nil {
 			if existing.SourceAccount != currentAccount || existing.RequestFingerprint != fingerprint {
 				return codedErr(http.StatusConflict, "IDEMPOTENCY_CONFLICT", "request_id was already used with a different request")
@@ -720,6 +775,37 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		return nil
 	})
+	if txErr != nil {
+		var ce *apiCodedError
+		if configEffectApplied {
+			// Any failure after the config journal was written/applied
+			// (including non-coded transaction or commit errors and repeated
+			// retries of an already-applied request) uses one contract and
+			// re-broadcasts config.changed so all windows resync.
+			msg := "config applied but dismiss failed; retry with the same request_id"
+			extra := map[string]any{
+				"muted_chat":     mutedChatResult,
+				"added_keyword":  addedKeywordResult,
+				"config_changed": configChangedResult,
+			}
+			if errors.As(txErr, &ce) && ce.Extra != nil {
+				for k, v := range ce.Extra {
+					extra[k] = v
+				}
+			}
+			if view, verr := s.configViewFor(r.Context()); verr == nil {
+				s.hub.Publish("config.changed", view)
+			}
+			writeAPIError(w, codedErrExtra(http.StatusInternalServerError, "CONFIG_APPLIED_DISMISS_FAILED", msg, extra))
+			return
+		}
+		if errors.As(txErr, &ce) {
+			writeAPIError(w, ce)
+			return
+		}
+		writeCoded(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to dismiss task")
+		return
+	}
 	if replayOp != nil {
 		if replayOp.State == store.DismissOperationUndone {
 			writeJSON(w, http.StatusOK, undoneDismissResponse(replayOp, true, nowSeconds))
@@ -729,31 +815,12 @@ func (s *Server) handleDismissWithFeedback(w http.ResponseWriter, r *http.Reques
 		}
 		return
 	}
-	if txErr != nil {
-		var ce *apiCodedError
-		if errors.As(txErr, &ce) {
-			if configEffectApplied {
-				msg := "config applied but dismiss failed; retry with the same request_id"
-				extra := map[string]any{
-					"muted_chat":     mutedChatResult,
-					"added_keyword":  addedKeywordResult,
-					"config_changed": configChangedResult,
-				}
-				if ce.Extra != nil {
-					for k, v := range ce.Extra {
-						extra[k] = v
-					}
-				}
-				writeAPIError(w, codedErrExtra(http.StatusInternalServerError, "CONFIG_APPLIED_DISMISS_FAILED", msg, extra))
-				return
-			}
-			writeAPIError(w, ce)
-			return
+	if configVisibleChanged {
+		if view, verr := s.configViewFor(r.Context()); verr == nil {
+			s.hub.Publish("config.changed", view)
 		}
-		writeCoded(w, http.StatusInternalServerError, "INTERNAL_ERROR", "failed to dismiss task")
-		return
 	}
-	_ = s.opts.Store.MaintainDismissDataAt(r.Context(), nowSeconds)
+	s.maybeMaintainDismissData(r.Context(), nowSeconds)
 	s.hub.Publish("task.changed", map[string]any{"action": "deleted", "id": taskID, "dismissed": true})
 	s.hub.Publish("feedback.changed", map[string]any{"action": "created", "id": feedbackID, "revision": 1})
 	writeJSON(w, http.StatusOK, committedDismissResponse(operationID, taskID, feedbackID, 1, receipt, nowSeconds))
@@ -801,7 +868,7 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		writeCoded(w, http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
 		return
 	}
-	nowSeconds := s.opts.Now().Unix()
+	nowSeconds := int64(0)
 	unlock := s.requestLocks.lock("undo:" + opID)
 	defer unlock()
 	alreadyUndone := false
@@ -810,6 +877,16 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 	feedbackRevision := 0
 	var opCopy store.DismissOperation
 	err := s.opts.Store.WithWriteTx(r.Context(), func(tx *sql.Tx) error {
+		// Sample expiry time only after acquiring the lock and entering the
+		// serialized write transaction so lock waits cannot keep an expired
+		// operation valid.
+		nowSeconds = s.opts.Now().Unix()
+		if active := s.currentFeedbackAccount(r.Context()); active != currentAccount {
+			if active == "" {
+				return codedErr(http.StatusBadRequest, "ACCOUNT_UNAVAILABLE", "current WeChat account is unavailable")
+			}
+			return codedErr(http.StatusConflict, "ACCOUNT_CHANGED", "current WeChat account changed; reload before retrying")
+		}
 		op, err := store.GetDismissOperationByIDTx(r.Context(), tx, opID)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -888,12 +965,15 @@ func (s *Server) handleUndoDismissOperation(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	if alreadyUndone {
+		s.maybeMaintainDismissData(r.Context(), nowSeconds)
 		writeJSON(w, http.StatusOK, undoneDismissResponse(&opCopy, true, nowSeconds))
 		return
 	}
+	restoredRev := store.ComputeTaskRevision(restored)
 	pipeline.EnrichTask(&restored, s.opts.Now())
+	restored.TaskRevision = restoredRev
 	s.decorateSingleTaskDisplayName(&restored)
-	restoredRev := attachTaskRevision(&restored)
+	s.maybeMaintainDismissData(r.Context(), nowSeconds)
 	s.hub.Publish("task.changed", map[string]any{
 		"action": "created", "restored": true, "task": restored,
 	})
@@ -996,6 +1076,7 @@ func (s *Server) handleListDismissFeedback(w http.ResponseWriter, r *http.Reques
 	if talks == nil {
 		talks = []store.DismissFeedbackTalk{}
 	}
+	s.maybeMaintainDismissData(r.Context(), s.opts.Now().Unix())
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":     true,
 		"items":  items,

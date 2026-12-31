@@ -106,3 +106,26 @@ func TestV20AppliedDismissConfigOpsPersistAndNeverExposedInView(t *testing.T) {
 		_ = persisted
 	}
 }
+
+func TestV20AppliedDismissConfigOpsDuplicateKeepsTrailingEntries(t *testing.T) {
+	cfg := Default()
+	now := int64(1900000000)
+	first := AppliedDismissConfigOp{RequestID: "req-first", SourceAccount: "acct", RequestFingerprint: "fp1", AddedKeyword: "一"}
+	tail := AppliedDismissConfigOp{RequestID: "req-tail", SourceAccount: "acct", RequestFingerprint: "fp2", AddedKeyword: "尾"}
+	if err := cfg.RecordAppliedDismissConfigOp(first, now, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.RecordAppliedDismissConfigOp(tail, now+1, nil); err != nil {
+		t.Fatal(err)
+	}
+	// Re-recording the first entry must keep every trailing live entry.
+	if err := cfg.RecordAppliedDismissConfigOp(first, now+2, nil); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.AppliedDismissConfigOps) != 2 {
+		t.Fatalf("duplicate re-record swallowed tail: %+v", cfg.AppliedDismissConfigOps)
+	}
+	if cfg.AppliedDismissConfigOps[0].RequestID != "req-first" || cfg.AppliedDismissConfigOps[1].RequestID != "req-tail" {
+		t.Fatalf("journal order/content = %+v", cfg.AppliedDismissConfigOps)
+	}
+}

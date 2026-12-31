@@ -2,7 +2,7 @@
 // core daemon (message context, sync alert metadata, error text).
 //
 // It scrubs high-confidence secret tokens (API-key-looking sk- values, Bearer
-// tokens, and long 64-96 character hex keys) without altering ordinary prose,
+// tokens, and long 64+ character hex keys) without altering ordinary prose,
 // ULIDs, file paths, or short hexadecimal identifiers.
 package redact
 
@@ -13,18 +13,20 @@ import (
 )
 
 var (
-	hexKeyPattern = regexp.MustCompile(`(?i)\b(?:0x)?[0-9a-f]{64,96}\b`)
-	apiKeyPattern = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{4,}\b`)
+	apiKeyPattern = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{4,}`)
 	bearerPattern = regexp.MustCompile(`(?i)\b(Bearer)[ \t]+[A-Za-z0-9._~+/=-]{6,}`)
 
 	// Labelled credential rules shared with the image-summary sanitizer:
-	// remote-assist codes, verification codes and temporary passwords.
-	credentialPattern = regexp.MustCompile(`(?i)(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|验证码|校验码|动态码|一次性密码|临时密码|临时口令|提取码|登录码)\s*(?:是|为)?\s*[:：]?\s*[A-Za-z0-9_-](?:\s?[A-Za-z0-9_-]){3,15}`)
-	phonePattern      = regexp.MustCompile(`\b(?:\+?86[-\s]?)?1[3-9]\d{9}\b`)
-	emailPattern      = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
-	wxidPattern       = regexp.MustCompile(`(?i)\bwxid_[A-Za-z0-9_-]+`)
-	digestLineNumRe   = regexp.MustCompile(`^\s*#\d+\s*`)
-	imageMarkerRe     = regexp.MustCompile(`\[附图(?:\s+img_\d+[^\]]*)?\]`)
+	// remote-assist codes, verification codes and temporary passwords
+	// (including signed/parenthesised labels). Values may be letter/number
+	// tokens or space/hyphen separated groups.
+	credentialPattern = regexp.MustCompile(`(?i)(?:(?:签名)?(?:远程(?:协助|控制|桌面)?(?:码|密码|口令)|(?:短信)?验证码|校验码|动态(?:码|密码)|一次性(?:密码|口令)|临时(?:登录)?(?:密码|口令)|提取码|登录码|签名密码|签名口令|签名)\s*(?:[（(][^）)\r\n]{0,24}[）)])?\s*(?:是|为)?\s*[:：]?\s*)(?:[A-Za-z0-9!@#$%^&*_\-+=./]+(?:[ \t]+[A-Za-z0-9!@#$%^&*_\-+=./]+){0,3})`)
+	// Phone values accept ASCII digits only; hyphen/space separated variants
+	// such as 138-0013-8000 and 138 0013 8000 are matched as one number.
+	phonePattern    = regexp.MustCompile(`(?:\+?86[-\s]?)?1[3-9]\d(?:[-\s]?\d){8}`)
+	emailPattern    = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
+	wxidPattern     = regexp.MustCompile(`(?i)\bwxid_[A-Za-z0-9_-]+`)
+	imageMarkerOpen = map[rune]rune{'[': ']', '［': '］', '【': '】'}
 )
 
 // ChatCredentialPlaceholder replaces labelled verification/remote-assist codes
@@ -38,43 +40,97 @@ func Scrub(s string) string {
 	if s == "" {
 		return s
 	}
-	s = hexKeyPattern.ReplaceAllString(s, "[REDACTED]")
+	s = scrubHexKeys(s)
 	s = apiKeyPattern.ReplaceAllString(s, "sk-[REDACTED]")
 	s = bearerPattern.ReplaceAllString(s, "$1 [REDACTED]")
 	return s
+}
+
+func isASCIIWordByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+func isASCIIHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+// scrubHexKeys removes complete 64+ hex-character key tokens (with optional
+// 0x prefix). Matching the full bounded word avoids leaving a surviving tail
+// on overlong keys. The 64 KiB upper bound keeps multi-megabyte plain
+// alphabetic payloads (uploaded text blobs) from being misread as one key.
+func scrubHexKeys(s string) string {
+	const maxHexKeyTokenBytes = 64 * 1024
+	if len(s) < 64 {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	changed := false
+	for i := 0; i < len(s); {
+		if i > 0 && isASCIIWordByte(s[i-1]) {
+			i++
+			continue
+		}
+		start := i
+		j := i
+		if j+1 < len(s) && s[j] == '0' && (s[j+1] == 'x' || s[j+1] == 'X') {
+			j += 2
+		}
+		hexStart := j
+		for j < len(s) && isASCIIHexByte(s[j]) {
+			j++
+		}
+		hexLen := j - hexStart
+		if hexLen >= 64 && hexLen <= maxHexKeyTokenBytes && (j == len(s) || !isASCIIWordByte(s[j])) {
+			if !changed {
+				b.Grow(len(s))
+				changed = true
+			}
+			b.WriteString(s[last:start])
+			b.WriteString("[REDACTED]")
+			last = j
+			i = j
+			continue
+		}
+		i++
+	}
+	if !changed {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
 }
 
 // ScrubChatText is the shared low-level sanitizer for persisted dismiss
 // feedback (titles, reasons, context previews, edits and recaptures). It must
 // run BEFORE any rune truncation so a partially cut token can never survive.
 //
-// Order: strip forged digest line prefixes and image markers, remove control
-// characters and collapse whitespace, then scrub labelled credentials, API
-// keys/Bearer/hex secrets, high-confidence phone numbers, emails and wxid_
-// identifiers.
+// Order: strip forged digest line prefixes, remove control/format characters
+// and collapse every Unicode whitespace run, strip forged image markers
+// (including full-width/variant brackets), then scrub labelled credentials,
+// API keys/Bearer/hex secrets, high-confidence phone numbers, emails and
+// wxid_ identifiers.
 func ScrubChatText(raw string) string {
 	if raw == "" {
 		return ""
 	}
-	// Normalize line endings and strip any line-leading forged "#N".
 	normalized := strings.ReplaceAll(raw, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	lines := strings.Split(normalized, "\n")
 	for i, line := range lines {
-		lines[i] = digestLineNumRe.ReplaceAllString(line, "")
+		lines[i] = stripDigestLinePrefix(line)
 	}
 	s := strings.Join(lines, " ")
-	// Remove forged native-image markers such as "[附图 img_1]".
-	s = imageMarkerRe.ReplaceAllString(s, " ")
-	// Remove control characters and collapse every whitespace run into one space.
+	// Remove control/format characters (including BOM and zero-width
+	// separators) and collapse every Unicode whitespace run into one space.
 	var b strings.Builder
 	b.Grow(len(s))
 	lastSpace := false
 	for _, r := range s {
-		if r == '\ufeff' {
+		if r == '\ufeff' || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) {
 			continue
 		}
-		if unicode.IsControl(r) || unicode.IsSpace(r) {
+		if unicode.IsSpace(r) || unicode.In(r, unicode.Zs) {
 			if !lastSpace {
 				b.WriteByte(' ')
 				lastSpace = true
@@ -88,11 +144,171 @@ func ScrubChatText(raw string) string {
 	if s == "" {
 		return ""
 	}
+	s = stripForgedImageMarkers(s)
+	s = strings.Join(strings.Fields(s), " ")
+	if s == "" {
+		return ""
+	}
 	// Labelled credentials -> fixed placeholder phrase, then general secrets.
 	s = credentialPattern.ReplaceAllString(s, ChatCredentialPlaceholder)
 	s = Scrub(s)
-	s = phonePattern.ReplaceAllString(s, "[REDACTED]")
+	s = scrubPhones(s)
 	s = emailPattern.ReplaceAllString(s, "[REDACTED]")
 	s = wxidPattern.ReplaceAllString(s, "[REDACTED]")
 	return strings.Join(strings.Fields(s), " ")
+}
+
+// foldMarkerRune folds full-width ASCII variants (and full-width spaces) for
+// structural marker detection only; original content is never rewritten.
+func foldMarkerRune(r rune) rune {
+	switch {
+	case r >= 0xFF01 && r <= 0xFF5E:
+		return r - 0xFEE0
+	case unicode.IsSpace(r) || unicode.In(r, unicode.Zs):
+		return ' '
+	default:
+		return r
+	}
+}
+
+func isASCIIDigit(r rune) bool { return r >= '0' && r <= '9' }
+
+func foldDigit(r rune) rune {
+	if r >= '０' && r <= '９' {
+		return '0' + (r - '０')
+	}
+	return r
+}
+
+func skipForgedSpace(r []rune, i int) int {
+	for i < len(r) {
+		rr := r[i]
+		if rr == '\ufeff' || unicode.IsSpace(rr) || unicode.In(rr, unicode.Zs) || unicode.Is(unicode.Cf, rr) {
+			i++
+			continue
+		}
+		break
+	}
+	return i
+}
+
+// stripDigestLinePrefix strips a forged digest evidence prefix such as "#12 ",
+// "# 12 ", "＃１２ " or "  #٣" (with Unicode/full-width whitespace). Only a
+// line-leading # followed by digits is removed.
+func stripDigestLinePrefix(line string) string {
+	r := []rune(line)
+	i := skipForgedSpace(r, 0)
+	if i >= len(r) || (r[i] != '#' && r[i] != '＃') {
+		return line
+	}
+	j := skipForgedSpace(r, i+1)
+	digits := 0
+	for j < len(r) && isASCIIDigit(foldDigit(r[j])) {
+		digits++
+		j++
+	}
+	if digits == 0 {
+		return line
+	}
+	j = skipForgedSpace(r, j)
+	return string(r[j:])
+}
+
+func markerStartsImage(inner []rune) bool {
+	folded := make([]rune, 0, len(inner))
+	for _, r := range inner {
+		folded = append(folded, foldMarkerRune(r))
+	}
+	i := 0
+	for i < len(folded) && folded[i] == ' ' {
+		i++
+	}
+	if i >= len(folded) || folded[i] != '附' {
+		return false
+	}
+	i++
+	for i < len(folded) && folded[i] == ' ' {
+		i++
+	}
+	return i < len(folded) && folded[i] == '图'
+}
+
+// stripForgedImageMarkers removes bracketed image markers (ASCII or full-width
+// / lenticular brackets) whose inner text starts with 附图, including variants
+// with extra spaces/fields. Iterates runes so multibyte widths never corrupt
+// the output.
+func stripForgedImageMarkers(s string) string {
+	r := []rune(s)
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(r); {
+		closeRune, isOpen := imageMarkerOpen[r[i]]
+		if isOpen {
+			closeIdx := -1
+			limit := i + 1 + 160
+			if limit > len(r) {
+				limit = len(r)
+			}
+			for j := i + 1; j < limit; j++ {
+				if r[j] == closeRune {
+					closeIdx = j
+					break
+				}
+			}
+			var inner []rune
+			if closeIdx >= 0 {
+				inner = r[i+1 : closeIdx]
+			} else {
+				end := i + 1 + 48
+				if end > len(r) {
+					end = len(r)
+				}
+				inner = r[i+1 : end]
+			}
+			if markerStartsImage(inner) {
+				if closeIdx >= 0 {
+					i = closeIdx + 1
+					if b.Len() > 0 {
+						b.WriteRune(' ')
+					}
+					continue
+				}
+				break
+			}
+		}
+		b.WriteRune(r[i])
+		i++
+	}
+	return b.String()
+}
+
+// scrubPhones rewrites phone numbers (including hyphen/space separated forms)
+// while refusing matches embedded inside longer digit runs.
+func scrubPhones(s string) string {
+	locs := phonePattern.FindAllStringIndex(s, -1)
+	if len(locs) == 0 {
+		return s
+	}
+	out := make([]byte, 0, len(s))
+	last := 0
+	for _, loc := range locs {
+		start, end := loc[0], loc[1]
+		if start > 0 {
+			b := s[start-1]
+			if b >= '0' && b <= '9' {
+				continue
+			}
+		}
+		if end < len(s) {
+			b := s[end]
+			if b >= '0' && b <= '9' {
+				continue
+			}
+		}
+		out = append(out, s[last:start]...)
+		out = append(out, "[REDACTED]"...)
+		last = end
+	}
+	out = append(out, s[last:]...)
+	return string(out)
 }

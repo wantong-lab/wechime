@@ -79,6 +79,12 @@ type Server struct {
 	restoreRequestLock keyedLocker
 	restoreMu          sync.Mutex
 	restoreRequests    map[string]restoreIdempotencyEntry
+
+	// Dismiss-feedback maintenance is throttled and also driven by a low-
+	// frequency background ticker while the server is serving.
+	maintMu          sync.Mutex
+	lastDismissMaint int64
+	maintWG          sync.WaitGroup
 }
 
 // NewServer validates options and builds a server (not listening yet).
@@ -242,6 +248,11 @@ func (s *Server) Serve() error {
 	}
 	s.serving = true
 	s.mu.Unlock()
+	s.maintWG.Add(1)
+	go func() {
+		defer s.maintWG.Done()
+		s.dismissMaintenanceLoop()
+	}()
 	err := srv.Serve(ln)
 	close(s.serveDone)
 	if errors.Is(err, http.ErrServerClosed) {
@@ -277,6 +288,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		// legacy import) abort promptly instead of outliving the store.
 		baseCancel()
 	}
+	// Wait for the background maintenance loop before returning so callers may
+	// safely close the store immediately after Shutdown.
+	s.maintWG.Wait()
 	if hub != nil {
 		hub.Close()
 	}

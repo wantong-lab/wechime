@@ -26,7 +26,7 @@ const (
 var (
 	feedbackRolePlaceholderRe    = regexp.MustCompile(`other\d+`)
 	feedbackRawRolePlaceholderRe = regexp.MustCompile(`(?i)\b(?:self|other_\d+)\b`)
-	feedbackActionRequestRe      = regexp.MustCompile(`(请|麻烦|需要|负责|提交|报送|上交|完成|准备|整理|撰写|编写|上传|报名|参加|预约|续期|续费|办理|缴费|回复|确认|跟进|安排|联系|发送|填写|处理|修复|更新|开会|会议|截止|之前|以前|尽快|记得|提醒|通知|汇总|统计|审核|审批|交给|帮我|帮忙|做一下|弄一下|看一下|发一下|给一下|来一下|能不能|能否|可不可以|务必|必须|按时|期限|时间)`)
+	feedbackActionRequestRe      = regexp.MustCompile(`(请|麻烦|需要|负责|提交|报送|上交|完成|准备|整理|撰写|编写|上传|下载|修改|修改|报名|参加|预约|续期|续费|办理|缴费|回复|确认|跟进|安排|联系|发送|发给|发我|发给我|发过来|发一下|给一下|给我|填写|处理|修复|更新|核对|检查|打印|签字|盖章|交付|汇报|开会|会议|截止|之前|以前|尽快|记得|提醒|通知|汇总|统计|审核|审批|交给|帮我|帮忙|做一下|弄一下|看一下|查一下|问一下|来一下|能不能|能否|可不可以|务必|必须|按时|期限|时间)`)
 )
 
 // feedbackStopPhrases are normalized via NormalizeTitle before matching;
@@ -154,7 +154,9 @@ func bigramSet(s string) map[string]struct{} {
 }
 
 // overlapStats returns the count of shared bigrams and the number of distinct
-// rune positions in a covered by those shared bigrams.
+// matched characters in a covered by those shared bigrams. Counting distinct
+// characters prevents a short repeated phrase such as "报价报价" (2 bigrams but
+// only 2 distinct characters) from falsely qualifying as a semantic match.
 func overlapStats(a, b string) (int, int) {
 	ra := []rune(cleanTokens(a))
 	rb := []rune(cleanTokens(b))
@@ -166,13 +168,13 @@ func overlapStats(a, b string) (int, int) {
 		sb[string(rb[i:i+2])] = struct{}{}
 	}
 	shared := map[string]struct{}{}
-	covered := map[int]struct{}{}
+	covered := map[rune]struct{}{}
 	for i := 0; i+1 < len(ra); i++ {
 		bg := string(ra[i : i+2])
 		if _, ok := sb[bg]; ok {
 			shared[bg] = struct{}{}
-			covered[i] = struct{}{}
-			covered[i+1] = struct{}{}
+			covered[ra[i]] = struct{}{}
+			covered[ra[i+1]] = struct{}{}
 		}
 	}
 	return len(shared), len(covered)
@@ -780,15 +782,49 @@ func extractFeedbackDateTimeKeys(text string, ref time.Time) map[string]struct{}
 	return out
 }
 
-var feedbackRoleTokenRe = regexp.MustCompile(`^(?:self|other_?\d+)$`)
+var (
+	feedbackRoleTokenRe              = regexp.MustCompile(`^(?:self|other_?\d+)$`)
+	feedbackASCIIIDTokenRe           = regexp.MustCompile(`[A-Za-z0-9]+(?:[-_][A-Za-z0-9]+)*`)
+	feedbackPrefixedIDTokenRe        = regexp.MustCompile(`(?i)(?:订单号?|单号|编号|项目号?|工单号?|合同号?|任务号?|需求号?|#)\s*[-_:：]?\s*([A-Za-z]{0,12}[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
+	feedbackEnglishPrefixedIDTokenRe = regexp.MustCompile(`(?i)\b(?:PRJ|ORD|CVE|NO|ID)\b\s*[-_:：]?\s*([A-Za-z]{0,12}[0-9][A-Za-z0-9_-]*|[0-9]{2,})`)
+)
 
+// extractFeedbackIdentifierTokens deliberately recognizes ONLY high-confidence
+// business/project/order/alphanumeric IDs. Single generic Chinese characters
+// such as "一" in "看一下" or "一份周报" must never become history-only IDs
+// that kill unrelated normal tasks or advance watermarks.
 func extractFeedbackIdentifierTokens(text string) map[string]struct{} {
 	out := map[string]struct{}{}
-	for tok := range identifierTokens(text) {
-		if feedbackRoleTokenRe.MatchString(tok) {
-			continue
+	add := func(raw string) {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if tok == "" || feedbackRoleTokenRe.MatchString(tok) {
+			return
 		}
 		out[tok] = struct{}{}
+	}
+	for _, tok := range feedbackASCIIIDTokenRe.FindAllString(text, -1) {
+		hasLetter, hasDigit := false, false
+		for _, r := range tok {
+			if isASCIILetter(r) {
+				hasLetter = true
+			}
+			if isASCIIDigit(r) {
+				hasDigit = true
+			}
+		}
+		if hasDigit && (hasLetter || strings.ContainsAny(tok, "-_")) {
+			add(tok)
+		}
+	}
+	for _, m := range feedbackPrefixedIDTokenRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			add(m[1])
+		}
+	}
+	for _, m := range feedbackEnglishPrefixedIDTokenRe.FindAllStringSubmatch(text, -1) {
+		if len(m) > 1 {
+			add(m[1])
+		}
 	}
 	return out
 }

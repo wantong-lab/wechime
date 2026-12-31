@@ -705,7 +705,8 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 				dueUnix = 0
 			}
 			hash := reminderContentHash(title, notes, dueUnix, priority, list)
-			if rresp, rerr := s.updateReminder(ctx, completeList, link.ReminderID, title, notes, dueUnix, nowUnix, priority); rerr == nil && rresp == "UPDATED" {
+			rresp, rerr := s.updateReminder(ctx, completeList, link.ReminderID, title, notes, dueUnix, nowUnix, priority)
+			if rerr == nil && rresp == "UPDATED" {
 				next.LastStatus = "todo"
 				next.LastHash = hash
 				if err := s.Store.UpsertReminderLink(ctx, next); err != nil {
@@ -713,9 +714,25 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 					return report, err
 				}
 				linkByTask[taskID] = next
-				ops++
+				// Completing and reopening are two distinct Reminder state
+				// changes and must be counted separately.
+				ops += 2
 				report.Completed++
+				report.Updated++
 				continue
+			}
+			// Completion succeeded but reopening the restored task failed.
+			// Never report OK=true; keep the link marked done so the next sync
+			// retries the reopen while counting the completion only.
+			report.OK = false
+			if rerr != nil {
+				if msg := SanitizeError(rerr); msg != "" {
+					report.Errors = append(report.Errors, msg)
+				} else {
+					report.Errors = append(report.Errors, "reminders: reopen restored reminder failed")
+				}
+			} else {
+				report.Errors = append(report.Errors, fmt.Sprintf("reminders: unexpected reopen response %q", rresp))
 			}
 		}
 		next.LastStatus = "done"

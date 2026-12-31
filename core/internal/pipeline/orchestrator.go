@@ -1746,6 +1746,7 @@ func (o *Orchestrator) processSession(
 	// failed and the caller must preserve the session watermark for retry.
 	processSuggestions := func(suggestions []llm.TaskSuggestion, resolve func(llm.TaskSuggestion) (DigestLineMeta, bool), batchEntries []DigestEntry) bool {
 		for _, sug := range suggestions {
+			deadlineClearedByPollution := false
 			if batchPollution != nil {
 				if batchPollution.pollutes(sug.Title) || batchPollution.pollutes(sug.Detail) {
 					o.logger.Warn("dismiss feedback output pollution rejected", "kind", "task")
@@ -1754,6 +1755,7 @@ func (o *Orchestrator) processSession(
 				if batchPollution.pollutes(sug.Deadline) {
 					o.logger.Warn("dismiss feedback output pollution cleared", "kind", "task_deadline")
 					sug.Deadline = ""
+					deadlineClearedByPollution = true
 				}
 			}
 			evidence, ok := resolve(sug)
@@ -1779,6 +1781,13 @@ func (o *Orchestrator) processSession(
 				detail = string(r[:600])
 			}
 			deadlineRaw := scrubTaskOutputText(sug.Deadline)
+			var restoredDeadlineRef time.Time
+			if deadlineClearedByPollution && strings.TrimSpace(deadlineRaw) == "" {
+				// Re-derive the deadline from current visible original text (for
+				// example a relative "明天") instead of leaking the historical
+				// example's polluted date or silently dropping the real deadline.
+				deadlineRaw, restoredDeadlineRef = visibleDeadlineFromOriginal(evidence.Msg, batchEntries, now.Location(), 80)
+			}
 			if r := []rune(deadlineRaw); len(r) > 80 {
 				deadlineRaw = string(r[:80])
 			}
@@ -1808,6 +1817,9 @@ func (o *Orchestrator) processSession(
 			// calendar resolution is derived separately (new commitment time
 			// wins, otherwise the line that stated the deadline).
 			createdRef := deadlineCalendarReference(sug, evidence.Msg, batchEntries, now.Location())
+			if !restoredDeadlineRef.IsZero() {
+				createdRef = restoredDeadlineRef
+			}
 			ApplyLeadTimeWithReference(&task, createdRef, now)
 			task.DedupHash = DedupHash(account, talker, task.Title, task.DeadlineDate)
 
@@ -2247,12 +2259,11 @@ func (o *Orchestrator) processSession(
 			}
 			return out
 		}
+		// Output pollution validation may only use examples the extractor
+		// actually reports as rendered. Legacy/custom extractors that do not
+		// report RenderedFeedback must not be filtered against attempted
+		// candidates that may never have reached the model.
 		renderedFeedback := resp.RenderedFeedback
-		if renderedFeedback == nil {
-			// Legacy/custom extractors do not report actual injected examples;
-			// treat the attempted candidate snapshot as rendered for validation.
-			renderedFeedback = feedbackExamples
-		}
 		batchPollution = newFeedbackPollutionFilter(renderedFeedback, visibleDigestTexts(metas, profile.MaxLineRunes), now)
 		imageGate := newNativeImageGate(vmode == visionModeNative && !updatesOnly, resp.ImageNotes)
 		if !updatesOnly && isGroup && len(resp.Tasks) > 0 {
@@ -2730,6 +2741,43 @@ func sameEvidenceMessage(a, b wechat.Message) bool {
 	return true
 }
 
+// visibleDeadlineFromOriginal extracts a scrubbed, bounded deadline source
+// phrase from the current visible authored text (native evidence line first,
+// then other visible native lines carrying time evidence). It returns the
+// line's timestamp as the relative-date calendar reference.
+func visibleDeadlineFromOriginal(nativeMsg wechat.Message, entries []DigestEntry, loc *time.Location, maxRunes int) (string, time.Time) {
+	toLocal := func(unix int64) time.Time {
+		if unix <= 0 {
+			return time.Time{}
+		}
+		t := time.Unix(unix, 0)
+		if loc != nil {
+			t = t.In(loc)
+		}
+		return t
+	}
+	candidates := make([]wechat.Message, 0, len(entries)+1)
+	candidates = append(candidates, nativeMsg)
+	for _, ent := range entries {
+		if ent.Overlap || sameEvidenceMessage(ent.Msg, nativeMsg) {
+			continue
+		}
+		candidates = append(candidates, ent.Msg)
+	}
+	for _, m := range candidates {
+		text := evidenceMessageText(m)
+		if text == "" || !hasTimeEvidence(text) {
+			continue
+		}
+		cleaned := strings.Join(strings.Fields(scrubTaskOutputText(text)), " ")
+		if cleaned == "" {
+			continue
+		}
+		return previewRunes(cleaned, maxRunes), toLocal(m.Time)
+	}
+	return "", time.Time{}
+}
+
 // deadlineCalendarReference chooses the calendar reference for relative
 // deadline parsing without changing the native source anchor: a new time
 // signal on the native evidence line wins; otherwise the calendar date of the
@@ -3019,6 +3067,7 @@ func (o *Orchestrator) applyTaskUpdates(
 		if upd.AnchorInvalid {
 			continue
 		}
+		deadlineClearedByPollution := false
 		if pollution != nil {
 			if pollution.pollutes(upd.AppendDetail) {
 				o.logger.Warn("dismiss feedback output pollution rejected", "kind", "update")
@@ -3027,6 +3076,7 @@ func (o *Orchestrator) applyTaskUpdates(
 			if pollution.pollutes(upd.Deadline) {
 				o.logger.Warn("dismiss feedback output pollution cleared", "kind", "update_deadline")
 				upd.Deadline = ""
+				deadlineClearedByPollution = true
 			}
 		}
 		var anchorMeta DigestLineMeta
@@ -3086,6 +3136,11 @@ func (o *Orchestrator) applyTaskUpdates(
 		// Scrub secrets and labelled credential/temp-code values BEFORE truncation.
 		appendDetail := previewRunes(scrubTaskOutputText(upd.AppendDetail), 500)
 		deadline := previewRunes(scrubTaskOutputText(upd.Deadline), 80)
+		if deadlineClearedByPollution && deadline == "" && deadlineAllowed {
+			if restored, _ := visibleDeadlineFromOriginal(anchorMeta.Msg, nil, now.Location(), 80); restored != "" {
+				deadline = previewRunes(restored, 80)
+			}
+		}
 		priority := normalizeUpdatePriority(upd.Priority)
 		if deadline != "" && !deadlineAllowed {
 			deadline = ""

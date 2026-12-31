@@ -110,18 +110,16 @@ func ContextProfileFor(backend string) ContextProfile {
 }
 
 // ContextProfileForModel resolves the canonical profile for a backend/model
-// pair. DeepSeek models are known to expose a wide 64k byte-level BPE window;
-// other cloud models keep MaxContextTokens=0 (unknown capacity) so feedback
-// injection is skipped unless an explicit capacity is provided.
-func ContextProfileForModel(backend, model string) ContextProfile {
+// pair. Only the official DeepSeek backend defaults to the wide 64k
+// byte-level BPE window; openai_compatible or other compatible backends keep
+// MaxContextTokens=0 (unknown capacity) even when the model name contains
+// "deepseek", so feedback injection is skipped unless capacity is explicitly
+// configured.
+func ContextProfileForModel(backend, _ string) ContextProfile {
 	b := strings.ToLower(strings.TrimSpace(backend))
 	switch b {
 	case BackendOpenAICompatible, BackendDeepSeek:
-		p := WideContextProfile(b)
-		if b == BackendDeepSeek || strings.Contains(strings.ToLower(strings.TrimSpace(model)), "deepseek") {
-			p.MaxContextTokens = 64000
-		}
-		return p
+		return WideContextProfile(b)
 	case BackendOllama, "", "local_ollama":
 		return ConservativeContextProfile()
 	default:

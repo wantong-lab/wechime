@@ -247,3 +247,67 @@ func TestV20RunCaseFinalSQLiteAssertions(t *testing.T) {
 }
 
 func intPtr(v int) *int { return &v }
+
+func TestV20ReviewRequestLogCatchesZeroCountUnmatchedDefaultResponse(t *testing.T) {
+	zero := 0
+	c := EvalCase{
+		ID: "v20-review-zero-bypass", Category: "feedback_test", Now: "2026-12-23T10:00:00+08:00",
+		MaxContextTokens: intPtr(20000),
+		Sessions:         []CaseSession{{Talker: "group_z@chatroom", DisplayName: "测试群", IsGroup: true, LastTimestamp: "2026-12-23T09:50:00+08:00"}},
+		Messages:         []CaseMessage{{Talker: "group_z@chatroom", Seq: 1, Time: "2026-12-23T09:50:00+08:00", Content: "提交项目周报给行政", IsSelf: true}},
+		SeedFeedback: []CaseSeedFeedback{{
+			ID: "fb-zero-bypass", SourceTalker: "group_z@chatroom", SourceTalkerName: "测试群", SourceSeq: 1,
+			TaskTitle: "提交项目周报", Reason: "例行通知无需建待办",
+			Context: []CaseFeedbackMessage{{Role: "other_1", IsAnchor: true, Content: "请大家提交项目周报给行政"}},
+		}},
+		Fixtures: []CaseFixture{{
+			Kind: "chat", Match: "测试群",
+			RequireFeedbackCount: &zero, RequireDigestLines: []int{1},
+			ExpectMatches: &zero,
+		}},
+		Expected: CaseExpected{Tasks: []ExpectedTask{}, NoNewTasks: true},
+	}
+	out := runCase(context.Background(), c, evalRunOptions{Live: false})
+	if out.Passed {
+		t.Fatalf("negative zero-count fixture was bypassed by unmatched default response: %+v", out)
+	}
+	found := false
+	for _, tag := range out.Tags {
+		if tag == "fixture_match_count_mismatch_0" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing fixture_match_count_mismatch_0: %v", out.Tags)
+	}
+}
+
+func TestV20ReviewRequestLogCatchesShadowedExactCount(t *testing.T) {
+	one := 1
+	zero := 0
+	// Catch-all fixture shadows the second exact-count assertion because it is
+	// first in order; request-log evaluation must still see both.
+	c := EvalCase{
+		ID: "v20-review-shadow", Category: "feedback_test", Now: "2026-12-23T10:00:00+08:00",
+		Sessions: []CaseSession{{Talker: "group_s@chatroom", DisplayName: "测试群", IsGroup: true, LastTimestamp: "2026-12-23T09:50:00+08:00"}},
+		Messages: []CaseMessage{{Talker: "group_s@chatroom", Seq: 1, Time: "2026-12-23T09:50:00+08:00", Content: "提交项目周报给行政", IsSelf: true}},
+		Fixtures: []CaseFixture{
+			{Kind: "chat", Match: "测试群", ExpectMatches: &one, Response: json.RawMessage(`{"tasks":[],"updates":[]}`)},
+			{Kind: "chat", Match: "测试群", ExpectMatches: &zero, RequireDigestLines: []int{1}, Response: json.RawMessage(`{"tasks":[],"updates":[]}`)},
+		},
+		Expected: CaseExpected{Tasks: []ExpectedTask{}, NoNewTasks: true},
+	}
+	out := runCase(context.Background(), c, evalRunOptions{Live: false})
+	if out.Passed {
+		t.Fatalf("shadowed exact-count fixture was bypassed: %+v", out)
+	}
+	found := false
+	for _, tag := range out.Tags {
+		if tag == "fixture_match_count_mismatch_1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("missing fixture_match_count_mismatch_1: %v", out.Tags)
+	}
+}

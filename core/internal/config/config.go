@@ -532,6 +532,7 @@ func (c *Config) RecordAppliedDismissConfigOp(op AppliedDismissConfigOp, nowUnix
 		op.AppliedAt = nowUnix
 	}
 	kept := make([]AppliedDismissConfigOp, 0, len(c.AppliedDismissConfigOps)+1)
+	foundDuplicate := false
 	for _, existing := range c.AppliedDismissConfigOps {
 		id := strings.TrimSpace(existing.RequestID)
 		if id == "" {
@@ -546,12 +547,17 @@ func (c *Config) RecordAppliedDismissConfigOp(op AppliedDismissConfigOp, nowUnix
 			if existing.SourceAccount != op.SourceAccount || existing.RequestFingerprint != op.RequestFingerprint {
 				return ErrDismissConfigOpConflict
 			}
-			// Already recorded: keep the original entry unchanged.
+			// Already recorded: keep the original entry unchanged but keep
+			// scanning so trailing live entries are never swallowed.
 			kept = append(kept, existing)
-			c.AppliedDismissConfigOps = kept
-			return nil
+			foundDuplicate = true
+			continue
 		}
 		kept = append(kept, existing)
+	}
+	if foundDuplicate {
+		c.AppliedDismissConfigOps = kept
+		return nil
 	}
 	if len(kept) >= MaxAppliedDismissConfigOps {
 		c.AppliedDismissConfigOps = kept

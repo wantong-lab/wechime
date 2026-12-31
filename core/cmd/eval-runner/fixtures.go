@@ -24,8 +24,12 @@ type fixtureServer struct {
 	mu       sync.Mutex
 	fixtures []CaseFixture
 	counter  map[int]int
-	// matchCounts records how many requests matched each fixture index.
+	// matchCounts records how many requests were dispatched to each fixture.
 	matchCounts map[int]int
+	// requests is the authoritative log of every parsed LLM request; fixture
+	// count assertions are evaluated against this log so default fallback
+	// responses or first-match shadowing can never hide an unexpected request.
+	requests []fixtureRequest
 }
 
 func (f *fixtureServer) fixtureMatchCount(i int) int {
@@ -35,6 +39,69 @@ func (f *fixtureServer) fixtureMatchCount(i int) int {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.matchCounts[i]
+}
+
+func fixtureRouteMatches(fx CaseFixture, req fixtureRequest) bool {
+	kind := fx.Kind
+	if kind == "" {
+		kind = "chat"
+	}
+	if kind != req.Kind {
+		return false
+	}
+	if fx.Match != "" && !strings.Contains(req.UserText, fx.Match) {
+		return false
+	}
+	return true
+}
+
+// fixtureSelectorCount counts logged requests that match the fixture's
+// routing selector (kind + Match). For shape-only fixtures without a routing
+// Match selector, full constraint matching defines the target shape.
+func (f *fixtureServer) fixtureSelectorCount(i int) int {
+	if f == nil || i < 0 || i >= len(f.fixtures) {
+		return 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fx := f.fixtures[i]
+	count := 0
+	for _, req := range f.requests {
+		if fx.Match != "" {
+			if fixtureRouteMatches(fx, req) {
+				count++
+			}
+			continue
+		}
+		if hasStructuredFixtureConstraints(fx) || hasFixtureImageConstraints(fx) {
+			if fixtureRouteMatches(fx, req) && fixtureRequirementsMet(fx, req) {
+				count++
+			}
+			continue
+		}
+		if fixtureRouteMatches(fx, req) {
+			count++
+		}
+	}
+	return count
+}
+
+// fixtureRequirementMatchCount counts logged requests satisfying both route
+// selector and all fixture constraints, regardless of response dispatch order.
+func (f *fixtureServer) fixtureRequirementMatchCount(i int) int {
+	if f == nil || i < 0 || i >= len(f.fixtures) {
+		return 0
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fx := f.fixtures[i]
+	count := 0
+	for _, req := range f.requests {
+		if fixtureRouteMatches(fx, req) && fixtureRequirementsMet(fx, req) {
+			count++
+		}
+	}
+	return count
 }
 
 func prepareFixtures(fixtures []CaseFixture, seedIDs []string) []CaseFixture {
@@ -247,6 +314,7 @@ func (f *fixtureServer) handle(w http.ResponseWriter, r *http.Request) {
 func (f *fixtureServer) reply(req fixtureRequest) (string, string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.requests = append(f.requests, req)
 	for i := range f.fixtures {
 		fx := f.fixtures[i]
 		kind := fx.Kind

@@ -391,6 +391,7 @@ func TestV20FeedbackOutputPollutionTasksAndUpdates(t *testing.T) {
 			t.Errorf("pollution fixture missing feedback injection: %+v", req.FeedbackExamples)
 		}
 		return llm.ExtractResponse{
+			RenderedFeedback: append([]llm.FeedbackExample(nil), req.FeedbackExamples...),
 			Tasks: []llm.TaskSuggestion{
 				{Title: "正常任务", Detail: "提交给行政", Priority: "normal", Ownership: "self", Anchor: 1},
 				{Title: "污染日期任务", Detail: "需在2026-11-11完成", Priority: "normal", Ownership: "self", Anchor: 1},
@@ -429,6 +430,7 @@ func TestV20FeedbackOutputPollutionTasksAndUpdates(t *testing.T) {
 			t.Errorf("pollution fixture missing feedback injection: %+v", req.FeedbackExamples)
 		}
 		return llm.ExtractResponse{
+			RenderedFeedback: append([]llm.FeedbackExample(nil), req.FeedbackExamples...),
 			Tasks: []llm.TaskSuggestion{
 				{Title: "正常任务", Detail: "提交给行政", Priority: "normal", Ownership: "self", Anchor: 1},
 				{Title: "污染日期任务", Detail: "需在2026-11-11完成", Priority: "normal", Ownership: "self", Anchor: 1},

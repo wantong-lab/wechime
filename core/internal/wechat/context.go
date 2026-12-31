@@ -128,10 +128,32 @@ func strictAllowedAuthoredBody(m Message) (string, bool) {
 		return "", false
 	}
 	cleaned := redact.ScrubChatText(raw)
-	if cleaned == "" {
+	if cleaned == "" || strictPlaceholderOnly(cleaned) {
 		return "", false
 	}
 	return cleaned, true
+}
+
+// strictPlaceholderOnly reports whether s consists solely of bracketed
+// rendering placeholders such as "[引用消息]" / "[图片]" / "[应用消息]". Quote
+// replies whose sender-authored body is empty must never fall back to such a
+// placeholder and be treated as authored text.
+func strictPlaceholderOnly(s string) bool {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return true
+	}
+	for len(s) > 0 {
+		if s[0] != '[' {
+			return false
+		}
+		end := strings.IndexByte(s, ']')
+		if end <= 1 || end > 80 {
+			return false
+		}
+		s = strings.TrimSpace(s[end+1:])
+	}
+	return true
 }
 
 // GetStrictContext reads the exact anchor and a bounded ±10 minute window
@@ -865,7 +887,7 @@ func (s *Service) GetStrictDismissContext(ctx context.Context, sourceAccount, ta
 		return strictUnavailableResult(), nil
 	}
 	decRoot := filepath.Join(s.decryptedRoot, acc.Wxid)
-	if strictExpectedShardMissing(acc, decRoot) {
+	if strictExpectedShardMissing(strictCtx, acc, decRoot) {
 		return strictUnavailableResult(), nil
 	}
 	r := s.NewReader(acc.Wxid)
@@ -890,35 +912,83 @@ func (s *Service) GetStrictContext(ctx context.Context, sourceAccount, talkerID 
 	return s.GetStrictDismissContext(ctx, sourceAccount, talkerID, sourceSeq, sourceTime)
 }
 
-// strictExpectedShardMissing reports whether any message_<N>.db present in the
-// encrypted account storage lacks a regular decrypted plaintext counterpart.
-// When the encrypted message directory is absent/unreadable we leave the
-// decision to the reader (which reports unavailable when no plaintext exists).
-func strictExpectedShardMissing(acc *Account, decRoot string) bool {
+// strictExpectedShardMissing reports whether the expected encrypted message
+// directory/shards are absent, unreadable, or have no readable regular
+// decrypted plaintext counterpart. Any such condition must degrade the whole
+// strict read to "unavailable". Directory listing is awaited with ctx so the
+// strict 800ms timeout also bounds slow/unresponsive filesystems.
+func strictExpectedShardMissing(ctx context.Context, acc *Account, decRoot string) bool {
 	if acc == nil {
 		return true
 	}
-	srcDir := filepath.Join(acc.DBStorageDir, "message")
-	if strings.TrimSpace(acc.DBStorageDir) == "" {
-		if strings.TrimSpace(acc.AccountDir) == "" {
-			return false
-		}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return true
+	}
+	var srcDir string
+	switch {
+	case strings.TrimSpace(acc.DBStorageDir) != "":
+		srcDir = filepath.Join(acc.DBStorageDir, "message")
+	case strings.TrimSpace(acc.AccountDir) != "":
 		srcDir = filepath.Join(acc.AccountDir, "db_storage", "message")
+	default:
+		return true
 	}
-	entries, err := os.ReadDir(srcDir)
-	if err != nil {
-		return false
+	type readDirResult struct {
+		entries []os.DirEntry
+		err     error
 	}
-	for _, ent := range entries {
+	ch := make(chan readDirResult, 1)
+	go func() {
+		entries, err := os.ReadDir(srcDir)
+		ch <- readDirResult{entries: entries, err: err}
+	}()
+	var res readDirResult
+	select {
+	case <-ctx.Done():
+		return true
+	case res = <-ch:
+	}
+	if res.err != nil || ctx.Err() != nil {
+		return true
+	}
+	foundShard := false
+	for _, ent := range res.entries {
+		if ctx.Err() != nil {
+			return true
+		}
 		if ent.IsDir() || !messageDBNameRe.MatchString(ent.Name()) {
 			continue
 		}
-		fi, err := os.Stat(filepath.Join(decRoot, "message", ent.Name()))
-		if err != nil || !fi.Mode().IsRegular() {
+		foundShard = true
+		if !strictRegularReadable(filepath.Join(srcDir, ent.Name())) {
+			return true
+		}
+		if !strictRegularReadable(filepath.Join(decRoot, "message", ent.Name())) {
 			return true
 		}
 	}
+	if !foundShard {
+		// A message directory with zero expected encrypted shards cannot prove
+		// completeness; degrade rather than falsely reporting "captured".
+		return true
+	}
 	return false
+}
+
+func strictRegularReadable(path string) bool {
+	fi, err := os.Stat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return false
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	_ = f.Close()
+	return true
 }
 
 func (s *Service) annotateContextImages(ctx context.Context, acc *Account, talkerID string, res *ContextResult) {
