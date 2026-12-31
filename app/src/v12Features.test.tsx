@@ -439,58 +439,67 @@ describe('v1.2 Undo bar & keyboard shortcuts', () => {
 
 describe('v1.2 partial undo failure recovery', () => {
   it('keeps already-restored tasks and shrinks restore undoEntry when a later snapshot fails', async () => {
-    const client = installFastMock();
-    const { container } = renderRoute('main');
-    await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
+    const frozenNow = Date.now();
+    installFullFakeTimers(frozenNow);
+    try {
+      const client = installFastMock();
+      const { container } = renderRoute('main');
+      await waitFor(() => expect(container.querySelectorAll('.qq-task-card')).toHaveLength(10));
 
-    fireEvent.click(screen.getByRole('button', { name: '批量' }));
-    const card1 = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
-    const card2 = container.querySelector('[data-task-id="tsk_mock_002"]') as HTMLElement;
-    fireEvent.click(within(card1).getByRole('checkbox', { name: /选择待办：/ }));
-    fireEvent.click(within(card2).getByRole('checkbox', { name: /选择待办：/ }));
-    fireEvent.click(within(container.querySelector('.qq-batch-bar') as HTMLElement).getByRole('button', { name: '批量删除' }));
-    await waitFor(() => expect(useAppStore.getState().tasks).toHaveLength(8));
+      fireEvent.click(screen.getByRole('button', { name: '批量' }));
+      const card1 = container.querySelector('[data-task-id="tsk_mock_001"]') as HTMLElement;
+      const card2 = container.querySelector('[data-task-id="tsk_mock_002"]') as HTMLElement;
+      fireEvent.click(within(card1).getByRole('checkbox', { name: /选择待办：/ }));
+      fireEvent.click(within(card2).getByRole('checkbox', { name: /选择待办：/ }));
+      fireEvent.click(within(container.querySelector('.qq-batch-bar') as HTMLElement).getByRole('button', { name: '批量删除' }));
+      await waitFor(() => expect(useAppStore.getState().tasks).toHaveLength(8));
 
-    const entry = useAppStore.getState().undoEntry;
-    expect(entry?.kind).toBe('restore');
-    if (entry?.kind !== 'restore') throw new Error('expected restore undo entry');
-    expect(entry.snapshots).toHaveLength(2);
-    const firstTitle = entry.snapshots[0]!.title;
-    const secondTitle = entry.snapshots[1]!.title;
+      const entry = useAppStore.getState().undoEntry;
+      expect(entry?.kind).toBe('restore');
+      if (entry?.kind !== 'restore') throw new Error('expected restore undo entry');
+      expect(entry.snapshots).toHaveLength(2);
+      const firstTitle = entry.snapshots[0]!.title;
+      const secondTitle = entry.snapshots[1]!.title;
 
-    const originalRestore = client.restoreTask.bind(client);
-    let restoreCalls = 0;
-    let failCallIndex = 2;
-    client.restoreTask = async (snapshot) => {
-      restoreCalls += 1;
-      if (restoreCalls === failCallIndex) throw new Error('HTTP 500: {"error":"restore boom"}');
-      return originalRestore(snapshot);
-    };
+      const originalRestore = client.restoreTask.bind(client);
+      let restoreCalls = 0;
+      let failCallIndex = 2;
+      client.restoreTask = async (snapshot) => {
+        restoreCalls += 1;
+        if (restoreCalls === failCallIndex) throw new Error('HTTP 500: {"error":"restore boom"}');
+        return originalRestore(snapshot);
+      };
 
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() =>
-      expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('撤销失败：restore boom'))).toBe(true),
-    );
-    await waitFor(() => expect(useAppStore.getState().tasks).toHaveLength(9));
-    expect(useAppStore.getState().tasks.filter((task) => task.title === firstTitle)).toHaveLength(1);
-    expect(useAppStore.getState().tasks.some((task) => task.title === secondTitle)).toBe(false);
+      fireEvent.click(container.querySelector('.qq-undo-bar__btn') as HTMLButtonElement);
+      await waitFor(() =>
+        expect(useAppStore.getState().toasts.some((toast) => toast.text.includes('撤销失败：restore boom'))).toBe(true),
+      );
+      await waitFor(() => expect(useAppStore.getState().tasks).toHaveLength(9));
+      expect(useAppStore.getState().tasks.filter((task) => task.title === firstTitle)).toHaveLength(1);
+      expect(useAppStore.getState().tasks.some((task) => task.title === secondTitle)).toBe(false);
 
-    const remaining = useAppStore.getState().undoEntry;
-    expect(remaining?.kind).toBe('restore');
-    if (remaining?.kind !== 'restore') throw new Error('expected shrunk restore entry');
-    expect(remaining.snapshots).toHaveLength(1);
-    expect(remaining.snapshots[0]?.title).toBe(secondTitle);
-    expect(container.querySelector('.qq-undo-bar')).toBeTruthy();
+      const remaining = useAppStore.getState().undoEntry;
+      expect(remaining?.kind).toBe('restore');
+      if (remaining?.kind !== 'restore') throw new Error('expected shrunk restore entry');
+      expect(remaining.snapshots).toHaveLength(1);
+      expect(remaining.snapshots[0]?.title).toBe(secondTitle);
+      expect(container.querySelector('.qq-undo-bar')).toBeTruthy();
 
-    // Retry restores only the remaining snapshot; the first one is not duplicated.
-    failCallIndex = -1;
-    const callsBeforeRetry = restoreCalls;
-    fireEvent.click(screen.getByRole('button', { name: '撤销 (⌘Z)' }));
-    await waitFor(() => expect(useAppStore.getState().undoEntry).toBeNull());
-    expect(restoreCalls).toBe(callsBeforeRetry + 1);
-    expect(useAppStore.getState().tasks).toHaveLength(10);
-    expect(useAppStore.getState().tasks.filter((task) => task.title === firstTitle)).toHaveLength(1);
-    expect(useAppStore.getState().tasks.filter((task) => task.title === secondTitle)).toHaveLength(1);
+      // Retry restores only the remaining snapshot; the first one is not duplicated.
+      failCallIndex = -1;
+      const callsBeforeRetry = restoreCalls;
+      vi.setSystemTime(frozenNow + 2_000);
+      fireEvent.click(container.querySelector('.qq-undo-bar__btn') as HTMLButtonElement);
+      await waitFor(() => expect(useAppStore.getState().undoEntry).toBeNull());
+      expect(restoreCalls).toBe(callsBeforeRetry + 1);
+      expect(useAppStore.getState().tasks).toHaveLength(10);
+      expect(useAppStore.getState().tasks.filter((task) => task.title === firstTitle)).toHaveLength(1);
+      expect(useAppStore.getState().tasks.filter((task) => task.title === secondTitle)).toHaveLength(1);
+    } finally {
+      useAppStore.getState().clearUndo();
+      vi.unstubAllGlobals();
+      vi.useRealTimers();
+    }
   });
 
   it('shrinks bulk-status undoEntry to remaining done items when todo succeeds and done fails', async () => {

@@ -49,7 +49,7 @@ beforeEach(() => {
 });
 
 describe('v2.0 final-5 review: config evidence from delivered fields and PUT failure recovery', () => {
-  it('accepts a valid enabled PUT after same-account partial SSE and keeps delayed GET keywords', async () => {
+  it('accepts a valid enabled PUT after same-account partial SSE and discards a crossing GET', async () => {
     const client = await bootstrapStore();
     const oldConfig = useAppStore.getState().config!;
     const account = (oldConfig.wechatAccount ?? '').trim();
@@ -95,9 +95,9 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
     expect(useAppStore.getState().toasts.some((toast) => toast.text === '配置已保存')).toBe(true);
 
     const delayedGet: CoreConfig = {
-      ...savedConfig,
-      noiseKeywords: ['新词一', '新词二'],
-      model: '延迟GET模型',
+      ...oldConfig,
+      noiseKeywords: [],
+      model: '跨越PUT的旧GET模型',
     };
     await act(async () => {
       delayedGetGate.resolve(delayedGet);
@@ -105,11 +105,24 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
       await Promise.resolve();
       await Promise.resolve();
     });
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(['旧关键词']);
+    expect(useAppStore.getState().config?.model).toBe(savedConfig.model);
+
+    // A fresh GET started after the successful PUT captures the new epoch and applies.
+    const freshGet: CoreConfig = {
+      ...savedConfig,
+      noiseKeywords: ['新词一', '新词二'],
+      model: '新GET模型',
+    };
+    vi.spyOn(client, 'getConfig').mockResolvedValueOnce(freshGet);
+    await act(async () => {
+      await useAppStore.getState().refreshConfig();
+    });
     expect(useAppStore.getState().config?.noiseKeywords).toEqual(['新词一', '新词二']);
-    expect(useAppStore.getState().config?.model).toBe('延迟GET模型');
+    expect(useAppStore.getState().config?.model).toBe('新GET模型');
   });
 
-  it('restores an earlier refreshConfig read skipped while a failed PUT was pending', async () => {
+  it('applies an in-flight refreshConfig read while a failed PUT is pending', async () => {
     const client = await bootstrapStore();
     const oldConfig = useAppStore.getState().config!;
     const targetEnabled = !oldConfig.enabled;
@@ -136,7 +149,7 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(['失败PUT前已发出的新词']);
 
     let saved: CoreConfig | null | undefined;
     await act(async () => {
@@ -152,7 +165,7 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
     expect(useAppStore.getState().savingConfig).toBe(false);
   });
 
-  it('restores an earlier refreshAll config read after a failed PUT', async () => {
+  it('applies an in-flight refreshAll read while a failed PUT is pending', async () => {
     const client = await bootstrapStore();
     const oldConfig = useAppStore.getState().config!;
     const targetEnabled = !oldConfig.enabled;
@@ -182,7 +195,7 @@ describe('v2.0 final-5 review: config evidence from delivered fields and PUT fai
       await Promise.resolve();
       await Promise.resolve();
     });
-    expect(useAppStore.getState().config?.noiseKeywords).toEqual(oldConfig.noiseKeywords);
+    expect(useAppStore.getState().config?.noiseKeywords).toEqual(['refreshAll新词']);
 
     let saved: CoreConfig | null | undefined;
     await act(async () => {
