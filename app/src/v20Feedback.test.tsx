@@ -501,15 +501,16 @@ describe('v2.0 feedback management modal', () => {
     fireEvent.change(filter, { target: { value: '' } });
     await waitFor(() => expect(within(manager).getAllByRole('listitem').filter((li) => li.classList.contains('qq-feedback-row'))).toHaveLength(3));
 
-    // View detail then back.
-    const rowA = manager.querySelector('[data-feedback-id]') as HTMLElement;
+    // View detail then back, locating the row by feedback ID rather than relying
+    // on cross-second mock timestamp ordering.
+    const feedbackA = useAppStore.getState().feedbackItems.find((item) => item.reason === '原因甲')!;
+    const rowA = manager.querySelector(`[data-feedback-id="${feedbackA.id}"]`) as HTMLElement;
     fireEvent.click(within(rowA).getByRole('button', { name: '查看' }));
     await waitFor(() => expect(manager.textContent).toContain('原因甲'));
     fireEvent.click(within(manager).getByRole('button', { name: /返回/ }));
     await waitFor(() => expect(manager.querySelectorAll('.qq-feedback-row')).toHaveLength(3));
 
     // Edit preserves draft when an external change arrives, then saves after conflict resolution.
-    const feedbackA = useAppStore.getState().feedbackItems.find((item) => item.reason === '原因甲')!;
     const rowA2 = manager.querySelector(`[data-feedback-id="${feedbackA.id}"]`) as HTMLElement;
     fireEvent.click(within(rowA2).getByRole('button', { name: '编辑' }));
     const editArea = await within(manager).findByLabelText('原因') as HTMLTextAreaElement;

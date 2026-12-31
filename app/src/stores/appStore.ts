@@ -552,17 +552,29 @@ let configAuthorityVersion = 0;
 let latestCompleteConfig: CoreConfig | null = null;
 /** Monotonic request initiation sequence across config GET/PUT operations. */
 let configRequestSeq = 0;
+/** Sequence of the latest successfully applied PUT /v1/config. */
 let latestConfigSaveRequestSeq = 0;
 let configSaveSeq = 0;
+type SkippedConfigRead = {
+  pGen: number;
+  generation: number;
+  aGen: number;
+  readSeq: number;
+  token: number;
+  value: CoreConfig;
+  expectedAccount?: string;
+};
 let pendingConfigSave: {
   pGen: number;
   expectedAccount: string;
   update: ConfigUpdate;
+  requestSeq: number;
   selfAccountGen: number | null;
   startAuthorityVersion: number;
   selfAuthorityVersion: number | null;
-  selfSnapshot: CoreConfig | null;
-  selfRawEvent: Record<string, unknown> | null;
+  observedSnapshot: CoreConfig | null;
+  observedRawEvent: Record<string, unknown> | null;
+  skippedConfigRead: SkippedConfigRead | null;
 } | null = null;
 let tasksReloadAccountGen = -1;
 let visibilityListenerBound = false;
@@ -915,8 +927,41 @@ function nextConfigRequestSeq(): number {
   return configRequestSeq;
 }
 
+function isPendingStaleConfigRead(readSeq: number): boolean {
+  return pendingConfigSave !== null && readSeq < pendingConfigSave.requestSeq;
+}
+
 function isStaleConfigRead(readSeq: number): boolean {
-  return readSeq < latestConfigSaveRequestSeq;
+  return readSeq < latestConfigSaveRequestSeq || isPendingStaleConfigRead(readSeq);
+}
+
+function bufferSkippedConfigRead(entry: SkippedConfigRead): void {
+  const pending = pendingConfigSave;
+  if (!pending || pending.pGen !== entry.pGen) return;
+  if (entry.readSeq < latestConfigSaveRequestSeq || entry.readSeq >= pending.requestSeq) return;
+  if (pending.skippedConfigRead && pending.skippedConfigRead.readSeq > entry.readSeq) return;
+  pending.skippedConfigRead = entry;
+}
+
+/** Merge only the raw fields actually delivered by a partial config event. */
+function mergeRawConfigEventFields(
+  base: Record<string, unknown> | null,
+  incoming: Record<string, unknown>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = base ? { ...base } : {};
+  const knownKeys = new Set<string>();
+  for (const field of CONFIG_SNAPSHOT_RAW_KEYS) {
+    for (const key of field.raw) knownKeys.add(key);
+    if (!field.raw.some((key) => key in incoming)) continue;
+    for (const key of field.raw) delete merged[key];
+    for (const key of field.raw) {
+      if (key in incoming) merged[key] = incoming[key];
+    }
+  }
+  for (const [key, value] of Object.entries(incoming)) {
+    if (!knownKeys.has(key)) merged[key] = value;
+  }
+  return merged;
 }
 
 function normalizeComparableList(value: unknown): string[] | null {
@@ -1051,10 +1096,22 @@ function recordConfigAuthorityRefresh(options: {
       : options.raw
         ? configPayloadAgreesWithUpdate(options.raw, pending.update)
         : false;
+  // Record only fields actually delivered by the server. The latest full
+  // snapshot (or accumulated partial fields) constrains any later PUT response
+  // even when a partial SSE temporarily makes the latest authority self-ack.
+  if (options.value !== undefined && options.value !== null) {
+    pending.observedSnapshot = options.value;
+    pending.observedRawEvent = null;
+  } else if (options.raw) {
+    if (pending.observedSnapshot !== null) {
+      const mergedEvidence = mergeConfigEventPayload(options.raw, pending.observedSnapshot).config;
+      if (mergedEvidence) pending.observedSnapshot = mergedEvidence;
+    } else {
+      pending.observedRawEvent = mergeRawConfigEventFields(pending.observedRawEvent, options.raw);
+    }
+  }
   if (agrees) {
     pending.selfAuthorityVersion = version;
-    pending.selfSnapshot = options.value ?? null;
-    pending.selfRawEvent = options.value ? null : (options.raw ?? null);
   }
   return version;
 }
@@ -1102,6 +1159,26 @@ export const useAppStore = create<AppStore>()((set, get) => {
         set({ connected: false, connectionError: parsed.message });
       }
       return false;
+    }
+  }
+
+  function applyConfigRefreshValue(
+    pGen: number,
+    value: CoreConfig,
+    expectedAccount?: string,
+  ): void {
+    const valueAccount = (value.wechatAccount ?? '').trim();
+    // A config.changed event with an authoritative account is newer than
+    // any GET that still carries the old account; never resurrect it.
+    if (expectedAccount !== undefined && valueAccount !== expectedAccount) {
+      return;
+    }
+    latestCompleteConfig = value;
+    recordConfigAuthorityRefresh({ pGen, account: valueAccount, value });
+    set({ config: value, feedbackAccountCleared: valueAccount === '' });
+    const accountChanged = syncFeedbackAccount();
+    if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
+      void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
     }
   }
 
@@ -1600,10 +1677,23 @@ export const useAppStore = create<AppStore>()((set, get) => {
       if (
         configR.status === 'fulfilled' &&
         isLatestResourceVersion('config', tokens.config) &&
-        sameAccount &&
-        !isStaleConfigRead(configReadSeq)
+        sameAccount
       ) {
-        patch.config = configR.value;
+        if (!isStaleConfigRead(configReadSeq)) {
+          patch.config = configR.value;
+        } else if (
+          isPendingStaleConfigRead(configReadSeq) &&
+          configReadSeq >= latestConfigSaveRequestSeq
+        ) {
+          bufferSkippedConfigRead({
+            pGen,
+            generation,
+            aGen,
+            readSeq: configReadSeq,
+            token: tokens.config,
+            value: configR.value,
+          });
+        }
       }
       if (tasksR.status === 'fulfilled' && isLatestResourceVersion('tasks', tokens.tasks) && sameAccount) {
         patch.tasks = tasksR.value.tasks;
@@ -1712,27 +1802,35 @@ export const useAppStore = create<AppStore>()((set, get) => {
       await safeRefresh(
         () => getActiveProvider().client.getConfig(),
         (value) => {
-          if (
-            !isCurrentProviderGeneration(pGen) ||
-            !isLatestResourceVersion('config', token) ||
-            aGen !== feedbackAccountGen ||
-            isStaleConfigRead(configReadSeq)
-          ) {
+          if (!isCurrentProviderGeneration(pGen) || aGen !== feedbackAccountGen) {
             return;
           }
-          const valueAccount = (value.wechatAccount ?? '').trim();
-          // A config.changed event with an authoritative account is newer than
-          // any GET that still carries the old account; never resurrect it.
-          if (expectedAccount !== undefined && valueAccount !== expectedAccount) {
+          if (isStaleConfigRead(configReadSeq)) {
+            const valueAccount = (value.wechatAccount ?? '').trim();
+            if (
+              expectedAccount === undefined ||
+              valueAccount === expectedAccount
+            ) {
+              if (
+                isPendingStaleConfigRead(configReadSeq) &&
+                configReadSeq >= latestConfigSaveRequestSeq &&
+                isLatestResourceVersion('config', token)
+              ) {
+                bufferSkippedConfigRead({
+                  pGen,
+                  generation,
+                  aGen,
+                  readSeq: configReadSeq,
+                  token,
+                  value,
+                  expectedAccount,
+                });
+              }
+            }
             return;
           }
-          latestCompleteConfig = value;
-          recordConfigAuthorityRefresh({ pGen, account: valueAccount, value });
-          set({ config: value, feedbackAccountCleared: valueAccount === '' });
-          const accountChanged = syncFeedbackAccount();
-          if (accountChanged && currentFeedbackAccount() && supportsFeedbackForState(get())) {
-            void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
-          }
+          if (!isLatestResourceVersion('config', token)) return;
+          applyConfigRefreshValue(pGen, value, expectedAccount);
         },
         generation,
       );
@@ -1864,6 +1962,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
           const baseConfig = latestCompleteConfig ?? get().config;
           const mergedEvent = hasConfigPayload ? mergeConfigEventPayload(raw, baseConfig) : null;
           const mergedConfig = mergedEvent?.config ?? null;
+          // Merged UI snapshots must not masquerade as delivered server evidence:
+          // only fields actually present in the payload can acknowledge a PUT.
+          const fullEvidenceConfig = fullConfigPayload ? normalizeConfig(raw) : null;
           const configAccountAuthoritative =
             hasAccountField ||
             fullConfigPayload ||
@@ -1885,15 +1986,14 @@ export const useAppStore = create<AppStore>()((set, get) => {
                 activePending !== null &&
                 eventAccount === activePending.expectedAccount &&
                 configPayloadAgreesWithUpdate(
-                  (mergedConfig ?? raw) as unknown as Record<string, unknown>,
+                  (fullEvidenceConfig ?? raw) as unknown as Record<string, unknown>,
                   activePending.update,
                 );
               bumpResourceVersion('config');
-              const authorityVersion = recordConfigAuthorityRefresh({
+              recordConfigAuthorityRefresh({
                 pGen: providerGen,
                 account: eventAccount,
-                value: mergedConfig,
-                raw: mergedConfig ? null : raw,
+                ...(fullEvidenceConfig ? { value: fullEvidenceConfig } : { raw }),
               });
               if (mergedConfig) {
                 latestCompleteConfig = mergedConfig;
@@ -1920,14 +2020,6 @@ export const useAppStore = create<AppStore>()((set, get) => {
               const accountChanged = syncFeedbackAccount(eventAccount);
               if (selfConfigEvent && activePending) {
                 activePending.selfAccountGen = feedbackAccountGen;
-                activePending.selfAuthorityVersion = authorityVersion;
-                if (mergedConfig) {
-                  activePending.selfSnapshot = mergedConfig;
-                  activePending.selfRawEvent = null;
-                } else {
-                  activePending.selfSnapshot = null;
-                  activePending.selfRawEvent = raw;
-                }
               }
               if (accountChanged && eventAccount && supportsFeedbackForState(get())) {
                 void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
@@ -3293,7 +3385,7 @@ export const useAppStore = create<AppStore>()((set, get) => {
     async saveConfig(update): Promise<CoreConfig | null> {
       const pGen = providerGen;
       const aGen = feedbackAccountGen;
-      latestConfigSaveRequestSeq = nextConfigRequestSeq();
+      const requestSeq = nextConfigRequestSeq();
       const expectedAccount =
         update.wechat_account !== undefined
           ? update.wechat_account.trim()
@@ -3303,11 +3395,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
         pGen,
         expectedAccount,
         update,
+        requestSeq,
         selfAccountGen: null,
         startAuthorityVersion: configAuthorityVersion,
         selfAuthorityVersion: null,
-        selfSnapshot: null,
-        selfRawEvent: null,
+        observedSnapshot: null,
+        observedRawEvent: null,
+        skippedConfigRead: null,
       };
       set({ savingConfig: true });
       try {
@@ -3344,11 +3438,11 @@ export const useAppStore = create<AppStore>()((set, get) => {
           pending.selfAuthorityVersion === configAuthorityVersion
         ) {
           let agreesLatest = true;
-          if (pending.selfSnapshot !== null) {
-            agreesLatest = configSnapshotsAgree(saved, pending.selfSnapshot);
+          if (pending.observedSnapshot !== null) {
+            agreesLatest = configSnapshotsAgree(saved, pending.observedSnapshot);
           }
-          if (agreesLatest && pending.selfRawEvent !== null) {
-            agreesLatest = configPayloadAgreesWithConfig(pending.selfRawEvent, saved);
+          if (agreesLatest && pending.observedRawEvent !== null) {
+            agreesLatest = configPayloadAgreesWithConfig(pending.observedRawEvent, saved);
           }
           authoritySafe = agreesLatest;
         }
@@ -3365,9 +3459,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
           return null;
         }
         pendingConfigSave = null;
+        latestConfigSaveRequestSeq = requestSeq;
         configAuthorityVersion += 1;
         latestCompleteConfig = saved;
-        bumpResourceVersion('config');
         set({
           config: saved,
           savingConfig: false,
@@ -3382,10 +3476,23 @@ export const useAppStore = create<AppStore>()((set, get) => {
       } catch (error) {
         if (!isCurrentProviderGeneration(pGen)) return null;
         if (configSaveSeq === saveSeq) {
+          const failedPending = pendingConfigSave;
           pendingConfigSave = null;
           const parsed = parseCoreError(error);
           set({ savingConfig: false });
           get().pushToast('error', `保存配置失败：${parsed.message}`);
+          const skipped = failedPending?.skippedConfigRead ?? null;
+          if (
+            skipped &&
+            skipped.pGen === pGen &&
+            isCurrentProviderGeneration(skipped.pGen) &&
+            isCurrentBootstrapGeneration(skipped.generation) &&
+            skipped.aGen === feedbackAccountGen &&
+            isLatestResourceVersion('config', skipped.token) &&
+            !isStaleConfigRead(skipped.readSeq)
+          ) {
+            applyConfigRefreshValue(skipped.pGen, skipped.value, skipped.expectedAccount);
+          }
         }
         return null;
       }
