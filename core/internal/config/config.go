@@ -18,6 +18,33 @@ import (
 // ErrInvalidConfig marks validation failures in configuration.
 var ErrInvalidConfig = errors.New("config: invalid settings")
 
+// ErrDismissConfigOpsBusy indicates all 64 config-journal slots are occupied
+// by unfinished (<24h) operations without SQLite receipts; no entry may be
+// evicted to make room.
+var ErrDismissConfigOpsBusy = errors.New("config: dismiss config journal is full")
+
+// ErrDismissConfigOpConflict indicates a request_id was reused with a
+// different account or request fingerprint.
+var ErrDismissConfigOpConflict = errors.New("config: dismiss config request conflict")
+
+// AppliedDismissConfigOp is the internal config.json journal entry that makes
+// mute/keyword side effects idempotent across partial dismiss failures.
+type AppliedDismissConfigOp struct {
+	RequestID          string `json:"request_id"`
+	SourceAccount      string `json:"source_account"`
+	RequestFingerprint string `json:"request_fingerprint"`
+	MutedChat          string `json:"muted_chat"`
+	AddedKeyword       string `json:"added_keyword"`
+	AppliedAt          int64  `json:"applied_at"`
+}
+
+const (
+	// MaxAppliedDismissConfigOps bounds the internal config journal.
+	MaxAppliedDismissConfigOps = 64
+	// AppliedDismissConfigOpTTLSeconds is the 24h unfinished-op protection window.
+	AppliedDismissConfigOpTTLSeconds = int64(24 * 3600)
+)
+
 const (
 	AppDirName      = "wx-todo-studio"
 	DefaultTheme    = "qq-2007"
@@ -79,6 +106,10 @@ type Config struct {
 	RemindersListName        string   `json:"reminders_list_name"`
 	WeChatAccount            string   `json:"wechat_account,omitempty"`
 	WeChatRoot               string   `json:"wechat_root,omitempty"`
+	// AppliedDismissConfigOps is an internal crash-recovery journal for
+	// dismiss-with-feedback config side effects. It is persisted in config.json
+	// but never exposed through the config API view.
+	AppliedDismissConfigOps []AppliedDismissConfigOp `json:"applied_dismiss_config_ops,omitempty"`
 }
 
 // Default returns the built-in defaults.
@@ -467,6 +498,70 @@ func NewManager(path string) (*Manager, error) {
 	return &Manager{path: path, cfg: cfg}, nil
 }
 
+// FindAppliedDismissConfigOp returns the live (<24h) journal entry for
+// requestID. Expired entries are treated as absent.
+func (c Config) FindAppliedDismissConfigOp(requestID string, nowUnix int64) (AppliedDismissConfigOp, bool) {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return AppliedDismissConfigOp{}, false
+	}
+	for _, op := range c.AppliedDismissConfigOps {
+		if strings.TrimSpace(op.RequestID) != requestID {
+			continue
+		}
+		if op.AppliedAt <= 0 || nowUnix-op.AppliedAt >= AppliedDismissConfigOpTTLSeconds {
+			continue
+		}
+		return op, true
+	}
+	return AppliedDismissConfigOp{}, false
+}
+
+// RecordAppliedDismissConfigOp prunes expired or receipt-completed entries and
+// appends op in a single config update. It never evicts an uncompleted entry
+// younger than 24h: if all 64 slots remain protected it returns
+// ErrDismissConfigOpsBusy.
+func (c *Config) RecordAppliedDismissConfigOp(op AppliedDismissConfigOp, nowUnix int64, completed map[string]struct{}) error {
+	op.RequestID = strings.TrimSpace(op.RequestID)
+	op.SourceAccount = strings.TrimSpace(op.SourceAccount)
+	op.RequestFingerprint = strings.TrimSpace(op.RequestFingerprint)
+	if op.RequestID == "" {
+		return fmt.Errorf("%w: dismiss config op requires request_id", ErrInvalidConfig)
+	}
+	if op.AppliedAt <= 0 {
+		op.AppliedAt = nowUnix
+	}
+	kept := make([]AppliedDismissConfigOp, 0, len(c.AppliedDismissConfigOps)+1)
+	for _, existing := range c.AppliedDismissConfigOps {
+		id := strings.TrimSpace(existing.RequestID)
+		if id == "" {
+			continue
+		}
+		live := existing.AppliedAt > 0 && nowUnix-existing.AppliedAt < AppliedDismissConfigOpTTLSeconds
+		_, hasReceipt := completed[id]
+		if !live || hasReceipt {
+			continue
+		}
+		if id == op.RequestID {
+			if existing.SourceAccount != op.SourceAccount || existing.RequestFingerprint != op.RequestFingerprint {
+				return ErrDismissConfigOpConflict
+			}
+			// Already recorded: keep the original entry unchanged.
+			kept = append(kept, existing)
+			c.AppliedDismissConfigOps = kept
+			return nil
+		}
+		kept = append(kept, existing)
+	}
+	if len(kept) >= MaxAppliedDismissConfigOps {
+		c.AppliedDismissConfigOps = kept
+		return ErrDismissConfigOpsBusy
+	}
+	kept = append(kept, op)
+	c.AppliedDismissConfigOps = kept
+	return nil
+}
+
 // Current returns a deep copy of the current configuration.
 func (m *Manager) Current() Config {
 	m.mu.RLock()
@@ -522,6 +617,11 @@ func cloneConfig(c Config) Config {
 		out.MentionOnlySessions = append([]string(nil), c.MentionOnlySessions...)
 	} else {
 		out.MentionOnlySessions = []string{}
+	}
+	if c.AppliedDismissConfigOps != nil {
+		out.AppliedDismissConfigOps = append([]AppliedDismissConfigOp(nil), c.AppliedDismissConfigOps...)
+	} else {
+		out.AppliedDismissConfigOps = nil
 	}
 	return out
 }

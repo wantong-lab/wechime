@@ -81,6 +81,9 @@ func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
 		pipeline.EnrichTask(&tasks[i], now)
 	}
 	s.decorateTasksDisplayNames(tasks)
+	for i := range tasks {
+		attachTaskRevision(&tasks[i])
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":         true,
 		"tasks":      tasks,
@@ -151,8 +154,9 @@ func (s *Server) handleCreateTask(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	pipeline.EnrichTask(&created, now)
+	rev := attachTaskRevision(&created)
 	s.hub.Publish("task.changed", map[string]any{"action": "created", "task": created})
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "task": created})
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "task": created, "task_revision": rev})
 }
 
 type updateTaskRequest struct {
@@ -243,8 +247,9 @@ func (s *Server) handleUpdateTask(w http.ResponseWriter, r *http.Request) {
 	}
 	pipeline.EnrichTask(&updated, now)
 	s.decorateSingleTaskDisplayName(&updated)
+	rev := attachTaskRevision(&updated)
 	s.hub.Publish("task.changed", map[string]any{"action": "updated", "task": updated})
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": updated})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "task": updated, "task_revision": rev})
 }
 
 func (s *Server) handleDeleteTask(w http.ResponseWriter, r *http.Request) {
@@ -361,6 +366,9 @@ func (s *Server) handleDismissTask(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
 	}
+	// Legacy /dismiss shares the per-task_id mutex with dismiss-with-feedback.
+	unlockTask := s.taskLocks.lock(id)
+	defer unlockTask()
 	task, err := s.opts.Store.GetTask(r.Context(), id)
 	if err != nil {
 		mapTaskError(w, err)
@@ -451,6 +459,7 @@ func (s *Server) handleDismissTask(w http.ResponseWriter, r *http.Request) {
 }
 
 type restoreTaskRequest struct {
+	RequestID        string `json:"request_id"`
 	ID               string `json:"id"`
 	Title            string `json:"title"`
 	Detail           string `json:"detail"`
@@ -469,9 +478,48 @@ type restoreTaskRequest struct {
 	SourceMsgSeq     int64  `json:"source_msg_seq"`
 	SourceSeq        int64  `json:"source_seq"`
 	SourceTime       int64  `json:"source_time"`
+	OriginSourceSeq  int64  `json:"origin_source_seq"`
+	OriginSourceTime int64  `json:"origin_source_time"`
 	CreatedAt        int64  `json:"created_at"`
 	CompletedAt      int64  `json:"completed_at"`
 	DeadlineDate     string `json:"deadline_date"`
+}
+
+type restoreIdempotencyEntry struct {
+	TaskID    string
+	ExpiresAt int64
+}
+
+const restoreRequestTTLSeconds = int64(10 * 60)
+
+func (s *Server) lookupRestoreRequest(requestID string, nowUnix int64) (string, bool) {
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+	if s.restoreRequests == nil {
+		return "", false
+	}
+	for id, entry := range s.restoreRequests {
+		if entry.ExpiresAt <= nowUnix {
+			delete(s.restoreRequests, id)
+		}
+	}
+	entry, ok := s.restoreRequests[requestID]
+	if !ok {
+		return "", false
+	}
+	return entry.TaskID, true
+}
+
+func (s *Server) rememberRestoreRequest(requestID, taskID string, expiresAt int64) {
+	if requestID == "" || taskID == "" {
+		return
+	}
+	s.restoreMu.Lock()
+	defer s.restoreMu.Unlock()
+	if s.restoreRequests == nil {
+		s.restoreRequests = map[string]restoreIdempotencyEntry{}
+	}
+	s.restoreRequests[requestID] = restoreIdempotencyEntry{TaskID: taskID, ExpiresAt: expiresAt}
 }
 
 func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
@@ -479,6 +527,30 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 	if err := decodeJSONBody(w, r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON body")
 		return
+	}
+	requestID := strings.TrimSpace(req.RequestID)
+	if len(requestID) > 256 {
+		writeError(w, http.StatusBadRequest, "request_id is too long")
+		return
+	}
+	now := s.opts.Now()
+	if requestID != "" {
+		unlock := s.restoreRequestLock.lock(requestID)
+		defer unlock()
+		if taskID, ok := s.lookupRestoreRequest(requestID, now.Unix()); ok {
+			if existing, gerr := s.opts.Store.GetTask(r.Context(), taskID); gerr == nil {
+				pipeline.EnrichTask(existing, now)
+				s.decorateSingleTaskDisplayName(existing)
+				rev := attachTaskRevision(existing)
+				writeJSON(w, http.StatusCreated, map[string]any{
+					"ok": true, "task": existing, "task_revision": rev, "idempotent": true,
+				})
+				return
+			} else if !errors.Is(gerr, store.ErrNotFound) {
+				mapTaskError(w, gerr)
+				return
+			}
+		}
 	}
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
@@ -500,9 +572,12 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 	if seq == 0 {
 		seq = req.SourceSeq
 	}
-	now := s.opts.Now()
 	if req.CreatedAt < 0 || req.CompletedAt < 0 {
 		writeError(w, http.StatusBadRequest, "created_at/completed_at must not be negative")
+		return
+	}
+	if req.OriginSourceSeq < 0 || req.OriginSourceTime < 0 {
+		writeError(w, http.StatusBadRequest, "origin_source_seq/origin_source_time must not be negative")
 		return
 	}
 	createdAt := now.Unix()
@@ -521,6 +596,8 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		SourceTalkerName: chatName,
 		SourceSeq:        seq,
 		SourceTime:       req.SourceTime,
+		OriginSourceSeq:  req.OriginSourceSeq,
+		OriginSourceTime: req.OriginSourceTime,
 		Deadline:         deadline,
 		CreatedAt:        createdAt,
 		UpdatedAt:        now.Unix(),
@@ -577,12 +654,16 @@ func (s *Server) handleRestoreTask(w http.ResponseWriter, r *http.Request) {
 		mapTaskError(w, err)
 		return
 	}
+	if requestID != "" {
+		s.rememberRestoreRequest(requestID, created.ID, now.Unix()+restoreRequestTTLSeconds)
+	}
 	pipeline.EnrichTask(&created, now)
 	s.decorateSingleTaskDisplayName(&created)
+	rev := attachTaskRevision(&created)
 	s.hub.Publish("task.changed", map[string]any{
 		"action":   "created",
 		"restored": true,
 		"task":     created,
 	})
-	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "task": created})
+	writeJSON(w, http.StatusCreated, map[string]any{"ok": true, "task": created, "task_revision": rev})
 }

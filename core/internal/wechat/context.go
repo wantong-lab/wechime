@@ -2,14 +2,452 @@ package wechat
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"wx-todo-studio/core/internal/redact"
 )
 
 const maxContextWindow = 20
+
+// Strict dismiss-context reader bounds and status values.
+const (
+	StrictContextTimeout        = 800 * time.Millisecond
+	StrictAnchorMaxRunes        = 120
+	StrictNeighborMaxRunes      = 80
+	StrictTotalBodyMaxRunes     = 300
+	StrictNeighborWindowSeconds = int64(600)
+
+	StrictContextCaptured         = "captured"
+	StrictContextUnavailable      = "unavailable"
+	StrictContextAnchorMissing    = "anchor_missing"
+	StrictContextLegacyUnverified = "legacy_unverified"
+	StrictContextUnsupported      = "unsupported"
+)
+
+// ErrAccountRequired indicates a strict context read without a canonical
+// non-empty source account (strict readers never auto-fallback to primary).
+var ErrAccountRequired = errors.New("wechat: source_account is required")
+
+// DismissContextMessage is one anonymized, scrubbed snippet stored with a
+// dismiss feedback example. Sender/SenderName carry the per-example anonymous
+// role ("self", "other_1", "other_2", ...).
+type DismissContextMessage struct {
+	Role       string `json:"role"`
+	Sender     string `json:"sender"`
+	SenderName string `json:"sender_name"`
+	IsSelf     bool   `json:"is_self"`
+	IsAnchor   bool   `json:"is_anchor"`
+	Content    string `json:"content"`
+	Seq        int64  `json:"seq"`
+	Time       int64  `json:"time"`
+	TimeISO    string `json:"time_iso,omitempty"`
+	MsgType    int    `json:"msg_type"`
+	AppMsgType int    `json:"app_msg_type,omitempty"`
+}
+
+// StrictContextResult is the outcome of one strict dismiss-context read.
+type StrictContextResult struct {
+	ContextStatus string                  `json:"context_status"`
+	ContextDigest string                  `json:"context_digest"`
+	Messages      []DismissContextMessage `json:"messages"`
+}
+
+// CanonicalContextJSON renders the deterministic compact JSON array used for
+// context_digest and stored context_json without HTML escaping.
+func CanonicalContextJSON(messages []DismissContextMessage) string {
+	if len(messages) == 0 {
+		return "[]"
+	}
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(messages); err != nil {
+		return "[]"
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// ContextDigest returns sha256(canonical_context_json) as lowercase hex.
+func ContextDigest(messages []DismissContextMessage) string {
+	sum := sha256.Sum256([]byte(CanonicalContextJSON(messages)))
+	return hex.EncodeToString(sum[:])
+}
+
+func strictUnavailableResult() *StrictContextResult {
+	return &StrictContextResult{
+		ContextStatus: StrictContextUnavailable,
+		ContextDigest: ContextDigest(nil),
+		Messages:      []DismissContextMessage{},
+	}
+}
+
+func strictAnchorMissingResult() *StrictContextResult {
+	return &StrictContextResult{
+		ContextStatus: StrictContextAnchorMissing,
+		ContextDigest: ContextDigest(nil),
+		Messages:      []DismissContextMessage{},
+	}
+}
+
+func strictTruncateRunes(s string, max int) string {
+	if max <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= max {
+		return s
+	}
+	return string(r[:max])
+}
+
+// strictAllowedAuthoredBody extracts only allowed self-authored text: plain
+// text (Type 1) or a quote reply (Type 49 subtype 57) author body, scrubbed
+// before any truncation.
+func strictAllowedAuthoredBody(m Message) (string, bool) {
+	var raw string
+	switch m.Type {
+	case 1:
+		raw = m.Content
+	case 49:
+		if m.AppMsgType != 57 {
+			return "", false
+		}
+		raw = QuoteReplyBody(m.Content, m.Quote)
+	default:
+		return "", false
+	}
+	if strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	cleaned := redact.ScrubChatText(raw)
+	if cleaned == "" {
+		return "", false
+	}
+	return cleaned, true
+}
+
+// GetStrictContext reads the exact anchor and a bounded ±10 minute window
+// using strict dismiss-context rules. Any missing/unreadable shard, query
+// error or timeout degrades the whole read to "unavailable". It never reads
+// image/media content or mutates WeChat databases.
+func (r *Reader) GetStrictContext(ctx context.Context, talkerID string, sourceSeq, sourceTime int64) (*StrictContextResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	talkerID = strings.TrimSpace(talkerID)
+	if talkerID == "" {
+		return strictUnavailableResult(), ErrInvalidTalker
+	}
+	// A shallow no-contact reader avoids contact.db I/O while still sharing
+	// the read-only shard cache and decoding only message payloads.
+	rc := &Reader{
+		Root:        r.Root,
+		SelfWxid:    r.SelfWxid,
+		shardCache:  r.shardCache,
+		cacheLoaded: true,
+	}
+	msgDBs := rc.messageDBs()
+	if len(msgDBs) == 0 {
+		return strictUnavailableResult(), nil
+	}
+	table := "Msg_" + md5Hex(talkerID)
+	isChatroom := strings.HasSuffix(talkerID, "@chatroom")
+	type strictShard struct {
+		lease *shardLease
+		sh    *cachedShard
+		rel   string
+		tm    shardTableMeta
+	}
+	var borrowed []*shardLease
+	defer func() {
+		for _, l := range borrowed {
+			l.release()
+		}
+	}()
+	shards := make([]strictShard, 0, len(msgDBs))
+	for _, mdb := range msgDBs {
+		lease, err := rc.borrowShard(ctx, mdb.path)
+		if err != nil {
+			return strictUnavailableResult(), nil
+		}
+		borrowed = append(borrowed, lease)
+		if ctx.Err() != nil {
+			return strictUnavailableResult(), nil
+		}
+		if !lease.shard.msgTables[table] {
+			continue
+		}
+		tm := lease.shard.tableMetaFor(ctx, table)
+		if ctx.Err() != nil {
+			return strictUnavailableResult(), nil
+		}
+		shards = append(shards, strictShard{lease: lease, sh: lease.shard, rel: mdb.rel, tm: tm})
+	}
+	if len(shards) == 0 {
+		return strictAnchorMissingResult(), nil
+	}
+	// Step 1: uniqueness across ALL shards without any message-type filter.
+	if sourceSeq <= 0 && sourceTime <= 0 {
+		return strictAnchorMissingResult(), nil
+	}
+	anchorMatches := make([]Message, 0, 2)
+	for _, sh := range shards {
+		var clause string
+		var args []any
+		if sourceSeq > 0 {
+			if sourceTime > 0 {
+				clause = " WHERE sort_seq = ? AND create_time = ?"
+				args = []any{sourceSeq, sourceTime}
+			} else {
+				clause = " WHERE sort_seq = ?"
+				args = []any{sourceSeq}
+			}
+		} else {
+			clause = " WHERE create_time = ?"
+			args = []any{sourceTime}
+		}
+		msgs, err := rc.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
+			clause, args, "ASC", 2, shardSQLMeta(sh.sh, sh.tm, false))
+		if err != nil {
+			return strictUnavailableResult(), nil
+		}
+		anchorMatches = append(anchorMatches, msgs...)
+	}
+	if len(anchorMatches) != 1 {
+		return strictAnchorMissingResult(), nil
+	}
+	anchor := anchorMatches[0]
+	anchorBody, ok := strictAllowedAuthoredBody(anchor)
+	if !ok {
+		return strictAnchorMissingResult(), nil
+	}
+	// Step 2: ±10 minute neighbors, logical (create_time, sort_seq) order,
+	// before=2 / after=1, valid text/quote-reply bodies only.
+	collectSide := func(clause string, args []any, order string, need int) ([]Message, bool) {
+		var merged []Message
+		for _, sh := range shards {
+			msgs, err := rc.queryMessagesSQLWithMeta(ctx, sh.sh.db, table, talkerID, isChatroom, sh.rel,
+				clause, args, order, 50, shardSQLMeta(sh.sh, sh.tm, false))
+			if err != nil {
+				return nil, false
+			}
+			merged = append(merged, msgs...)
+		}
+		sort.SliceStable(merged, func(i, j int) bool {
+			cmp := compareStrictMessages(merged[i], merged[j])
+			if order == "DESC" {
+				return cmp > 0
+			}
+			return cmp < 0
+		})
+		out := make([]Message, 0, need)
+		seen := map[string]struct{}{}
+		for _, m := range merged {
+			if _, valid := strictAllowedAuthoredBody(m); !valid {
+				continue
+			}
+			key := strictMessageKey(m)
+			if _, dup := seen[key]; dup {
+				continue
+			}
+			seen[key] = struct{}{}
+			out = append(out, m)
+			if len(out) >= need {
+				break
+			}
+		}
+		return out, true
+	}
+	beforeClause := " WHERE (local_type & 65535) IN (1, 49) AND create_time >= ? AND (create_time < ? OR (create_time = ? AND sort_seq < ?))"
+	beforeArgs := []any{anchor.Time - StrictNeighborWindowSeconds, anchor.Time, anchor.Time, anchor.Seq}
+	beforeMsgs, ok := collectSide(beforeClause, beforeArgs, "DESC", 2)
+	if !ok {
+		return strictUnavailableResult(), nil
+	}
+	afterClause := " WHERE (local_type & 65535) IN (1, 49) AND create_time <= ? AND (create_time > ? OR (create_time = ? AND sort_seq > ?))"
+	afterArgs := []any{anchor.Time + StrictNeighborWindowSeconds, anchor.Time, anchor.Time, anchor.Seq}
+	afterMsgs, ok := collectSide(afterClause, afterArgs, "ASC", 1)
+	if !ok {
+		return strictUnavailableResult(), nil
+	}
+	if ctx.Err() != nil {
+		return strictUnavailableResult(), nil
+	}
+	// Chronological raw window: before..., anchor, after...
+	raw := make([]Message, 0, len(beforeMsgs)+1+len(afterMsgs))
+	for i := len(beforeMsgs) - 1; i >= 0; i-- {
+		raw = append(raw, beforeMsgs[i])
+	}
+	raw = append(raw, anchor)
+	raw = append(raw, afterMsgs...)
+	type strictEntry struct {
+		msg     Message
+		anchor  bool
+		content string
+		runes   int
+	}
+	entries := make([]strictEntry, 0, len(raw))
+	for _, m := range raw {
+		body := anchorBody
+		if !sameStrictMessage(m, anchor) {
+			b, _ := strictAllowedAuthoredBody(m)
+			body = b
+		}
+		limit := StrictNeighborMaxRunes
+		isAnchor := sameStrictMessage(m, anchor)
+		if isAnchor {
+			limit = StrictAnchorMaxRunes
+			body = anchorBody
+		}
+		clean := strictTruncateRunes(body, limit)
+		if clean == "" && !isAnchor {
+			continue
+		}
+		entries = append(entries, strictEntry{msg: m, anchor: isAnchor, content: clean, runes: len([]rune(clean))})
+	}
+	// Enforce total body budget (<=300 runes) without dropping the anchor.
+	total := 0
+	for _, e := range entries {
+		total += e.runes
+	}
+	for total > StrictTotalBodyMaxRunes {
+		remove := -1
+		// Drop farthest neighbor first: trailing after-line, else earliest before-line.
+		if len(entries) > 1 && !entries[len(entries)-1].anchor {
+			remove = len(entries) - 1
+		} else {
+			for i := 0; i < len(entries); i++ {
+				if !entries[i].anchor {
+					remove = i
+					break
+				}
+			}
+		}
+		if remove < 0 {
+			break
+		}
+		total -= entries[remove].runes
+		entries = append(entries[:remove], entries[remove+1:]...)
+	}
+	// Assign per-example local anonymous roles in chronological order.
+	roles := map[string]string{}
+	otherN := 0
+	out := make([]DismissContextMessage, 0, len(entries))
+	for _, e := range entries {
+		m := e.msg
+		role := "self"
+		if !m.IsSelf {
+			key := strings.TrimSpace(m.Sender)
+			if key == "" {
+				key = strings.TrimSpace(m.SenderName)
+			}
+			if key == "" {
+				key = "unknown"
+			}
+			existing, ok := roles[key]
+			if !ok {
+				otherN++
+				existing = "other_" + strconvItoa(otherN)
+				roles[key] = existing
+			}
+			role = existing
+		}
+		out = append(out, DismissContextMessage{
+			Role:       role,
+			Sender:     role,
+			SenderName: role,
+			IsSelf:     role == "self",
+			IsAnchor:   e.anchor,
+			Content:    e.content,
+			Seq:        m.Seq,
+			Time:       m.Time,
+			TimeISO:    epochISO(m.Time),
+			MsgType:    m.Type,
+			AppMsgType: m.AppMsgType,
+		})
+	}
+	return &StrictContextResult{
+		ContextStatus: StrictContextCaptured,
+		ContextDigest: ContextDigest(out),
+		Messages:      out,
+	}, nil
+}
+
+func compareStrictMessages(a, b Message) int {
+	if a.Time != b.Time {
+		if a.Time < b.Time {
+			return -1
+		}
+		return 1
+	}
+	if a.Seq != b.Seq {
+		if a.Seq < b.Seq {
+			return -1
+		}
+		return 1
+	}
+	return strings.Compare(a.DB, b.DB)
+}
+
+func strictMessageKey(m Message) string {
+	return m.DB + "|" + strconvItoa64(m.Seq) + "|" + strconvItoa64(m.Time)
+}
+
+func sameStrictMessage(a, b Message) bool {
+	return a.DB == b.DB && a.Seq == b.Seq && a.Time == b.Time
+}
+
+func strconvItoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [24]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
+
+func strconvItoa64(n int64) string {
+	if n == 0 {
+		return "0"
+	}
+	neg := n < 0
+	if neg {
+		n = -n
+	}
+	var buf [32]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	if neg {
+		i--
+		buf[i] = '-'
+	}
+	return string(buf[i:])
+}
 
 // ContextMessage is one message in a task context backtrace.
 type ContextMessage struct {
@@ -395,6 +833,92 @@ func scrubMessageCard(c *MessageCard) *MessageCard {
 		Description: redact.Scrub(c.Description),
 		AppName:     redact.Scrub(c.AppName),
 	}
+}
+
+// GetStrictDismissContext reads the strict dismiss feedback context for an
+// exact canonical account (never auto-falling back to the primary account).
+// It enforces an 800ms total timeout, skips image annotation entirely and
+// degrades to "unavailable" when any expected message shard is missing,
+// unreadable, corrupt, errors or times out.
+func (s *Service) GetStrictDismissContext(ctx context.Context, sourceAccount, talkerID string, sourceSeq, sourceTime int64) (*StrictContextResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	account := strings.TrimSpace(sourceAccount)
+	if account == "" {
+		return strictUnavailableResult(), ErrAccountRequired
+	}
+	talker := strings.TrimSpace(talkerID)
+	if talker == "" {
+		return strictUnavailableResult(), ErrInvalidTalker
+	}
+	strictCtx, cancel := context.WithTimeout(ctx, StrictContextTimeout)
+	defer cancel()
+	if s == nil {
+		return strictUnavailableResult(), nil
+	}
+	acc, err := s.ResolveAccount(account)
+	if err != nil || acc == nil || strings.TrimSpace(acc.Wxid) == "" {
+		return strictUnavailableResult(), nil
+	}
+	if strictCtx.Err() != nil {
+		return strictUnavailableResult(), nil
+	}
+	decRoot := filepath.Join(s.decryptedRoot, acc.Wxid)
+	if strictExpectedShardMissing(acc, decRoot) {
+		return strictUnavailableResult(), nil
+	}
+	r := s.NewReader(acc.Wxid)
+	res, err := r.GetStrictContext(strictCtx, talker, sourceSeq, sourceTime)
+	if strictCtx.Err() != nil || ctx.Err() != nil {
+		return strictUnavailableResult(), nil
+	}
+	if err != nil {
+		if errors.Is(err, ErrInvalidTalker) {
+			return strictUnavailableResult(), err
+		}
+		return strictUnavailableResult(), nil
+	}
+	if res == nil {
+		return strictUnavailableResult(), nil
+	}
+	return res, nil
+}
+
+// GetStrictContext is an alias for GetStrictDismissContext.
+func (s *Service) GetStrictContext(ctx context.Context, sourceAccount, talkerID string, sourceSeq, sourceTime int64) (*StrictContextResult, error) {
+	return s.GetStrictDismissContext(ctx, sourceAccount, talkerID, sourceSeq, sourceTime)
+}
+
+// strictExpectedShardMissing reports whether any message_<N>.db present in the
+// encrypted account storage lacks a regular decrypted plaintext counterpart.
+// When the encrypted message directory is absent/unreadable we leave the
+// decision to the reader (which reports unavailable when no plaintext exists).
+func strictExpectedShardMissing(acc *Account, decRoot string) bool {
+	if acc == nil {
+		return true
+	}
+	srcDir := filepath.Join(acc.DBStorageDir, "message")
+	if strings.TrimSpace(acc.DBStorageDir) == "" {
+		if strings.TrimSpace(acc.AccountDir) == "" {
+			return false
+		}
+		srcDir = filepath.Join(acc.AccountDir, "db_storage", "message")
+	}
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() || !messageDBNameRe.MatchString(ent.Name()) {
+			continue
+		}
+		fi, err := os.Stat(filepath.Join(decRoot, "message", ent.Name()))
+		if err != nil || !fi.Mode().IsRegular() {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Service) annotateContextImages(ctx context.Context, acc *Account, talkerID string, res *ContextResult) {

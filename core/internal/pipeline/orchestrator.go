@@ -1766,6 +1766,8 @@ func (o *Orchestrator) processSession(
 				SourceTalkerName: sessionName,
 				SourceSeq:        sourceSeq,
 				SourceTime:       sourceTime,
+				OriginSourceSeq:  sourceSeq,
+				OriginSourceTime: sourceTime,
 				Deadline:         deadlineRaw,
 				CreatedAt:        now.Unix(),
 				UpdatedAt:        now.Unix(),

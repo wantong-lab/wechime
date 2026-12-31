@@ -691,8 +691,34 @@ func (s *Syncer) Sync(ctx context.Context, listName string, tasks []store.Task) 
 		if next.ListName == "" {
 			next.ListName = list
 		}
-		next.LastStatus = "done"
 		next.UpdatedAt = nowUnix
+		// Deletion/Undo gap guard: if the same task ID was restored (active)
+		// while completeReminder was in flight, immediately reopen the reminder
+		// instead of leaving the restored task linked to a completed reminder.
+		if restored, gerr := s.Store.GetTask(ctx, taskID); gerr == nil && restored != nil &&
+			!strings.EqualFold(strings.TrimSpace(restored.Status), "done") {
+			title := sanitizeReminderText(restored.Title, maxReminderTitleRunes)
+			notes := sanitizeReminderText(restored.Detail, maxReminderNotesRunes)
+			priority := normalizePriorityLabel(restored.Priority)
+			dueUnix := restored.DeadlineAt
+			if dueUnix < 0 {
+				dueUnix = 0
+			}
+			hash := reminderContentHash(title, notes, dueUnix, priority, list)
+			if rresp, rerr := s.updateReminder(ctx, completeList, link.ReminderID, title, notes, dueUnix, nowUnix, priority); rerr == nil && rresp == "UPDATED" {
+				next.LastStatus = "todo"
+				next.LastHash = hash
+				if err := s.Store.UpsertReminderLink(ctx, next); err != nil {
+					report.OK = false
+					return report, err
+				}
+				linkByTask[taskID] = next
+				ops++
+				report.Completed++
+				continue
+			}
+		}
+		next.LastStatus = "done"
 		if err := s.Store.UpsertReminderLink(ctx, next); err != nil {
 			report.OK = false
 			return report, err

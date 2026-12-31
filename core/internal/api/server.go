@@ -71,6 +71,14 @@ type Server struct {
 	startedAt   time.Time
 	serveDone   chan struct{}
 	shutdownErr error
+
+	// Process-local serialization shared by old/new dismiss routes and request
+	// idempotency (never held across process restarts).
+	requestLocks       keyedLocker
+	taskLocks          keyedLocker
+	restoreRequestLock keyedLocker
+	restoreMu          sync.Mutex
+	restoreRequests    map[string]restoreIdempotencyEntry
 }
 
 // NewServer validates options and builds a server (not listening yet).

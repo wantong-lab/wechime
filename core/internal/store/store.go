@@ -132,6 +132,14 @@ func Open(ctx context.Context, path string, opts ...Options) (*Store, error) {
 			return nil, err
 		}
 	}
+	if !o.DisableMigrate {
+		if err := s.withWriteTx(ctx, func(tx *sql.Tx) error {
+			return s.maintainDismissDataTx(ctx, tx, s.now().Unix())
+		}); err != nil {
+			_ = db.Close()
+			return nil, err
+		}
+	}
 	if err := s.protectFiles(); err != nil {
 		_ = db.Close()
 		return nil, err

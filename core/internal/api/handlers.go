@@ -20,6 +20,15 @@ func (s *Server) registerRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PATCH /v1/tasks/{id}", s.handleUpdateTask)
 	mux.HandleFunc("DELETE /v1/tasks/{id}", s.handleDeleteTask)
 	mux.HandleFunc("POST /v1/tasks/{id}/dismiss", s.handleDismissTask)
+	mux.HandleFunc("POST /v1/tasks/{id}/dismiss-with-feedback", s.handleDismissWithFeedback)
+	mux.HandleFunc("GET /v1/tasks/{id}/dismiss-context", s.handleTaskDismissContext)
+	mux.HandleFunc("POST /v1/dismiss-operations/{id}/undo", s.handleUndoDismissOperation)
+	mux.HandleFunc("GET /v1/dismiss-feedback", s.handleListDismissFeedback)
+	mux.HandleFunc("GET /v1/dismiss-feedback/{id}", s.handleGetDismissFeedback)
+	mux.HandleFunc("PATCH /v1/dismiss-feedback/{id}", s.handlePatchDismissFeedback)
+	mux.HandleFunc("DELETE /v1/dismiss-feedback/{id}", s.handleDeleteDismissFeedback)
+	mux.HandleFunc("GET /v1/dismiss-feedback/{id}/recapture-preview", s.handleDismissFeedbackRecapturePreview)
+	mux.HandleFunc("POST /v1/dismiss-feedback/{id}/recapture", s.handleDismissFeedbackRecapture)
 	mux.HandleFunc("GET /v1/tasks/{id}/context", s.handleTaskContext)
 	mux.HandleFunc("POST /v1/sync", s.handleStartSync)
 	mux.HandleFunc("GET /v1/sync/runs", s.handleListSyncRuns)
@@ -114,6 +123,10 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"time":                       now.Unix(),
 		"deferred_sessions":          deferredSessions,
 		"last_run_sessions_deferred": lastRunDeferred,
+		"capabilities": map[string]any{
+			"dismiss_feedback": 1,
+			"dismiss_undo":     1,
+		},
 	})
 }
 

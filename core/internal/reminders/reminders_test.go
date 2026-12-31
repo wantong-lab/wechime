@@ -96,6 +96,7 @@ type fakeRunner struct {
 	createResp   string
 	updateResp   string
 	completeResp string
+	onComplete   func()
 }
 
 func newFakeRunner() *fakeRunner {
@@ -186,6 +187,9 @@ func (f *fakeRunner) Run(ctx context.Context, script string, args []string) (str
 			return "MISSING", nil
 		}
 		rem.completed = true
+		if f.onComplete != nil {
+			f.onComplete()
+		}
 		return "COMPLETED", nil
 	default:
 		return "", errors.New("unexpected script")

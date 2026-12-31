@@ -32,6 +32,8 @@ type Task struct {
 	SourceTalkerDisplayName string `json:"source_talker_display_name,omitempty"`
 	SourceSeq               int64  `json:"source_seq,omitempty"`
 	SourceTime              int64  `json:"source_time,omitempty"`
+	OriginSourceSeq         int64  `json:"origin_source_seq"`
+	OriginSourceTime        int64  `json:"origin_source_time"`
 	Deadline                string `json:"deadline"`
 	DeadlineAt              int64  `json:"deadline_at,omitempty"`
 	DeadlineDate            string `json:"deadline_date,omitempty"`
@@ -51,6 +53,9 @@ type Task struct {
 	AdvanceBadge      string   `json:"advance_badge,omitempty"`
 	DaysLeft          *int     `json:"days_left,omitempty"`
 	HoursLeft         *float64 `json:"hours_left,omitempty"`
+	// TaskRevision is a non-persisted SHA-256 digest of all persisted fields,
+	// attached by the API layer to task read/write responses.
+	TaskRevision string `json:"task_revision,omitempty"`
 }
 
 // TaskPatch applies partial updates; nil fields are unchanged.
@@ -86,6 +91,7 @@ type TaskFilter struct {
 
 const taskColumns = `id, title, detail, status, priority, platform, source_type,
 	source_account, source_talker, source_talker_name, source_seq, source_time,
+	origin_source_seq, origin_source_time,
 	deadline, deadline_at, deadline_date, deadline_time, lead_days, lead_category,
 	early_start_date, dedup_hash, created_at, updated_at, completed_at`
 
@@ -98,6 +104,7 @@ func scanTask(sc scanner) (Task, error) {
 	err := sc.Scan(
 		&t.ID, &t.Title, &t.Detail, &t.Status, &t.Priority, &t.Platform, &t.SourceType,
 		&t.SourceAccount, &t.SourceTalker, &t.SourceTalkerName, &t.SourceSeq, &t.SourceTime,
+		&t.OriginSourceSeq, &t.OriginSourceTime,
 		&t.Deadline, &t.DeadlineAt, &t.DeadlineDate, &t.DeadlineTime, &t.LeadDays, &t.LeadCategory,
 		&t.EarlyStartDate, &t.DedupHash, &t.CreatedAt, &t.UpdatedAt, &t.CompletedAt,
 	)
@@ -183,6 +190,9 @@ func (s *Store) normalizeTask(t *Task, now time.Time) error {
 	if t.SourceSeq < 0 || t.SourceTime < 0 {
 		return fmt.Errorf("%w: source seq/time must not be negative", ErrInvalidInput)
 	}
+	if t.OriginSourceSeq < 0 || t.OriginSourceTime < 0 {
+		return fmt.Errorf("%w: origin source seq/time must not be negative", ErrInvalidInput)
+	}
 	t.DedupHash = strings.TrimSpace(t.DedupHash)
 	if len(t.DedupHash) > 128 {
 		return fmt.Errorf("%w: dedup_hash is too long", ErrInvalidInput)
@@ -235,9 +245,10 @@ func (s *Store) CreateTask(ctx context.Context, in Task) (Task, error) {
 			}
 		}
 		_, err := tx.ExecContext(ctx, `INSERT INTO tasks (`+taskColumns+`) VALUES `+
-			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			`(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 			t.ID, t.Title, t.Detail, t.Status, t.Priority, t.Platform, t.SourceType,
 			t.SourceAccount, t.SourceTalker, t.SourceTalkerName, t.SourceSeq, t.SourceTime,
+			t.OriginSourceSeq, t.OriginSourceTime,
 			t.Deadline, t.DeadlineAt, t.DeadlineDate, t.DeadlineTime, t.LeadDays, t.LeadCategory,
 			t.EarlyStartDate, t.DedupHash, t.CreatedAt, t.UpdatedAt, t.CompletedAt,
 		)
@@ -357,12 +368,18 @@ func (s *Store) UpdateTaskWith(ctx context.Context, id string, mutate func(*Task
 		}
 		oldStatus := existing.Status
 		oldCompleted := existing.CompletedAt
+		// Immutable origin anchors: ordinary edits/progress updates may move
+		// SourceSeq/SourceTime, but can never overwrite the original anchor.
+		originSeq := existing.OriginSourceSeq
+		originTime := existing.OriginSourceTime
 		if mutate != nil {
 			if err := mutate(&existing); err != nil {
 				return err
 			}
 		}
 		existing.ID = id // primary key is immutable
+		existing.OriginSourceSeq = originSeq
+		existing.OriginSourceTime = originTime
 		// Normalize first so status aliases are resolved before completion logic.
 		st, err := normalizeStatus(existing.Status)
 		if err != nil {
@@ -405,11 +422,13 @@ func (s *Store) UpdateTaskWith(ctx context.Context, id string, mutate func(*Task
 		_, err = tx.ExecContext(ctx, `UPDATE tasks SET
 			title=?, detail=?, status=?, priority=?, platform=?, source_type=?,
 			source_account=?, source_talker=?, source_talker_name=?, source_seq=?, source_time=?,
+			origin_source_seq=?, origin_source_time=?,
 			deadline=?, deadline_at=?, deadline_date=?, deadline_time=?, lead_days=?, lead_category=?,
 			early_start_date=?, dedup_hash=?, created_at=?, updated_at=?, completed_at=?
 			WHERE id=?`,
 			existing.Title, existing.Detail, existing.Status, existing.Priority, existing.Platform, existing.SourceType,
 			existing.SourceAccount, existing.SourceTalker, existing.SourceTalkerName, existing.SourceSeq, existing.SourceTime,
+			existing.OriginSourceSeq, existing.OriginSourceTime,
 			existing.Deadline, existing.DeadlineAt, existing.DeadlineDate, existing.DeadlineTime, existing.LeadDays, existing.LeadCategory,
 			existing.EarlyStartDate, existing.DedupHash, existing.CreatedAt, existing.UpdatedAt, existing.CompletedAt,
 			existing.ID,
