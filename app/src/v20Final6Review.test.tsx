@@ -2,7 +2,7 @@ import { act } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MockCoreClient } from './api/mock';
 import { setActiveProvider } from './api/runtime';
-import type { CoreConfig } from './api/types';
+import type { CoreConfig, TaskListResponse } from './api/types';
 import { resetAppStore, resolveFeedbackAccount, useAppStore } from './stores/appStore';
 
 function installFastMock(): MockCoreClient {
@@ -194,6 +194,32 @@ describe('v2.0 final-6 review: delivered SSE fields and configEpoch concurrency'
     const client = await bootstrapStore();
     const oldConfig = useAppStore.getState().config!;
     expect((oldConfig.wechatAccount ?? '').trim()).not.toBe('');
+    const baseTask = useAppStore.getState().tasks[0]!;
+    let listGate: ReturnType<typeof deferred<TaskListResponse>> | null = null;
+    let listCalls = 0;
+    let oldBatchTask = baseTask;
+    let newAccountTask = baseTask;
+    if (entry === 'refreshAll') {
+      const gate = deferred<TaskListResponse>();
+      listGate = gate;
+      oldBatchTask = { ...baseTask, id: 'tsk_old_batch_task', title: '旧批账号任务' };
+      newAccountTask = {
+        ...baseTask,
+        id: 'tsk_new_account_task',
+        title: '新账号任务',
+        sourceAccount: nextAccount || '',
+      };
+      vi.spyOn(client, 'listTasks')
+        .mockImplementationOnce(() => {
+          listCalls += 1;
+          return gate.promise;
+        })
+        .mockImplementationOnce(() => {
+          listCalls += 1;
+          return Promise.resolve({ tasks: [newAccountTask], stats: {} as never, doneTotal: 1 });
+        });
+    }
+
     const updateGate = deferred<CoreConfig>();
     vi.spyOn(client, 'updateConfig').mockImplementationOnce(() => updateGate.promise);
     let pending!: Promise<CoreConfig | null>;
@@ -206,10 +232,14 @@ describe('v2.0 final-6 review: delivered SSE fields and configEpoch concurrency'
     const getGate = deferred<CoreConfig>();
     vi.spyOn(client, 'getConfig').mockImplementationOnce(() => getGate.promise);
     let readPromise!: Promise<void>;
+    let readSettled = false;
     await act(async () => {
       readPromise = entry === 'refreshAll'
         ? useAppStore.getState().refreshAll()
         : useAppStore.getState().refreshConfig();
+      void readPromise.then(() => {
+        readSettled = true;
+      });
       await Promise.resolve();
     });
 
@@ -218,10 +248,15 @@ describe('v2.0 final-6 review: delivered SSE fields and configEpoch concurrency'
     else newer.wechatAccount = nextAccount;
     await act(async () => {
       getGate.resolve(newer);
-      await readPromise;
-      await Promise.resolve();
-      await Promise.resolve();
+      if (entry === 'refreshConfig') await readPromise;
+      for (let i = 0; i < 8; i += 1) await Promise.resolve();
     });
+    if (entry === 'refreshAll') {
+      expect(readSettled).toBe(false);
+      expect(listCalls).toBe(2);
+      expect(useAppStore.getState().tasks.map((task) => task.id)).toEqual(['tsk_new_account_task']);
+      expect(useAppStore.getState().doneTotal).toBe(1);
+    }
     const afterGet = useAppStore.getState();
     expect(afterGet.config?.wechatAccount ?? '').toBe(nextAccount);
     expect(afterGet.feedbackAccountKey).toBe(nextAccount);
@@ -246,6 +281,19 @@ describe('v2.0 final-6 review: delivered SSE fields and configEpoch concurrency'
     expect(afterPut.feedbackAccountGen).toBe(genAfterGet);
     expect(afterPut.savingConfig).toBe(false);
     expect(afterPut.toasts.some((toast) => toast.text === '配置已保存')).toBe(false);
+
+    if (listGate) {
+      // Old batch tasks still hanging; releasing them must not overwrite the
+      // already-reloaded new-account task list.
+      await act(async () => {
+        listGate!.resolve({ tasks: [oldBatchTask], stats: {} as never, doneTotal: 99 });
+        await readPromise;
+        for (let i = 0; i < 4; i += 1) await Promise.resolve();
+      });
+      expect(useAppStore.getState().tasks.map((task) => task.id)).toEqual(['tsk_new_account_task']);
+      expect(useAppStore.getState().doneTotal).toBe(1);
+      expect(useAppStore.getState().config?.wechatAccount ?? '').toBe(nextAccount);
+    }
   }
 
   it('keeps PUT enabled=false when older same-account refreshConfig returns enabled=true first', async () => {

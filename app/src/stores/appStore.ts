@@ -1640,6 +1640,9 @@ export const useAppStore = create<AppStore>()((set, get) => {
       const seq = ++configOpSeq;
       const client = getActiveProvider().client;
       const state = get();
+      const hadConfiguredAccount =
+        state.config !== null || feedbackAccountKeyModule !== '' || state.feedbackAccountCleared;
+      let batchAccountGen = aGen;
       const tokens = {
         tasks: bumpResourceVersion('tasks'),
         config: bumpResourceVersion('config'),
@@ -1648,56 +1651,100 @@ export const useAppStore = create<AppStore>()((set, get) => {
         runs: bumpResourceVersion('runs'),
       };
       set({ loading: state.bootstrapped ? state.loading : true });
-      const [healthR, configR, tasksR, wechatR, runsR] = await Promise.allSettled([
-        client.health(),
-        client.getConfig(),
-        client.listTasks({ sort: 'smart' }),
-        client.wechatStatus(),
-        client.listSyncRuns(),
+
+      // Apply the config read as soon as it resolves instead of waiting for the
+      // rest of the batch (listTasks/listSyncRuns may still be pending).
+      const applyConfigResult = (value: CoreConfig): void => {
+        if (
+          !isCurrentBootstrapGeneration(generation) ||
+          !isCurrentProviderGeneration(pGen) ||
+          aGen !== feedbackAccountGen ||
+          startedEpoch !== configEpoch ||
+          !isLatestResourceVersion('config', tokens.config)
+        ) {
+          return;
+        }
+        const pending = pendingConfigSave;
+        if (pending !== null && pending.pGen === pGen) {
+          if (seq < pending.seq) {
+            bufferDeferredConfigRead({
+              pGen,
+              generation,
+              aGen,
+              token: tokens.config,
+              startedEpoch,
+              seq,
+              value,
+            });
+            return;
+          }
+          pending.deferredRead = null;
+        }
+        const valueAccount = (value.wechatAccount ?? '').trim();
+        latestCompleteConfig = value;
+        recordConfigAuthorityRefresh({ pGen, account: valueAccount, value });
+        set({ config: value, feedbackAccountCleared: valueAccount === '' });
+        const accountChanged = syncFeedbackAccount();
+        if (accountChanged) {
+          if (!hadConfiguredAccount) {
+            // Initial acquisition is not an account switch: the in-flight
+            // batch already belongs to the newly loaded account.
+            batchAccountGen = feedbackAccountGen;
+          } else {
+            reloadTasksAfterAccountChange(pGen, generation);
+            if (currentFeedbackAccount() && supportsFeedbackForState(get())) {
+              void get().refreshFeedbackList({ q: '', talker: '', offset: 0 });
+            }
+          }
+        }
+      };
+
+      const healthRequest = client.health();
+      const configRequest = client.getConfig();
+      const configResult = configRequest.then(
+        (value) => {
+          applyConfigResult(value);
+        },
+        () => undefined,
+      );
+      const tasksRequest = client.listTasks({ sort: 'smart' });
+      const wechatRequest = client.wechatStatus();
+      const runsRequest = client.listSyncRuns();
+      const [healthR, , tasksR, wechatR, runsR] = await Promise.allSettled([
+        healthRequest,
+        configResult,
+        tasksRequest,
+        wechatRequest,
+        runsRequest,
       ]);
       if (!isCurrentBootstrapGeneration(generation) || !isCurrentProviderGeneration(pGen)) return;
       const patch: Partial<AppStoreData> = {};
       let appliedHealth: HealthResponse | null = null;
-      const healthFresh = healthR.status === 'fulfilled' && isLatestResourceVersion('health', tokens.health);
+      const sameAccount = batchAccountGen === feedbackAccountGen;
+      const healthFresh =
+        healthR.status === 'fulfilled' &&
+        isLatestResourceVersion('health', tokens.health) &&
+        sameAccount;
       if (healthFresh) {
         patch.health = healthR.value;
         appliedHealth = healthR.value;
         const healthDeferred = healthR.value.deferredSessions ?? healthR.value.lastRunSessionsDeferred;
         if (typeof healthDeferred === 'number') patch.deferredSessions = healthDeferred;
       }
-      const sameAccount = aGen === feedbackAccountGen;
       const tasksInvalidatedByAccount =
         !sameAccount && isLatestResourceVersion('tasks', tokens.tasks);
-      if (
-        configR.status === 'fulfilled' &&
-        isLatestResourceVersion('config', tokens.config) &&
-        sameAccount &&
-        startedEpoch === configEpoch
-      ) {
-        const pending = pendingConfigSave;
-        if (pending !== null && pending.pGen === pGen && seq < pending.seq) {
-          bufferDeferredConfigRead({
-            pGen,
-            generation,
-            aGen,
-            token: tokens.config,
-            startedEpoch,
-            seq,
-            value: configR.value,
-          });
-        } else {
-          if (pending !== null && pending.pGen === pGen) pending.deferredRead = null;
-          patch.config = configR.value;
-        }
-      }
       if (tasksR.status === 'fulfilled' && isLatestResourceVersion('tasks', tokens.tasks) && sameAccount) {
         patch.tasks = tasksR.value.tasks;
         patch.doneTotal = tasksR.value.doneTotal ?? null;
       }
-      if (wechatR.status === 'fulfilled' && isLatestResourceVersion('wechat', tokens.wechat)) {
+      if (
+        wechatR.status === 'fulfilled' &&
+        isLatestResourceVersion('wechat', tokens.wechat) &&
+        sameAccount
+      ) {
         patch.wechat = wechatR.value;
       }
-      if (runsR.status === 'fulfilled' && isLatestResourceVersion('runs', tokens.runs)) {
+      if (runsR.status === 'fulfilled' && isLatestResourceVersion('runs', tokens.runs) && sameAccount) {
         patch.syncRuns = runsR.value;
         if (runsR.value.length > 0) {
           const latest = pickLatestFinishedRun(runsR.value);
@@ -1715,15 +1762,13 @@ export const useAppStore = create<AppStore>()((set, get) => {
       } else if (healthFresh) {
         patch.connected = true;
         patch.connectionError = null;
-      } else if (healthR.status === 'rejected' && isLatestResourceVersion('health', tokens.health)) {
+      } else if (
+        healthR.status === 'rejected' &&
+        isLatestResourceVersion('health', tokens.health) &&
+        sameAccount
+      ) {
         patch.connected = false;
         patch.connectionError = parseCoreError(healthR.reason).message;
-      }
-      if (patch.config) {
-        const valueAccount = (patch.config.wechatAccount ?? '').trim();
-        latestCompleteConfig = patch.config;
-        recordConfigAuthorityRefresh({ pGen, account: valueAccount, value: patch.config });
-        patch.feedbackAccountCleared = valueAccount === '';
       }
       set({ ...patch, loading: false });
       if (aGen === feedbackAccountGen) {
